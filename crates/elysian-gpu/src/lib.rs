@@ -9,17 +9,24 @@ mod meshlet;
 mod rt;
 mod scene;
 mod slice_accel;
+mod toolpath_mesh;
 
-pub use elysian_preview::{ExtrusionRole, ToolpathBuffer};
 pub use compute::VulkanSliceAccel;
+pub use elysian_preview::{
+    ColorLegend, ColorScheme, DiscreteLegendEntry, ExternalSummaryOverrides, ExtrusionRole,
+    FeatureStats, FilamentMeta, FilamentUsage, LegendStop, NozzleStats, PreviewVisibility,
+    ProcessedToolpathInput, SliceRange, SliceSummary, ToolpathBuffer, ToolpathMove,
+};
 pub use meshlet::{clusterize, Meshlet};
 pub use scene::{
-    outward_triangle, paint_overlay_color, screen_axis_len, AxisGizmo, CameraView, GizmoAxis,
-    OrbitCamera, PlaterTool, SceneSolid, ShadedSolids, ViewportEvent, ViewportScene, BED_MM,
+    outward_triangle, paint_overlay_color, scale_drag_factor, screen_axis_len, AxisGizmo,
+    BrushCursor, CameraView, GizmoAxis, MeasureOverlay, OrbitCamera, PaintStrokePhase, PlaterTool,
+    SceneSolid, ShadedSolids, SolidKind, SolidStyle, ViewportEvent, ViewportScene, BED_MM,
 };
 pub use slice_accel::{
     slice_on_vulkan, slice_volumes_with_gpu_or_cpu, slice_with_gpu_or_cpu, SliceBackend,
 };
+pub use toolpath_mesh::{ToolpathDrawRanges, ToolpathGpuMesh};
 
 use thiserror::Error;
 use wgpu::{Backends, InstanceDescriptor};
