@@ -1513,6 +1513,7 @@ impl App {
         self.host = "192.168.1.165".into();
         self.access_code = "demo1234".into();
         self.serial = "31B00A492900001".into();
+        self.machine.nozzle_rack.supported = true;
         self.machine_name = Some("Bambu Lab H2C 0.4 nozzle".into());
         self.settings.nozzle_diameters_mm = vec![0.4, 0.4];
         if self.last_gcode.is_none() {
@@ -1549,6 +1550,7 @@ impl App {
         self.host = "192.168.1.165".into();
         self.access_code = "demo1234".into();
         self.serial = "31B00A492900001".into();
+        self.machine.nozzle_rack.supported = true;
         self.machine_name = Some("Bambu Lab H2C 0.4 nozzle".into());
         self.process_name = Some("0.20mm Standard @BBL H2C".into());
         self.calibration.status_note = "H2C LAN :8883 ready for calibration".into();
@@ -1581,6 +1583,7 @@ impl App {
         self.camera_frame_count = 120;
         self.host = "192.168.1.165".into();
         self.serial = "31B00A492900001".into();
+        self.machine.nozzle_rack.supported = true;
         self.machine_name = Some("Bambu Lab H2C 0.4 nozzle".into());
         self.process_name = Some("0.20mm Standard @BBL H2C".into());
         self.settings.nozzle_diameters_mm = vec![0.4, 0.4];
@@ -2012,6 +2015,7 @@ impl App {
                         cloud_region: &self.cloud_region,
                         cloud_user: &self.cloud_user,
                         has_bearer: self.has_bearer,
+                        camera_live: self.camera_live,
                         machine: &self.machine,
                         ams: &self.ams,
                     };
@@ -2029,6 +2033,7 @@ impl App {
                         cloud_region: &self.cloud_region,
                         cloud_user: &self.cloud_user,
                         has_bearer: self.has_bearer,
+                        camera_live: self.camera_live,
                         machine: &self.machine,
                         ams: &self.ams,
                     };
@@ -3462,6 +3467,7 @@ impl App {
                     cloud_region: &self.cloud_region,
                     cloud_user: &self.cloud_user,
                     has_bearer: self.has_bearer,
+                    camera_live: self.camera_live,
                     machine: &self.machine,
                     ams: &self.ams,
                 };
@@ -3996,6 +4002,18 @@ impl App {
             PrintModalMsg::SetVibrationCali(v) => self.project_opts.vibration_cali = v,
             PrintModalMsg::SetLayerInspect(v) => self.project_opts.layer_inspect = v,
             PrintModalMsg::SetTimelapse(v) => self.project_opts.timelapse = v,
+            PrintModalMsg::SetTimelapseUseInternal(v) => {
+                self.print_modal.timelapse_use_internal = v;
+            }
+            PrintModalMsg::SetExtChangeAssist(v) => {
+                self.print_modal.ext_change_assist = v;
+            }
+            PrintModalMsg::SetNozzleOffsetCali(v) => {
+                self.print_modal.nozzle_offset_cali = v;
+            }
+            PrintModalMsg::SetPaCaliMode(v) => {
+                self.print_modal.pa_cali_mode = v;
+            }
             PrintModalMsg::SetUseAms(v) => self.print_modal.use_ams = v,
             PrintModalMsg::SetFilamentTray { slot, tray_index } => {
                 if let Some(row) = self.print_modal.rows.get_mut(slot) {
@@ -4005,6 +4023,100 @@ impl App {
             PrintModalMsg::SetFilamentNozzle { slot, nozzle } => {
                 if let Some(row) = self.print_modal.rows.get_mut(slot) {
                     row.nozzle = nozzle;
+                }
+            }
+            PrintModalMsg::AutoMapNozzles => {
+                if self.device_ext.demo_mode {
+                    let demo_map: Vec<i32> = self
+                        .print_modal
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| if i == 0 { 1 } else { 16 + ((i - 1) % 6) as i32 })
+                        .collect();
+                    self.print_modal.apply_auto_nozzle_mapping(&demo_map);
+                    self.print_modal.auto_nozzle_status =
+                        format!("Demo auto-mapped nozzles: {:?}", demo_map);
+                    return Task::none();
+                }
+                let Some(session) = self.device_ext.active_session.clone() else {
+                    self.print_modal.auto_nozzle_status =
+                        "Connect live MQTT session in Device tab to query get_auto_nozzle_mapping."
+                            .into();
+                    return Task::none();
+                };
+                self.print_modal.auto_nozzle_busy = true;
+                self.print_modal.auto_nozzle_status =
+                    "Querying printer via get_auto_nozzle_mapping…".into();
+                let dia = if self.settings.nozzle_diameter_mm > 0.0 {
+                    self.settings.nozzle_diameter_mm as f32
+                } else {
+                    0.4
+                };
+                let groups: Vec<elysian_protocol::mqtt::AutoNozzleGroup> = self
+                    .print_modal
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, row)| {
+                        let ext = match row.nozzle {
+                            print_modal::NozzleChoice::Left => 1,
+                            print_modal::NozzleChoice::Right
+                            | print_modal::NozzleChoice::Rack(_) => 2,
+                            print_modal::NozzleChoice::Auto => if idx == 0 { 1 } else { 2 },
+                        };
+                        elysian_protocol::mqtt::AutoNozzleGroup {
+                            id: idx as i32,
+                            ext,
+                            dia,
+                            vol: "Standard".into(),
+                        }
+                    })
+                    .collect();
+                let payload = elysian_protocol::mqtt::get_auto_nozzle_mapping(
+                    elysian_protocol::next_sequence_id(),
+                    &groups,
+                );
+                return Task::perform(
+                    async move {
+                        let reply = session
+                            .publish(payload, std::time::Duration::from_secs(6))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let Some(body) = reply else {
+                            return Err("printer did not reply to get_auto_nozzle_mapping".into());
+                        };
+                        let parsed =
+                            elysian_protocol::mqtt::parse_auto_nozzle_mapping_reply(&body)
+                                .ok_or_else(|| {
+                                    "unexpected reply format for get_auto_nozzle_mapping".to_string()
+                                })?;
+                        if !parsed.is_ok() {
+                            return Err(format!(
+                                "get_auto_nozzle_mapping failed (errno={}, reason={})",
+                                parsed.errno, parsed.reason
+                            ));
+                        }
+                        Ok(parsed.mapping)
+                    },
+                    |res| Message::PrintModal(PrintModalMsg::AutoMapNozzlesResult(res)),
+                );
+            }
+            PrintModalMsg::AutoMapNozzlesResult(res) => {
+                self.print_modal.auto_nozzle_busy = false;
+                match res {
+                    Ok(mapping) if !mapping.is_empty() => {
+                        self.print_modal.apply_auto_nozzle_mapping(&mapping);
+                        self.print_modal.auto_nozzle_status =
+                            format!("Auto-mapped physical nozzles: {:?}", mapping);
+                    }
+                    Ok(_) => {
+                        self.print_modal.auto_nozzle_status =
+                            "Printer returned empty nozzle mapping.".into();
+                    }
+                    Err(err) => {
+                        self.print_modal.auto_nozzle_status = format!("Auto-map error: {err}");
+                    }
                 }
             }
             PrintModalMsg::Export3mf => {
@@ -4639,7 +4751,9 @@ impl App {
             .iter()
             .map(|&idx| AmsSlotPair::from_linear_index(idx))
             .collect();
-        let nozzle_mapping = self.print_modal.nozzle_mapping();
+        let nozzle_mapping = self
+            .print_modal
+            .nozzle_mapping_for_machine(self.machine.supports_nozzle_rack());
         let project_name = if !self.project_meta.title.trim().is_empty()
             && self.project_meta.title != "Untitled Project"
         {
@@ -4682,6 +4796,11 @@ impl App {
             vibration_cali: self.project_opts.vibration_cali,
             layer_inspect: self.project_opts.layer_inspect,
             timelapse: self.project_opts.timelapse,
+            timelapse_use_internal: self.print_modal.timelapse_use_internal,
+            ext_change_assist: self.print_modal.ext_change_assist,
+            auto_offset_cali: self.print_modal.nozzle_offset_cali.to_wire(),
+            extrude_cali_manual_mode: self.print_modal.pa_cali_mode.to_wire(),
+            slicer_uid: elysian_protocol::slicer_device_id(),
             try_emmc_print: true,
             force_ftps: false,
             fun_hex: if self.machine.fun == 0 {

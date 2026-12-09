@@ -67,8 +67,14 @@ pub const H2C_EMMC_HISTORY_RING_CAP: usize = 8;
 pub const FUN_BIT_BRTC_EMMC: u32 = 31;
 /// MQTT `print.fun2` bit 17: printer allows `:6000` reads of `/userdata/model/...`.
 pub const FUN2_BIT_INTERNAL_MODEL_READ: u32 = 17;
-/// In-memory Printer Preview JPEG path for `FILE_DOWNLOAD`.
+/// In-memory Printer Preview JPEG path for `FILE_DOWNLOAD` (idle camera snapshot; `cfg` bit 42).
 pub const PRINTER_PREVIEW_MEM_PATH: &str = "mem:/26";
+/// In-memory active project-file asset path for `FILE_DOWNLOAD` (`get_project_file`, Skip Objects & plate metadata).
+pub const PROJECT_FILE_MEM_PATH: &str = "mem:/16";
+/// Maximum objects on a single plate supported by Bambu Skip Objects (`PartSkipDialog.cpp:904`).
+pub const SKIP_OBJECTS_MAX_COUNT: usize = 64;
+/// CTRL reply `FILE_SIZE_ERR` (`PrinterFileSystem.h:59`).
+pub const RESULT_FILE_SIZE_ERR: i32 = 12;
 
 #[derive(Debug, Error)]
 pub enum Tunnel6000Error {
@@ -135,13 +141,16 @@ pub fn build_login_payload(username: &str, access_code: &str) -> [u8; 16] {
 }
 
 /// Build the subchannel `0x02` `StartStreamEx` (`mtype=12291`) setup JSON payload.
+///
+/// Includes the trailing `\n\n` observed in stock `libBambuSource.so` `.rodata` `0x3efd10`:
+/// `{"sequence":0,"mtype":%d,"req":{"t_av":%d,"mtype":%d,"peer_t":%d,"pid":"%s","ver":"%s"}}\n\n`.
 pub fn build_ctrl_setup_json(pid: &str, client_ver: &str, t_av: u32) -> String {
     let ver = if client_ver.is_empty() {
         SLICER_CLIENT_VERSION
     } else {
         client_ver
     };
-    json!({
+    let mut s = json!({
         "sequence": 0,
         "mtype": MTYPE_CTRL_SETUP,
         "req": {
@@ -152,7 +161,9 @@ pub fn build_ctrl_setup_json(pid: &str, client_ver: &str, t_av: u32) -> String {
             "ver": ver,
         }
     })
-    .to_string()
+    .to_string();
+    s.push_str("\n\n");
+    s
 }
 
 /// Ensure a CTRL JSON object carries `"mtype": 12289` and serialize it to UTF-8 bytes.
@@ -791,14 +802,36 @@ pub struct Tunnel6000Client<S: Read + Write> {
 pub type TlsTunnel6000Client = Tunnel6000Client<StreamOwned<ClientConnection, TcpStream>>;
 
 impl TlsTunnel6000Client {
-    /// Connect over implicit TLS to `<host>:6000`, perform subchannel `0x01` login and
-    /// subchannel `0x02` `mtype=12291` setup.
+    /// Connect over implicit TLS to `<host>:6000` with `t_av=1` (matching `libBambuSource.so` file browser & `mem:/16`).
     pub fn connect(
         host: &str,
         access_code: &str,
         serial: Option<&str>,
     ) -> Result<Self, Tunnel6000Error> {
-        Self::connect_with_timeout(host, LAN_TUNNEL_PORT, access_code, serial, Duration::from_secs(15))
+        Self::connect_with_t_av(
+            host,
+            LAN_TUNNEL_PORT,
+            access_code,
+            serial,
+            Duration::from_secs(15),
+            1,
+        )
+    }
+
+    /// Connect over implicit TLS to `<host>:6000` with `t_av=0` (matching stock `ft_*` `libbambu_networking.so` for `mem:/26` & uploads).
+    pub fn connect_ft(
+        host: &str,
+        access_code: &str,
+        serial: Option<&str>,
+    ) -> Result<Self, Tunnel6000Error> {
+        Self::connect_with_t_av(
+            host,
+            LAN_TUNNEL_PORT,
+            access_code,
+            serial,
+            Duration::from_secs(15),
+            0,
+        )
     }
 
     pub fn connect_with_timeout(
@@ -807,6 +840,17 @@ impl TlsTunnel6000Client {
         access_code: &str,
         serial: Option<&str>,
         timeout: Duration,
+    ) -> Result<Self, Tunnel6000Error> {
+        Self::connect_with_t_av(host, port, access_code, serial, timeout, 1)
+    }
+
+    pub fn connect_with_t_av(
+        host: &str,
+        port: u16,
+        access_code: &str,
+        serial: Option<&str>,
+        timeout: Duration,
+        t_av: u32,
     ) -> Result<Self, Tunnel6000Error> {
         let serial_clean = serial.map(str::trim).filter(|s| !s.is_empty());
         let config = if let Some(ser) = serial_clean {
@@ -828,7 +872,7 @@ impl TlsTunnel6000Client {
             .map(|d| (d.as_nanos() as u32) | 1)
             .unwrap_or(1);
         let mut client = Self::from_stream(stream, seed);
-        client.handshake("bblp", access_code, SLICER_CLIENT_VERSION, 1)?;
+        client.handshake("bblp", access_code, SLICER_CLIENT_VERSION, t_av)?;
         Ok(client)
     }
 
@@ -1251,6 +1295,12 @@ impl<S: Read + Write> Tunnel6000Client<S> {
                             result: param_rc as i32,
                         });
                     }
+                    if param_v.get("size").and_then(Value::as_u64) == Some(0) {
+                        return Err(Tunnel6000Error::WireError {
+                            cmdtype: CMD_FILE_DOWNLOAD,
+                            result: RESULT_FILE_SIZE_ERR,
+                        });
+                    }
                 }
             } else if !chunk.is_empty() {
                 data.extend_from_slice(&chunk);
@@ -1309,6 +1359,50 @@ impl<S: Read + Write> Tunnel6000Client<S> {
     /// Download the in-memory Printer Preview JPEG (`mem:/26`).
     pub fn download_printer_preview(&mut self) -> Result<Vec<u8>, Tunnel6000Error> {
         Ok(self.file_download(PRINTER_PREVIEW_MEM_PATH, None, None)?.data)
+    }
+
+    /// Download an active project-file member (`Metadata/pick_<N>.png`, `Metadata/slice_info.config`,
+    /// `Metadata/model_settings.config`, `Metadata/plate_<N>.png`, etc.) via `mem:/16` (`get_project_file`),
+    /// matching BambuStudio `PrinterFileSystem::GetPickImage` (`PrinterFileSystem.cpp:293-318`).
+    pub fn download_project_file(
+        &mut self,
+        file_rel_path: &str,
+        seq_override: Option<u32>,
+    ) -> Result<DownloadOutcome, Tunnel6000Error> {
+        let param_seq = seq_override.unwrap_or(self.cmd_seq);
+        let param = build_mem_download_param(param_seq, file_rel_path);
+        self.file_download_with_mem_param(PROJECT_FILE_MEM_PATH, Some(&param), None, None)
+    }
+
+    /// Fetch the full Skip-Objects bundle for `plate_idx` (`Metadata/pick_<N>.png`,
+    /// `Metadata/model_settings.config`, `Metadata/slice_info.config`) matching
+    /// BambuStudio `PartSkipDialog::DownloadPartsFile` (`PartSkipDialog.cpp:430-436`).
+    pub fn download_skip_objects_bundle(
+        &mut self,
+        plate_idx: u32,
+    ) -> Result<SkipObjectsBundle, Tunnel6000Error> {
+        let plate = plate_idx.max(1);
+        let pick_rel = format!("Metadata/pick_{plate}.png");
+        let model_settings_rel = "Metadata/model_settings.config";
+        let slice_info_rel = "Metadata/slice_info.config";
+
+        let pick_png = self.download_project_file(&pick_rel, Some(1))?.data;
+        let model_settings_xml = self
+            .download_project_file(model_settings_rel, Some(2))
+            .map(|o| String::from_utf8_lossy(&o.data).into_owned())
+            .unwrap_or_default();
+        let slice_info_xml = String::from_utf8_lossy(
+            &self.download_project_file(slice_info_rel, Some(3))?.data,
+        )
+        .into_owned();
+        let parsed = parse_skip_objects_slice_info(&slice_info_xml, plate);
+        Ok(SkipObjectsBundle {
+            plate_index: plate,
+            pick_png,
+            model_settings_xml,
+            slice_info_xml,
+            parsed,
+        })
     }
 
     /// `TASK_CANCEL` (`cmdtype=0x1000`) for one or more in-flight CTRL sequences.
@@ -1427,6 +1521,277 @@ impl<S: Read + Write> Tunnel6000Client<S> {
             "upload: missing terminal completion reply".into(),
         ))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Skip Objects (`mem:/16` `get_project_file` + `slice_info.config` + `pick_<N>.png`)
+// ---------------------------------------------------------------------------
+
+/// One printable object parsed from `Metadata/slice_info.config` (`ModelSettingHelper`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkipObjectMeta {
+    pub identify_id: u32,
+    pub name: String,
+}
+
+/// Plate-level Skip Objects metadata parsed from `Metadata/slice_info.config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlateSkipInfo {
+    pub plate_index: u32,
+    pub label_object_enabled: bool,
+    pub objects: Vec<SkipObjectMeta>,
+}
+
+impl PlateSkipInfo {
+    /// True when the plate supports skipping (`label_object_enabled` and `<= 64` objects,
+    /// matching BambuStudio `PartSkipDialog::UpdateApplyButtonStatus`).
+    pub fn can_skip(&self) -> bool {
+        self.label_object_enabled
+            && !self.objects.is_empty()
+            && self.objects.len() <= SKIP_OBJECTS_MAX_COUNT
+    }
+}
+
+/// Bundle returned by `download_skip_objects_bundle` (`mem:/16` `get_project_file`).
+#[derive(Debug, Clone)]
+pub struct SkipObjectsBundle {
+    pub plate_index: u32,
+    pub pick_png: Vec<u8>,
+    pub model_settings_xml: String,
+    pub slice_info_xml: String,
+    pub parsed: PlateSkipInfo,
+}
+
+/// Decode a 24-bit object `identify_id` from a `Metadata/pick_<N>.png` pixel `(R, G, B)`.
+///
+/// Mirrors BambuStudio `SkipPartCanvas::SkipIdHelper::reverse()` (`SkipPartCanvas.hpp:32-57`,
+/// `SkipPartCanvas.cpp:102-104,461-464`): `value = R | (G << 8) | (B << 16)`.
+pub fn decode_pick_image_rgb(r: u8, g: u8, b: u8) -> u32 {
+    u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+}
+
+/// Look up the object `identify_id` at `(x, y)` in a decoded RGBA8 `pick_<N>.png` buffer.
+/// Returns `0` for background or out-of-bounds pixels.
+pub fn pick_image_id_at(rgba: &[u8], width: u32, height: u32, x: u32, y: u32) -> u32 {
+    if x >= width || y >= height {
+        return 0;
+    }
+    let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+    if idx + 3 >= rgba.len() {
+        return 0;
+    }
+    if rgba[idx + 3] == 0 {
+        return 0;
+    }
+    decode_pick_image_rgb(rgba[idx], rgba[idx + 1], rgba[idx + 2])
+}
+
+/// Scan a decoded RGBA8 `pick_<N>.png` image and return each non-zero object ID's pixel
+/// bounding box `(min_x, min_y, max_x, max_y)`.
+pub fn extract_pick_image_bounds(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> std::collections::BTreeMap<u32, (u32, u32, u32, u32)> {
+    let mut bounds: std::collections::BTreeMap<u32, (u32, u32, u32, u32)> =
+        std::collections::BTreeMap::new();
+    let total_px = (width as usize).saturating_mul(height as usize);
+    if rgba.len() < total_px.saturating_mul(4) {
+        return bounds;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let id = pick_image_id_at(rgba, width, height, x, y);
+            if id == 0 {
+                continue;
+            }
+            bounds
+                .entry(id)
+                .and_modify(|(min_x, min_y, max_x, max_y)| {
+                    *min_x = (*min_x).min(x);
+                    *min_y = (*min_y).min(y);
+                    *max_x = (*max_x).max(x);
+                    *max_y = (*max_y).max(y);
+                })
+                .or_insert((x, y, x, y));
+        }
+    }
+    bounds
+}
+
+/// Parse `Metadata/slice_info.config` XML for a specific 1-based `plate_idx`, matching
+/// BambuStudio `ModelSettingHelper` (`SkipPartCanvas.cpp:689-738`).
+pub fn parse_skip_objects_slice_info(xml: &str, plate_idx: u32) -> PlateSkipInfo {
+    let mut plates: Vec<PlateSkipInfo> = Vec::new();
+    let mut current: Option<PlateSkipInfo> = None;
+
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = xml[i..].find('<') else {
+            break;
+        };
+        let start = i + rel_lt + 1;
+        let Some(rel_gt) = xml[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_gt;
+        i = end + 1;
+
+        let raw_tag = xml[start..end].trim();
+        if raw_tag.is_empty() || raw_tag.starts_with('?') || raw_tag.starts_with('!') {
+            continue;
+        }
+        if let Some(closing) = raw_tag.strip_prefix('/') {
+            if closing.trim().eq_ignore_ascii_case("plate") {
+                if let Some(plate) = current.take() {
+                    plates.push(plate);
+                }
+            }
+            continue;
+        }
+        let self_closing = raw_tag.ends_with('/');
+        let tag_body = raw_tag.trim_end_matches('/').trim();
+        let mut split_at = tag_body.len();
+        for (idx, ch) in tag_body.char_indices() {
+            if ch.is_ascii_whitespace() {
+                split_at = idx;
+                break;
+            }
+        }
+        let name = &tag_body[..split_at];
+        let attrs_str = tag_body[split_at..].trim();
+
+        if name.eq_ignore_ascii_case("plate") {
+            let p = PlateSkipInfo::default();
+            if self_closing {
+                plates.push(p);
+            } else {
+                current = Some(p);
+            }
+        } else if name.eq_ignore_ascii_case("metadata") {
+            if let Some(plate) = current.as_mut() {
+                let attrs = parse_xml_attrs(attrs_str);
+                let key = attrs.get("key").map(String::as_str).unwrap_or("");
+                let val = attrs.get("value").map(String::as_str).unwrap_or("");
+                if key == "index" {
+                    if let Ok(n) = val.trim().parse::<u32>() {
+                        plate.plate_index = n;
+                    }
+                } else if key == "label_object_enabled" {
+                    plate.label_object_enabled = val.trim().eq_ignore_ascii_case("true");
+                }
+            }
+        } else if name.eq_ignore_ascii_case("object") {
+            if let Some(plate) = current.as_mut() {
+                let attrs = parse_xml_attrs(attrs_str);
+                if let Some(id_str) = attrs.get("identify_id") {
+                    if let Ok(id) = id_str.trim().parse::<u32>() {
+                        let obj_name = attrs
+                            .get("name")
+                            .cloned()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("Object #{id}"));
+                        plate.objects.push(SkipObjectMeta {
+                            identify_id: id,
+                            name: obj_name,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(plate) = current {
+        plates.push(plate);
+    }
+
+    if let Some(exact) = plates.iter().find(|p| p.plate_index == plate_idx) {
+        return exact.clone();
+    }
+    if plates.len() == 1 {
+        let mut p = plates.remove(0);
+        if p.plate_index == 0 {
+            p.plate_index = plate_idx.max(1);
+        }
+        return p;
+    }
+    PlateSkipInfo {
+        plate_index: plate_idx.max(1),
+        label_object_enabled: false,
+        objects: Vec::new(),
+    }
+}
+
+fn parse_xml_attrs(input: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut chars = input.char_indices().peekable();
+    while let Some(&(pos, ch)) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        let key_start = pos;
+        let mut key_end = key_start;
+        while let Some(&(p, c)) = chars.peek() {
+            if c == '=' || c.is_ascii_whitespace() {
+                key_end = p;
+                break;
+            }
+            chars.next();
+            key_end = p + c.len_utf8();
+        }
+        let key = input[key_start..key_end].trim();
+        while let Some(&(_, c)) = chars.peek() {
+            if c.is_ascii_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if !matches!(chars.peek(), Some(&(_, '='))) {
+            continue;
+        }
+        chars.next();
+        while let Some(&(_, c)) = chars.peek() {
+            if c.is_ascii_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let Some(&(qpos, quote)) = chars.peek() else {
+            break;
+        };
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        chars.next();
+        let val_start = qpos + quote.len_utf8();
+        let mut val_end = val_start;
+        while let Some(&(p, c)) = chars.peek() {
+            chars.next();
+            if c == quote {
+                val_end = p;
+                break;
+            }
+            val_end = p + c.len_utf8();
+        }
+        if !key.is_empty() {
+            map.insert(key.to_string(), unescape_xml_entities(&input[val_start..val_end]));
+        }
+    }
+    map
+}
+
+fn unescape_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -1862,5 +2227,83 @@ mod tests {
 
         let all = filter_entries_by_storage(entries, "");
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn ctrl_setup_has_trailing_double_newline_and_t_av_modes() {
+        let s1 = build_ctrl_setup_json("31B800000000001", "02.08.02.61", 1);
+        assert!(s1.ends_with("\n\n"));
+        assert!(s1.contains("\"t_av\":1"));
+
+        let s0 = build_ctrl_setup_json("", "02.08.02.61", 0);
+        assert!(s0.ends_with("\n\n"));
+        assert!(s0.contains("\"t_av\":0"));
+    }
+
+    #[test]
+    fn skip_objects_mem16_req_xml_parser_and_pick_image_rgb_decoding() {
+        let param_bytes = build_mem_download_param(1, "Metadata/pick_1.png");
+        let param_val: Value = serde_json::from_slice(&param_bytes).unwrap();
+        assert_eq!(param_val["command"], "get_project_file");
+        assert_eq!(param_val["file_rel_path"], "Metadata/pick_1.png");
+        assert_eq!(param_val["peer_host"], "studio");
+
+        let req = build_file_download_req(
+            7,
+            PROJECT_FILE_MEM_PATH,
+            0,
+            None,
+            Some(param_bytes.len()),
+        );
+        assert_eq!(req["req"]["path"], "mem:/16");
+        assert_eq!(req["req"]["mem_dl_param_size"], param_bytes.len());
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <plate>
+    <metadata key="index" value="1"/>
+    <metadata key="label_object_enabled" value="true"/>
+    <object identify_id="1" name="Gear &amp; Housing"/>
+    <object identify_id="258" name="Carrier &quot;B&quot;"/>
+    <object identify_id="3" name="Cap"/>
+  </plate>
+  <plate>
+    <metadata key="index" value="2"/>
+    <metadata key="label_object_enabled" value="false"/>
+    <object identify_id="9" name="Other Plate"/>
+  </plate>
+</config>"#;
+        let p1 = parse_skip_objects_slice_info(xml, 1);
+        assert!(p1.label_object_enabled);
+        assert!(p1.can_skip());
+        assert_eq!(p1.objects.len(), 3);
+        assert_eq!(p1.objects[0].identify_id, 1);
+        assert_eq!(p1.objects[0].name, "Gear & Housing");
+        assert_eq!(p1.objects[1].identify_id, 258);
+        assert_eq!(p1.objects[1].name, "Carrier \"B\"");
+        assert_eq!(p1.objects[2].identify_id, 3);
+
+        let p2 = parse_skip_objects_slice_info(xml, 2);
+        assert!(!p2.label_object_enabled);
+        assert!(!p2.can_skip());
+        assert_eq!(p2.objects.len(), 1);
+        assert_eq!(p2.objects[0].identify_id, 9);
+
+        // RGB -> identify_id: R | (G << 8) | (B << 16)
+        assert_eq!(decode_pick_image_rgb(0x02, 0x01, 0x00), 258);
+
+        // 2x2 RGBA test image
+        let rgba = vec![
+            0, 0, 0, 255, // (0,0) background
+            1, 0, 0, 255, // (1,0) id=1
+            2, 1, 0, 255, // (0,1) id=258
+            1, 0, 0, 255, // (1,1) id=1
+        ];
+        assert_eq!(pick_image_id_at(&rgba, 2, 2, 0, 0), 0);
+        assert_eq!(pick_image_id_at(&rgba, 2, 2, 1, 0), 1);
+        assert_eq!(pick_image_id_at(&rgba, 2, 2, 0, 1), 258);
+        let bounds = extract_pick_image_bounds(&rgba, 2, 2);
+        assert_eq!(bounds.get(&1), Some(&(1, 0, 1, 1)));
+        assert_eq!(bounds.get(&258), Some(&(0, 1, 0, 1)));
     }
 }

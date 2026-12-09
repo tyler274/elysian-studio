@@ -29,7 +29,7 @@ use crate::tunnel6000::{
     parse_media_ability_reply, reply_has_mem_dl_param, wire_cmdtype, wire_result, wire_sequence,
     wrap_ctrl_json, wrap_ctrl_json_with_binary, DownloadOutcome, FileEntry, MediaAbility,
     CMD_FILE_DOWNLOAD, CMD_LIST_INFO, CMD_REQUEST_MEDIA_ABILITY, PRINTER_PREVIEW_MEM_PATH,
-    RESULT_CONTINUE, RESULT_OK,
+    PROJECT_FILE_MEM_PATH, RESULT_CONTINUE, RESULT_OK,
 };
 
 #[allow(unused_imports)]
@@ -674,6 +674,45 @@ pub fn tutk_download_file(
         Some(p) => wrap_ctrl_json_with_binary(&req, p),
         None => wrap_ctrl_json(&req),
     };
+    sess.send_ctrl(&payload)?;
+
+    let mut acc = TutkDownloadAccum::default();
+    loop {
+        let (reply, chunk) =
+            recv_tutk_ctrl_matching(&mut sess, CMD_FILE_DOWNLOAD, seq, deadline, &cancelled)?;
+        match acc.feed(&reply, &chunk)? {
+            DownloadStep::Continue => continue,
+            DownloadStep::Complete(outcome) => return Ok(outcome),
+        }
+    }
+}
+
+/// Download an active project-file asset (`Metadata/pick_<N>.png`, `Metadata/slice_info.config`,
+/// `Metadata/plate_<N>.png`, etc.) via `mem:/16` (`get_project_file`) over remote TUTK `0x3001`.
+pub fn tutk_download_project_file(
+    creds: &CameraCreds,
+    lan_hint: Option<Ipv4Addr>,
+    file_rel_path: &str,
+    timeout: Duration,
+) -> Result<DownloadOutcome, CameraError> {
+    if file_rel_path.is_empty() {
+        return Err(CameraError::Message(
+            "TUTK project file download: empty file_rel_path".into(),
+        ));
+    }
+    let deadline = Instant::now() + timeout;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut sess = connect_tutk_ctrl_ready(creds, lan_hint, deadline, &cancelled)?;
+    let seq = 1u32;
+    let mem_param = build_mem_download_param(seq, file_rel_path);
+    let req = build_file_download_req(
+        seq,
+        PROJECT_FILE_MEM_PATH,
+        0,
+        None,
+        Some(mem_param.len()),
+    );
+    let payload = wrap_ctrl_json_with_binary(&req, &mem_param);
     sess.send_ctrl(&payload)?;
 
     let mut acc = TutkDownloadAccum::default();

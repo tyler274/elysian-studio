@@ -1261,6 +1261,12 @@ impl crate::App {
                 if let Some(rack) = self.rack_pane() {
                     right = right.push(rack);
                 }
+                if let Some(hw_mods) = self
+                    .device_ext
+                    .view_h2c_hardware_modules_card(&self.machine)
+                {
+                    right = right.push(hw_mods.map(Message::DeviceExt));
+                }
                 right = right
                     .push(self.ams_pane())
                     .push(
@@ -1718,6 +1724,24 @@ pub(crate) fn retain_machine(prev: &MachineState, mut next: MachineState) -> Mac
     }
     if !next.print_options.parsed && prev.print_options.parsed {
         next.print_options = prev.print_options.clone();
+    }
+    if next.plate_idx.is_none() && prev.plate_idx.is_some() {
+        next.plate_idx = prev.plate_idx;
+    }
+    if next.print_job_filament_mapping.is_empty() && !prev.print_job_filament_mapping.is_empty() {
+        next.print_job_filament_mapping = prev.print_job_filament_mapping.clone();
+    }
+    if !next.fila_switch.installed && prev.fila_switch.installed {
+        next.fila_switch = prev.fila_switch.clone();
+    }
+    if next.ext_tool.tool_type.is_empty()
+        && next.ext_tool.mount == 0
+        && next.ext_tool.laser_power.is_none()
+        && (!prev.ext_tool.tool_type.is_empty()
+            || prev.ext_tool.mount != 0
+            || prev.ext_tool.laser_power.is_some())
+    {
+        next.ext_tool = prev.ext_tool.clone();
     }
     next
 }

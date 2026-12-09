@@ -271,6 +271,27 @@ struct EngineTokens {
     access_token: String,
     refresh_token: String,
     country_code: String,
+    encrypted_engine_conf_bytes: Option<usize>,
+}
+
+/// Inspect a `BambuNetworkEngine.conf` byte slice without logging any secret content.
+/// Returns `Some(byte_len)` when the file is non-UTF-8 / encrypted binary (stock VMProtected plugin).
+pub fn detect_encrypted_engine_conf(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace());
+    let looks_json = trimmed.is_some_and(|idx| bytes[idx] == b'{');
+    if looks_json && std::str::from_utf8(bytes).is_ok() {
+        return None;
+    }
+    Some(bytes.len())
+}
+
+fn encrypted_engine_conf_note(byte_len: usize) -> String {
+    format!(
+        "BambuNetworkEngine.conf ({byte_len} bytes) is encrypted binary (VMProtected stock plugin format); cloud tokens cannot be imported without vendor keys — sign in via OAuth browser login or supply obn.auth.json."
+    )
 }
 
 fn scan_engine_tokens() -> EngineTokens {
@@ -310,7 +331,16 @@ fn scan_engine_dir(dir: &Path, found: &mut EngineTokens) {
         if !interesting {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if name == "bambunetworkengine.conf" {
+            if let Some(len) = detect_encrypted_engine_conf(&bytes) {
+                found.encrypted_engine_conf_bytes = Some(len);
+                continue;
+            }
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         merge_engine_text(&text, found);
@@ -554,6 +584,11 @@ pub(crate) fn auto_import_from_studio_if_needed(
             next_session.region = "cn".into();
             session_dirty = true;
         }
+        if next_session.access_token.is_empty() {
+            if let Some(len) = tokens.encrypted_engine_conf_bytes {
+                summary.notes.push(encrypted_engine_conf_note(len));
+            }
+        }
     }
     if next_session.region.is_empty() && !summary.region.is_empty() {
         next_session.region = summary.region.clone();
@@ -616,7 +651,7 @@ pub(crate) fn auto_import_from_studio_if_needed(
         }
     }
 
-    if changed {
+    if changed || !summary.notes.is_empty() {
         Some(summary)
     } else {
         None
@@ -707,6 +742,14 @@ pub fn import_studio(
         }
         if tokens.country_code.is_empty() {
             tokens.country_code = extra.country_code;
+        }
+        if tokens.encrypted_engine_conf_bytes.is_none() {
+            tokens.encrypted_engine_conf_bytes = extra.encrypted_engine_conf_bytes;
+        }
+    }
+    if tokens.access_token.is_empty() {
+        if let Some(len) = tokens.encrypted_engine_conf_bytes {
+            imported.notes.push(encrypted_engine_conf_note(len));
         }
     }
     if imported.region.is_empty() {
@@ -958,6 +1001,34 @@ mod tests {
             Some("11223344")
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn encrypted_binary_engine_conf_emits_non_fatal_diagnostic() {
+        assert_eq!(
+            detect_encrypted_engine_conf(br#"{"accessToken":"tok"}"#),
+            None
+        );
+        let binary_blob = vec![0xD3, 0x1A, 0x00, 0xFF, 0x89, 0x42];
+        assert_eq!(detect_encrypted_engine_conf(&binary_blob), Some(6));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bambu-enc-engine-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let studio = tmp.join("studio");
+        let out = tmp.join("cfg");
+        std::fs::create_dir_all(&studio).unwrap();
+        std::fs::write(studio.join("BambuNetworkEngine.conf"), &binary_blob).unwrap();
+
+        let summary = auto_import_from_studio_if_needed(&studio, &out).unwrap();
+        assert!(summary
+            .notes
+            .iter()
+            .any(|n| n.contains("encrypted binary") && n.contains("OAuth")));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

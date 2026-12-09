@@ -440,18 +440,96 @@ pub fn refresh_nozzle(sequence_id: u64) -> String {
     .to_string()
 }
 
+/// Physical nozzle/extruder position ID constants matching BambuStudio `DevDefs.h:98-106`.
+///
+/// IMPORTANT: Hardware/wire IDs are opposite of logical slicer IDs (`LOGIC_L=0, LOGIC_R=1`):
+/// - `0` (`MAIN_EXTRUDER_ID`) = Physical **Right** (`R`)
+/// - `1` (`DEPUTY_EXTRUDER_ID`) = Physical **Left** (`L`)
+/// - `0x10 + slot_id` (`16..=21`) = H2C Vortex induction rack slots **R1..R6**
+pub const PHYSICAL_EXTRUDER_RIGHT: i32 = 0;
+pub const PHYSICAL_EXTRUDER_LEFT: i32 = 1;
+pub const VORTEX_RACK_POS_BASE: i32 = 0x10;
+
 /// One logical nozzle group for `print.get_auto_nozzle_mapping` (V1).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AutoNozzleGroup {
     pub id: i32,
-    /// 1-based extruder id.
+    /// 1-based extruder id (`1` = logical left, `2` = logical right).
     pub ext: i32,
     pub dia: f32,
-    /// Volume / flow type label (e.g. `"Standard"`, `"HighFlow"`).
+    /// Volume / flow type label (`"Standard"`, `"High Flow"`, `"TPU Flow"`).
     pub vol: String,
 }
 
-/// C++ `DevMappingNozzle` (`print.get_auto_nozzle_mapping`, V1 shape).
+/// One filament entry in `print.get_auto_nozzle_mapping` (V0, `DevMappingNozzle.cpp:122-133`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoNozzleFilaInfo {
+    /// 1-based filament index (`fila.id + 1`).
+    pub id: i32,
+    /// `1` = logical left, `2` = logical right.
+    pub direction: i32,
+    pub group: i32,
+    /// Nozzle diameter formatted with 2 decimals (e.g. `"0.40"`).
+    pub nozzle_d: String,
+    /// `"Standard"` or `"High Flow"`.
+    pub nozzle_v: String,
+    /// Filament ID/category (e.g. `"GFA00"`).
+    pub cate: String,
+    /// RGBA/RGB hex color (e.g. `"#00AE42"`).
+    pub color: String,
+}
+
+/// One physical nozzle entry in `print.get_auto_nozzle_mapping` (V0, `DevMappingNozzle.cpp:138-174`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoNozzlePhysicalInfo {
+    /// `0` = Right (or `replace_nozzle_tar`), `1` = Left, `0x10 + rack_id` = Vortex rack R1..R6.
+    pub pos: i32,
+    /// Diameter formatted with 2 decimals (e.g. `"0.40"`).
+    pub nozzle_d: String,
+    /// `"Standard"` or `"High Flow"`.
+    pub nozzle_v: String,
+    pub wear: f32,
+    pub cate: String,
+    pub color: String,
+}
+
+/// Parameters for `print.get_auto_nozzle_mapping` V0 (`DevMappingNozzle::CtrlGetAutoNozzleMappingV0`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AutoNozzleMappingV0Params {
+    pub calibration: i32,
+    pub extrude_cali_manual_mode: i32,
+    /// First-use order per 1-based filament slot (`-1` for unused slots).
+    pub filament_seq: Vec<i32>,
+    /// Packed `(ams_id << 8) | slot_id` pairs keyed by 0-based filament index (padded to 33 with `0xFFFF`).
+    pub ams_slots: Vec<(usize, u16)>,
+    pub fila_info: Vec<AutoNozzleFilaInfo>,
+    pub nozzle_info: Vec<AutoNozzlePhysicalInfo>,
+}
+
+/// Parsed reply from `print.get_auto_nozzle_mapping` (`DevMappingNozzle::ParseAutoNozzleMapping`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AutoNozzleMappingReply {
+    pub sequence_id: String,
+    pub result: String,
+    pub reason: String,
+    pub errno: i32,
+    pub version: i32,
+    pub mapping_type: String,
+    /// Physical nozzle position IDs indexed by filament/group (`0=R, 1=L, 16..=21=R1..R6`).
+    pub mapping: Vec<i32>,
+    pub detail: Value,
+}
+
+impl AutoNozzleMappingReply {
+    pub fn is_ok(&self) -> bool {
+        self.errno == 0
+            && (self.result.eq_ignore_ascii_case("success")
+                || self.result.eq_ignore_ascii_case("ok")
+                || (!self.mapping.is_empty() && !self.result.eq_ignore_ascii_case("fail")))
+    }
+}
+
+/// C++ `DevMappingNozzle::CtrlGetAutoNozzleMappingV1` (`print.get_auto_nozzle_mapping`, V1 shape).
 pub fn get_auto_nozzle_mapping(sequence_id: u64, groups: &[AutoNozzleGroup]) -> String {
     serde_json::json!({
         "print": {
@@ -462,6 +540,57 @@ pub fn get_auto_nozzle_mapping(sequence_id: u64, groups: &[AutoNozzleGroup]) -> 
         }
     })
     .to_string()
+}
+
+/// C++ `DevMappingNozzle::CtrlGetAutoNozzleMappingV0` (`print.get_auto_nozzle_mapping`, V0 shape).
+pub fn get_auto_nozzle_mapping_v0(sequence_id: u64, params: &AutoNozzleMappingV0Params) -> String {
+    let mut ams_mapping = vec![0xFFFFi32; 33];
+    for &(fila_idx, packed) in &params.ams_slots {
+        if let Some(slot) = ams_mapping.get_mut(fila_idx + 1) {
+            *slot = i32::from(packed);
+        }
+    }
+    serde_json::json!({
+        "print": {
+            "sequence_id": sequence_id.to_string(),
+            "command": "get_auto_nozzle_mapping",
+            "calibration": params.calibration,
+            "extrude_cali_manual_mode": params.extrude_cali_manual_mode,
+            "filament_seq": params.filament_seq,
+            "ams_mapping": ams_mapping,
+            "fila_info": params.fila_info,
+            "nozzle_info": params.nozzle_info,
+        }
+    })
+    .to_string()
+}
+
+/// Parse an MQTT reply to `print.get_auto_nozzle_mapping` (`DevMappingNozzle.cpp:244-268`).
+pub fn parse_auto_nozzle_mapping_reply(payload: &str) -> Option<AutoNozzleMappingReply> {
+    let v: Value = serde_json::from_str(payload).ok()?;
+    let print = v.get("print").unwrap_or(&v);
+    if print.get("command").and_then(Value::as_str) != Some("get_auto_nozzle_mapping") {
+        return None;
+    }
+    let mapping = print
+        .get("mapping")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64().map(|n| n as i32))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(AutoNozzleMappingReply {
+        sequence_id: textish(print, "sequence_id").unwrap_or_default(),
+        result: textish(print, "result").unwrap_or_default(),
+        reason: textish(print, "reason").unwrap_or_default(),
+        errno: optional_i32(print, "errno").unwrap_or(0),
+        version: optional_i32(print, "version").unwrap_or(0),
+        mapping_type: textish(print, "type").unwrap_or_default(),
+        mapping,
+        detail: print.get("detail").cloned().unwrap_or(Value::Null),
+    })
 }
 
 // ============================================================================
@@ -1793,6 +1922,21 @@ pub fn merge_push_status(state: &mut MachineState, payload: &Value) -> bool {
             })
             .collect();
     }
+    if let Some(plate_idx) = optional_u32(print, "plate_idx") {
+        if plate_idx > 0 {
+            state.plate_idx = Some(plate_idx);
+        }
+    }
+    if let Some(mapping) = print.get("mapping").and_then(Value::as_array) {
+        state.print_job_filament_mapping = mapping
+            .iter()
+            .filter_map(|v| {
+                v.as_u64()
+                    .map(|n| n as u16)
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+            })
+            .collect();
+    }
 
     // Legacy flat temperatures (keep fractional precision when present)
     let has_flat_nozzle = print.get("nozzle_temper").is_some();
@@ -1913,6 +2057,9 @@ pub fn merge_push_status(state: &mut MachineState, payload: &Value) -> bool {
         state.cfg = parse_fun(cfg_val);
         if state.cfg_bit(2) {
             state.upgrade_state.force_upgrade = true;
+        }
+        if state.cfg_bit(42) {
+            state.ipcam.liveview_preview = true;
         }
     }
     if let Some(aux_val) = print.get("aux") {
@@ -4277,5 +4424,57 @@ mod tests {
         assert!(mqtt_report_rejected(
             r#"{"liveview":{"command":"prepare","err_code":84033543,"sequence_id":"21143"}}"#
         ));
+    }
+
+    #[test]
+    fn auto_nozzle_mapping_v0_and_reply_and_cfg_bit42_and_plate_idx() {
+        assert_eq!(PHYSICAL_EXTRUDER_RIGHT, 0);
+        assert_eq!(PHYSICAL_EXTRUDER_LEFT, 1);
+        assert_eq!(VORTEX_RACK_POS_BASE, 0x10);
+
+        let params = AutoNozzleMappingV0Params {
+            calibration: 1,
+            extrude_cali_manual_mode: 0,
+            filament_seq: vec![1, 2],
+            ams_slots: vec![(0, 0x0000), (1, 0x0001)],
+            fila_info: vec![AutoNozzleFilaInfo {
+                id: 1,
+                direction: 0,
+                group: 0,
+                nozzle_d: "0.4".into(),
+                nozzle_v: "1".into(),
+                cate: "PLA".into(),
+                color: "00AE42FF".into(),
+            }],
+            nozzle_info: vec![AutoNozzlePhysicalInfo {
+                pos: i32::from(PHYSICAL_EXTRUDER_RIGHT),
+                nozzle_d: "0.4".into(),
+                nozzle_v: "1".into(),
+                wear: 0.0,
+                cate: "PLA".into(),
+                color: "00AE42FF".into(),
+            }],
+        };
+        let req: Value =
+            serde_json::from_str(&get_auto_nozzle_mapping_v0(42, &params)).unwrap();
+        assert_eq!(req["print"]["command"], "get_auto_nozzle_mapping");
+        assert_eq!(req["print"]["calibration"], 1);
+        assert_eq!(req["print"]["nozzle_info"][0]["pos"], 0);
+        assert_eq!(req["print"]["ams_mapping"].as_array().unwrap().len(), 33);
+
+        let reply_raw = r#"{"print":{"command":"get_auto_nozzle_mapping","sequence_id":"42","version":1,"errno":0,"result":"success","mapping":[16,1,17]}}"#;
+        let parsed = parse_auto_nozzle_mapping_reply(reply_raw).unwrap();
+        assert!(parsed.is_ok());
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.mapping, vec![16, 1, 17]);
+
+        // push_status: plate_idx, print.mapping, and print.cfg bit 42 (0x40000000000)
+        let push = r#"{"print":{"command":"push_status","plate_idx":2,"mapping":[0,1,255],"cfg":"40000000000"}}"#;
+        let st = parse_push_status(push).unwrap();
+        assert_eq!(st.plate_idx, Some(2));
+        assert_eq!(st.print_job_filament_mapping, vec![0, 1, 255]);
+        assert!(st.cfg_bit(42));
+        assert!(st.supports_liveview_preview());
+        assert!(st.ipcam.liveview_preview);
     }
 }
