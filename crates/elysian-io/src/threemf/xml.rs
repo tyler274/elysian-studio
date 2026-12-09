@@ -24,6 +24,18 @@ pub(super) fn parse_transform(s: &str) -> Mat4 {
     )
 }
 
+/// Format a column-major [`Mat4`] as a 3MF 4×3 (12-number) `transform` string.
+pub(super) fn format_transform(m: Mat4) -> String {
+    let c0 = m.x_axis;
+    let c1 = m.y_axis;
+    let c2 = m.z_axis;
+    let c3 = m.w_axis;
+    format!(
+        "{} {} {} {} {} {} {} {} {} {} {} {}",
+        c0.x, c0.y, c0.z, c1.x, c1.y, c1.z, c2.x, c2.y, c2.z, c3.x, c3.y, c3.z
+    )
+}
+
 pub(super) fn unit_factor(unit: &str) -> f32 {
     match unit {
         "micron" => 0.001,

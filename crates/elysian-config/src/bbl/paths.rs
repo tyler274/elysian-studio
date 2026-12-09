@@ -308,6 +308,268 @@ pub fn list_studio_user_filaments() -> Vec<BblProfileEntry> {
     out
 }
 
+/// Discovered Bambu Studio machine, process, and filament presets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StudioPresetSet {
+    pub machines: Vec<BblProfileEntry>,
+    pub processes: Vec<BblProfileEntry>,
+    pub filaments: Vec<BblProfileEntry>,
+}
+
+/// Discover Bambu Studio presets from `~/.config/BambuStudio/system/BBL`,
+/// `~/.config/BambuStudio/user/*/{machine,process,filament}`, and fallback to
+/// bundled `BambuStudio/resources/profiles/BBL`.
+pub fn discover_studio_presets() -> StudioPresetSet {
+    let studio_dir = xdg_config_home().join("BambuStudio");
+    let mut set = discover_studio_presets_in(&studio_dir);
+    merge_fallback_entries(
+        &mut set.machines,
+        list_instantiated_bbl_profiles(BblProfileKind::Machine),
+    );
+    merge_fallback_entries(
+        &mut set.processes,
+        list_instantiated_bbl_profiles(BblProfileKind::Process),
+    );
+    merge_fallback_entries(
+        &mut set.filaments,
+        list_instantiated_bbl_profiles(BblProfileKind::Filament),
+    );
+    set
+}
+
+/// Discover Bambu Studio presets rooted at a specific BambuStudio config dir
+/// (containing `system/BBL/{machine,process,filament}` and `user/*/...`).
+pub fn discover_studio_presets_in(studio_dir: &Path) -> StudioPresetSet {
+    StudioPresetSet {
+        machines: discover_studio_kind(studio_dir, BblProfileKind::Machine),
+        processes: discover_studio_kind(studio_dir, BblProfileKind::Process),
+        filaments: discover_studio_kind(studio_dir, BblProfileKind::Filament),
+    }
+}
+
+fn discover_studio_kind(studio_dir: &Path, kind: BblProfileKind) -> Vec<BblProfileEntry> {
+    let mut by_name: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+
+    // 1. System BBL presets (only `instantiation: true` concrete presets).
+    let sys_dir = studio_dir.join("system").join("BBL").join(kind.dir_name());
+    for entry in list_json_entries_with_names(&sys_dir) {
+        if json_instantiation_enabled(&entry.path) {
+            by_name.insert(entry.name, entry.path);
+        }
+    }
+
+    // 2. User presets under `user/*/{machine,process,filament}` override system presets.
+    // Bambu Studio user JSONs often omit `"instantiation"`, so include them unless
+    // `"instantiation"` is explicitly set to false.
+    let user_root = studio_dir.join("user");
+    if let Ok(users) = std::fs::read_dir(&user_root) {
+        let mut user_dirs: Vec<PathBuf> = users
+            .flatten()
+            .map(|e| e.path().join(kind.dir_name()))
+            .filter(|p| p.is_dir())
+            .collect();
+        user_dirs.sort();
+        for dir in user_dirs {
+            for entry in list_json_entries_with_names(&dir) {
+                if !json_instantiation_explicitly_false(&entry.path) {
+                    by_name.insert(entry.name, entry.path);
+                }
+            }
+        }
+    }
+
+    by_name
+        .into_iter()
+        .map(|(name, path)| BblProfileEntry { name, path })
+        .collect()
+}
+
+fn merge_fallback_entries(target: &mut Vec<BblProfileEntry>, fallback: Vec<BblProfileEntry>) {
+    if fallback.is_empty() {
+        return;
+    }
+    let mut by_name: std::collections::BTreeMap<String, PathBuf> = fallback
+        .into_iter()
+        .map(|e| (e.name, e.path))
+        .collect();
+    for e in target.drain(..) {
+        by_name.insert(e.name, e.path);
+    }
+    target.extend(
+        by_name
+            .into_iter()
+            .map(|(name, path)| BblProfileEntry { name, path }),
+    );
+}
+
+fn list_json_entries_with_names(dir: &Path) -> Vec<BblProfileEntry> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<BblProfileEntry> = entries
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .map(|e| {
+            let path = e.path();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("profile")
+                .to_string();
+            let name = json_profile_string(&path, "name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(stem);
+            BblProfileEntry { name, path }
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn json_instantiation_explicitly_false(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    match value.get("instantiation") {
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("false"),
+        _ => false,
+    }
+}
+
+/// Active presets, filament colors, recent projects, and theme from `BambuStudio.conf`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BambuStudioBootstrap {
+    pub machine: Option<String>,
+    pub process: Option<String>,
+    pub filaments: Vec<String>,
+    pub filament_colors: Vec<String>,
+    pub recent_projects: Vec<PathBuf>,
+    pub dark_mode: Option<bool>,
+}
+
+/// Read `~/.config/BambuStudio/BambuStudio.conf` if present and valid JSON.
+pub fn read_bambu_studio_bootstrap() -> Option<BambuStudioBootstrap> {
+    let path = xdg_config_home()
+        .join("BambuStudio")
+        .join("BambuStudio.conf");
+    read_bambu_studio_bootstrap_from(&path)
+}
+
+/// Read a Bambu Studio `BambuStudio.conf` JSON file from an explicit path.
+pub fn read_bambu_studio_bootstrap_from(conf_path: &Path) -> Option<BambuStudioBootstrap> {
+    let text = std::fs::read_to_string(conf_path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let root = value.as_object()?;
+    let mut out = BambuStudioBootstrap::default();
+
+    if let Some(presets) = root.get("presets").and_then(Value::as_object) {
+        out.machine = presets
+            .get("machine")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.process = presets
+            .get("process")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(fils) = presets.get("filaments") {
+            match fils {
+                Value::Array(items) => {
+                    out.filaments = items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+                Value::String(s) => {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        out.filaments.push(t.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(colors) = presets.get("filament_colors") {
+            match colors {
+                Value::String(s) => {
+                    out.filament_colors = s
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+                Value::Array(items) => {
+                    out.filament_colors = items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(recents) = root.get("recent_projects") {
+        match recents {
+            Value::Object(map) => {
+                let mut pairs: Vec<(&String, &str)> = map
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| (k, s)))
+                    .collect();
+                pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+                out.recent_projects = pairs.into_iter().map(|(_, p)| PathBuf::from(p)).collect();
+            }
+            Value::Array(items) => {
+                out.recent_projects = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(app) = root.get("app").and_then(Value::as_object) {
+        if let Some(v) = app.get("dark_color_mode") {
+            out.dark_mode = match v {
+                Value::Bool(b) => Some(*b),
+                Value::Number(n) => n.as_i64().map(|x| x != 0),
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" => Some(true),
+                    "0" | "false" | "no" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            };
+        }
+    }
+
+    Some(out)
+}
+
 pub(super) fn filament_file_stem(name: &str) -> String {
     let s: String = name
         .chars()
@@ -321,6 +583,13 @@ pub(super) fn filament_file_stem(name: &str) -> String {
     } else {
         s
     }
+}
+
+pub(super) fn studio_system_bbl_dir() -> PathBuf {
+    xdg_config_home()
+        .join("BambuStudio")
+        .join("system")
+        .join("BBL")
 }
 
 fn xdg_config_home() -> PathBuf {

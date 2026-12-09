@@ -1665,3 +1665,130 @@ fn ams_tray_info_idx_resolves_bambu_pla_basic() {
     let generic = resolve_ams_filament("", "PLA", &profiles).expect("Generic PLA");
     assert!(generic.name.starts_with("Generic PLA"));
 }
+
+#[test]
+fn discover_studio_presets_filters_bases_and_resolves_user_inheritance() {
+    let dir = std::env::temp_dir().join(format!(
+        "elysian_studio_presets_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sys_fil = dir.join("system/BBL/filament");
+    let usr_fil = dir.join("user/12345/filament");
+    std::fs::create_dir_all(&sys_fil).unwrap();
+    std::fs::create_dir_all(&usr_fil).unwrap();
+
+    // Abstract base (`instantiation: "false"`) must be excluded from dropdown list
+    // while still participating in `inherits`.
+    std::fs::write(
+        sys_fil.join("fdm_filament_common.json"),
+        r#"{"name":"fdm_filament_common","type":"filament","instantiation":"false","nozzle_temperature":["215"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sys_fil.join("Generic PLA @BBL H2C 0.4 nozzle.json"),
+        r#"{"name":"Generic PLA @BBL H2C 0.4 nozzle","type":"filament","instantiation":"true","inherits":"fdm_filament_common","filament_type":["PLA"]}"#,
+    )
+    .unwrap();
+    // User preset omits `instantiation` and inherits from system directory.
+    std::fs::write(
+        usr_fil.join("My Custom PLA.json"),
+        r#"{"name":"My Custom PLA","type":"filament","from":"User","inherits":"Generic PLA @BBL H2C 0.4 nozzle","pressure_advance":["0.032"],"enable_pressure_advance":["1"]}"#,
+    )
+    .unwrap();
+
+    let discovered = discover_studio_presets_in(&dir);
+    let names: Vec<&str> = discovered.filaments.iter().map(|e| e.name.as_str()).collect();
+    assert!(!names.contains(&"fdm_filament_common"));
+    assert!(names.contains(&"Generic PLA @BBL H2C 0.4 nozzle"));
+    assert!(names.contains(&"My Custom PLA"));
+
+    let mut s = SliceSettings::default();
+    overlay_bbl_profile(&mut s, usr_fil.join("My Custom PLA.json")).unwrap();
+    assert_eq!(s.temperature_c, 215);
+    assert_eq!(s.filament_type, "PLA");
+    assert!(s.enable_pressure_advance);
+    assert!((s.pressure_advance - 0.032).abs() < 1e-9);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_bambu_studio_bootstrap_parses_presets_colors_recents_and_theme() {
+    let path = std::env::temp_dir().join(format!(
+        "elysian_bs_bootstrap_test_{}.conf",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        r##"{
+            "app": { "dark_color_mode": "1" },
+            "presets": {
+                "machine": "Bambu Lab H2C 0.4 nozzle",
+                "process": "0.20mm Standard @BBL H2C",
+                "filaments": ["Generic PLA @BBL H2C 0.4 nozzle", "Generic PETG @BBL H2C 0.4 nozzle"],
+                "filament_colors": "#FFFFFF,#FF0000"
+            },
+            "recent_projects": {
+                "002": "/tmp/second.3mf",
+                "001": "/tmp/first.3mf"
+            }
+        }"##,
+    )
+    .unwrap();
+    let boot = read_bambu_studio_bootstrap_from(&path).expect("bootstrap");
+    assert_eq!(boot.machine.as_deref(), Some("Bambu Lab H2C 0.4 nozzle"));
+    assert_eq!(boot.process.as_deref(), Some("0.20mm Standard @BBL H2C"));
+    assert_eq!(boot.filaments.len(), 2);
+    assert_eq!(boot.filament_colors, vec!["#FFFFFF", "#FF0000"]);
+    assert_eq!(
+        boot.recent_projects,
+        vec![PathBuf::from("/tmp/first.3mf"), PathBuf::from("/tmp/second.3mf")]
+    );
+    assert_eq!(boot.dark_mode, Some(true));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn tool_command_initial_extruder_and_change_filament_gcode_parity() {
+    let mut s = SliceSettings::default();
+    // Single-nozzle AMS: all 8 filaments map to physical nozzle 1, yet logical
+    // Bambu T commands must stay 0-based T0..T7!
+    s.filament_map = vec![1; 8];
+    for f in 1..=8 {
+        assert_eq!(s.tool_command_for_filament(f), f - 1);
+    }
+
+    s.wall_filament = 1;
+    let ctx = s.placeholder_custom_gcode_context(0, 10, 2.0, (0.0, 0.0), (20.0, 20.0));
+    let expanded = crate::expand_placeholders("M620 S[initial_extruder]A\nT[initial_extruder]", &ctx);
+    assert_eq!(expanded, "M620 S0A\nT0");
+    assert!(!expanded.contains("[initial_extruder]"));
+
+    let s2 = settings_from_json(r#"{"change_filament_gcode":"M620 S[next_extruder]A\nT[next_extruder]\nM621 S[next_extruder]A"}"#).unwrap();
+    assert!(s2.change_filament_gcode.contains("M620 S[next_extruder]A"));
+    let json = project_settings_json(&s2).unwrap();
+    assert!(json.contains("change_filament_gcode"));
+
+    if let Some(paths) = bbl_oracle_paths() {
+        let mut h2c = SliceSettings::default();
+        overlay_bbl_profile(&mut h2c, &paths.machine).unwrap();
+        assert!(
+            h2c.change_filament_gcode.contains("M620"),
+            "H2C machine profile should load change_filament_gcode via include/inherits"
+        );
+    }
+
+    // Ironing flow uses ironing_spacing_mm instead of full 0.42mm line width.
+    let mut ir = SliceSettings::bbl_0_20();
+    ir.ironing_spacing_mm = 0.15;
+    ir.ironing_flow = 0.10;
+    let flow_ir = crate::Flow::for_ironing(&ir, 0.20);
+    let flow_full = crate::Flow::from_settings(&ir, 0.20 * 0.10);
+    assert!(
+        flow_ir.e_per_mm() < flow_full.e_per_mm() * 0.4,
+        "ironing flow {:.5} should be ~0.35x full-width {:.5}",
+        flow_ir.e_per_mm(),
+        flow_full.e_per_mm()
+    );
+}

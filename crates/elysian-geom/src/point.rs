@@ -37,25 +37,25 @@ impl Point {
 
 /// C++ `Polyline::clip_end`: drop `max_len_mm` from the tail.
 pub fn clip_end(path: &[Point], max_len_mm: f64) -> Vec<Point> {
-    const EPS_MM: f64 = 1e-4;
-    if path.len() < 2 || max_len_mm <= EPS_MM {
-        return path.to_vec();
-    }
     let mut pts = path.to_vec();
-    let mut remaining = max_len_mm;
-    while remaining > EPS_MM && pts.len() >= 2 {
-        let last = pts.pop().expect("len >= 2");
-        let prev = *pts.last().expect("len >= 1");
-        let d = prev.distance_mm(last);
-        if d <= remaining {
-            remaining -= d;
-            continue;
+    let mut remaining = max_len_mm * SCALING_FACTOR_F64;
+    while remaining > 0.0 {
+        let Some(last) = pts.pop() else {
+            break;
+        };
+        let Some(prev) = pts.last() else {
+            break;
+        };
+        let (lx, ly) = (last.x as f64, last.y as f64);
+        let (dx, dy) = (prev.x as f64 - lx, prev.y as f64 - ly);
+        let length_squared = dx * dx + dy * dy;
+        if length_squared > remaining * remaining {
+            let t = remaining / length_squared.sqrt();
+            // Match Slic3r's coord_t cast: truncate the scaled coordinates.
+            pts.push(Point::new((lx + dx * t) as i64, (ly + dy * t) as i64));
+            break;
         }
-        let t = remaining / d;
-        let (px, py) = prev.to_mm();
-        let (lx, ly) = last.to_mm();
-        pts.push(Point::from_mm(lx + (px - lx) * t, ly + (py - ly) * t));
-        break;
+        remaining -= length_squared.sqrt();
     }
     pts
 }
@@ -90,6 +90,72 @@ pub type Polyline = Vec<Point>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_end_applies_tiny_positive_distances() {
+        let path = [Point::new(0, 0), Point::new(1000, 0)];
+        for units in [1, 50, 100] {
+            assert_eq!(
+                clip_end(&path, unscale(units)),
+                [path[0], Point::new(1000 - units, 0)]
+            );
+        }
+    }
+
+    #[test]
+    fn clip_end_overclip_removes_final_point_but_exact_length_keeps_it() {
+        let path = [
+            Point::new(0, 0),
+            Point::new(3000, 4000),
+            Point::new(6000, 8000),
+        ];
+        assert_eq!(clip_end(&path, unscale(5000)), path[..2]);
+        assert_eq!(clip_end(&path, unscale(10000)), path[..1]);
+        assert!(clip_end(&path, unscale(10001)).is_empty());
+    }
+
+    #[test]
+    fn clip_end_positive_distance_removes_singleton() {
+        assert!(clip_end(&[Point::new(7, 9)], unscale(1)).is_empty());
+        assert!(clip_end(&[], unscale(1)).is_empty());
+    }
+
+    #[test]
+    fn clip_end_nonpositive_distance_preserves_points() {
+        let path = [Point::new(0, 0), Point::new(0, 0), Point::new(3, 4)];
+        for distance in [0.0, -1.0] {
+            assert_eq!(clip_end(&path, distance), path);
+            assert_eq!(clip_end(&path[..1], distance), path[..1]);
+        }
+    }
+
+    #[test]
+    fn clip_end_repeated_points_stop_only_when_distance_is_consumed() {
+        let a = Point::new(0, 0);
+        let b = Point::new(3, 4);
+        let path = [a, a, b, b];
+        assert_eq!(clip_end(&path, unscale(5)), [a, a]);
+        assert!(clip_end(&path, unscale(6)).is_empty());
+        assert!(clip_end(&[a, a, a], unscale(1)).is_empty());
+        assert_eq!(clip_end(&path, unscale(1)), [a, a, Point::new(2, 3)]);
+    }
+
+    #[test]
+    fn clip_end_interpolation_truncates_toward_zero_in_scaled_coordinates() {
+        // C++ casts the interpolated scaled vector to coord_t, rather than rounding.
+        for sign in [-1, 1] {
+            let path = [Point::new(0, 0), Point::new(sign * 3000, sign * 4000)];
+            assert_eq!(
+                clip_end(&path, unscale(502)),
+                [path[0], Point::new(sign * 2698, sign * 3598)]
+            );
+            let path = [Point::new(0, 0), Point::new(sign * 1000, 0)];
+            assert_eq!(
+                clip_end(&path, 0.25 / SCALING_FACTOR_F64),
+                [path[0], Point::new(sign * 999, 0)]
+            );
+        }
+    }
 
     #[test]
     fn clip_end_shortens_closed_square() {

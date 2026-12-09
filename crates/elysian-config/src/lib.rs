@@ -9,13 +9,15 @@ use serde::{Deserialize, Serialize};
 
 pub use bbl::{
     apply_config_pairs, bbl_oracle_paths, bbl_resources_dir, clone_filament_as_user,
-    config_block_gcode, delete_user_filament, flatten_bbl_profile, is_region_key,
-    json_instantiation_enabled, json_profile_string, list_bbl_profiles, list_filament_json_dir,
-    list_instantiated_bbl_profiles, list_studio_user_filaments, load_bbl_process,
-    normalize_filament_colour, overlay_bbl_profile, patch_filament_colour,
-    patch_user_filament_settings, profile_filament_id, project_settings_json, resolve_ams_filament,
-    save_user_filament, settings_from_json, write_flattened_bbl_profile, BblOraclePaths,
-    BblProfileEntry, BblProfileKind, ConfigError,
+    config_block_gcode, delete_user_filament, discover_studio_presets, discover_studio_presets_in,
+    flatten_bbl_profile, is_region_key, json_instantiation_enabled, json_profile_string,
+    list_bbl_profiles, list_filament_json_dir, list_instantiated_bbl_profiles,
+    list_studio_user_filaments, load_bbl_process, normalize_filament_colour, overlay_bbl_profile,
+    patch_filament_colour, patch_user_filament_settings, profile_filament_id,
+    project_settings_json, read_bambu_studio_bootstrap, read_bambu_studio_bootstrap_from,
+    resolve_ams_filament, save_user_filament, settings_from_json, write_flattened_bbl_profile,
+    BambuStudioBootstrap, BblOraclePaths, BblProfileEntry, BblProfileKind, ConfigError,
+    StudioPresetSet,
 };
 pub use bed::{BedRect, BedShape};
 pub use catalog::{
@@ -1585,6 +1587,8 @@ pub struct SliceSettings {
     pub retraction_distance_when_ec: f64,
     /// C++ `machine_start_gcode`. Empty keeps the generic Marlin header.
     pub machine_start_gcode: String,
+    /// C++ `change_filament_gcode`. Expanded automatically on logical filament changes.
+    pub change_filament_gcode: String,
     /// C++ `filament_start_gcode` for the active filament.
     pub filament_start_gcode: String,
     /// C++ `filament_type`.
@@ -2020,6 +2024,7 @@ impl Default for SliceSettings {
             retraction_distance_when_cut: 0.0,
             retraction_distance_when_ec: 0.0,
             machine_start_gcode: String::new(),
+            change_filament_gcode: String::new(),
             filament_start_gcode: String::new(),
             filament_type: String::from("PLA"),
             filament_vendor: String::from("Generic"),
@@ -2899,16 +2904,12 @@ impl SliceSettings {
         (raw.max(1) as usize).saturating_sub(1)
     }
 
-    /// C++ `T` number for a 1-based filament id (`filament_map`, else the id).
+    /// C++ Bambu logical tool (`T{filament_id}`) for a 1-based filament id:
+    /// 0-based `T0..T7` decoupled from physical nozzle mapping (`filament_map`),
+    /// so single-nozzle AMS printers (P1P/P1S/X1C/A1) and same-nozzle H2C swaps
+    /// emit distinct logical filament commands.
     pub fn tool_command_for_filament(&self, filament_1based: i32) -> i32 {
-        if filament_1based < 1 {
-            return self.filament_map.first().copied().unwrap_or(1);
-        }
-        let idx = (filament_1based as usize) - 1;
-        self.filament_map
-            .get(idx)
-            .copied()
-            .unwrap_or(filament_1based)
+        (filament_1based - 1).max(0)
     }
 
     /// C++ `nozzle_diameter.size()`.
@@ -3085,16 +3086,18 @@ impl SliceSettings {
         ctx.set("layer_z", max_layer_z);
         ctx.set("max_layer_z", max_layer_z);
         ctx.set("max_print_z", max_layer_z.ceil() as i64);
-        ctx.set("current_filament_id", 0);
+        let initial_ext = (self.wall_filament - 1).max(0);
+        ctx.set("current_filament_id", initial_ext);
         ctx.set("current_hotend", 0);
-        ctx.set("filament_extruder_id", 0);
-        ctx.set("current_extruder_id", 0);
-        ctx.set("current_extruder", 0);
+        ctx.set("filament_extruder_id", initial_ext);
+        ctx.set("current_extruder_id", initial_ext);
+        ctx.set("current_extruder", initial_ext);
+        ctx.set("initial_extruder", initial_ext);
         ctx.set("current_nozzle_id", 0);
         ctx.set("initial_nozzle_id", 0);
-        ctx.set("initial_no_support_filament_id", 0);
+        ctx.set("initial_no_support_filament_id", initial_ext);
         ctx.set("initial_no_support_hotend", 0);
-        ctx.set("initial_filament_id", 0);
+        ctx.set("initial_filament_id", initial_ext);
         if self.filament_map.is_empty() {
             ctx.set_list("filament_map", [1]);
         } else {
@@ -3230,6 +3233,22 @@ impl SliceSettings {
                 first_layer_min.1 + first_layer_size.1 * 0.5,
             ],
         );
+        ctx.set("initial_layer_print_height", self.first_layer_height_mm);
+        ctx.set(
+            "initial_layer_acceleration",
+            self.initial_layer_acceleration_mm_s2,
+        );
+        ctx.set("default_acceleration", self.default_acceleration_mm_s2);
+        ctx.set("nozzle_diameter", self.nozzle_diameter_mm);
+        ctx.set(
+            "nozzle_temperature_range_high",
+            if self.nozzle_temperature_range_high > 0 {
+                self.nozzle_temperature_range_high
+            } else {
+                self.temperature_c
+            },
+        );
+        ctx.set("has_wipe_tower", i32::from(self.has_wipe_tower()));
         ctx
     }
 
@@ -3358,6 +3377,19 @@ impl Flow {
             height_mm,
             filament_diameter_mm: settings.filament_diameter_mm,
             flow_ratio: settings.flow_ratio,
+            bridge: false,
+        }
+    }
+
+    /// C++ `Flow::new_from_spacing` for top-surface ironing: width equals
+    /// `ironing_spacing_mm` (default 0.15 mm) scaled by `ironing_flow` instead
+    /// of the full 0.42 mm extrusion width (which would ~2.8x over-extrude).
+    pub fn for_ironing(settings: &SliceSettings, height_mm: f64) -> Self {
+        Self {
+            width_mm: settings.ironing_spacing_mm.max(0.05),
+            height_mm,
+            filament_diameter_mm: settings.filament_diameter_mm,
+            flow_ratio: settings.flow_ratio * settings.ironing_flow.max(0.0),
             bridge: false,
         }
     }

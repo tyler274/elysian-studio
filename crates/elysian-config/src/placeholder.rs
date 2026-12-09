@@ -97,8 +97,9 @@ fn expand_range(s: &str, start: usize, end: usize, ctx: &PlaceholderContext) -> 
             }
             _ => {}
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        let ch = s[i..end].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     (out, i)
 }
@@ -190,8 +191,9 @@ fn take_if(s: &str, mut pos: usize, first_cond: &str, ctx: &PlaceholderContext) 
                 }
             }
         }
-        collecting.push(bytes[pos] as char);
-        pos += 1;
+        let ch = s[pos..].chars().next().unwrap();
+        collecting.push(ch);
+        pos += ch.len_utf8();
     }
     commit_branch(&mut chosen, take, &mut collecting);
     (expand_placeholders(&chosen.unwrap_or_default(), ctx), pos)
@@ -664,6 +666,61 @@ fn is_ident(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_literal_text_is_preserved() {
+        let template = "café 温度 \u{1f321} e\u{301}\n";
+        assert_eq!(
+            expand_placeholders(template, &PlaceholderContext::new()),
+            template
+        );
+    }
+
+    #[test]
+    fn unicode_nested_selected_branches_are_preserved() {
+        let mut ctx = PlaceholderContext::new();
+        let template =
+            "{if outer}café {if inner}温度{elsif alternate}熱{else}冷{endif}{else}無{endif}";
+        for (outer, inner, alternate, expected) in [
+            (1, 1, 0, "café 温度"),
+            (1, 0, 1, "café 熱"),
+            (1, 0, 0, "café 冷"),
+            (0, 1, 1, "無"),
+        ] {
+            ctx.set("outer", outer);
+            ctx.set("inner", inner);
+            ctx.set("alternate", alternate);
+            assert_eq!(expand_placeholders(template, &ctx), expected);
+        }
+    }
+
+    #[test]
+    fn unicode_surrounding_expressions_and_legacy_placeholders_is_preserved() {
+        let mut ctx = PlaceholderContext::new();
+        ctx.set("temperature", 210);
+        for template in [
+            "café{temperature + 1}温度[temperature]度",
+            "{if 1}café{temperature + 1}温度[temperature]度{endif}",
+        ] {
+            assert_eq!(expand_placeholders(template, &ctx), "café211温度210度");
+        }
+    }
+
+    #[test]
+    fn unicode_inserted_context_and_expression_strings_are_preserved() {
+        let mut ctx = PlaceholderContext::new();
+        ctx.set("label", "café 温度");
+        ctx.set_list("labels", ["熱", "冷"]);
+        for template in [
+            "[label]|{label}|{labels[1]}|{\"café 温度\"}",
+            "{if 1}{if 1}[label]|{label}|{labels[1]}|{\"café 温度\"}{endif}{endif}",
+        ] {
+            assert_eq!(
+                expand_placeholders(template, &ctx),
+                "café 温度|café 温度|冷|café 温度"
+            );
+        }
+    }
 
     #[test]
     fn expands_layer_change_template() {

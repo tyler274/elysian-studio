@@ -1,9 +1,10 @@
-//! Follow BBL `inherits` / `include` when loading system profiles.
+//! Follow BBL `inherits` / `include` when loading system and user profiles.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::paths::{bbl_resources_dir, studio_system_bbl_dir};
 use super::ConfigError;
 
 pub(super) fn load_inherited(
@@ -18,14 +19,23 @@ pub(super) fn load_inherited(
             path.display()
         )));
     };
+    let kind_hint = own
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        });
     let includes = take_includes(&mut own);
     let mut out = if let Some(parent) = own.remove("inherits").and_then(|v| match v {
         Value::String(s) => Some(s),
         _ => None,
     }) {
-        let parent_path = dir.join(format!("{parent}.json"));
-        if parent_path.is_file() {
-            load_inherited(dir, &parent_path)?
+        if let Some(parent_path) = resolve_related_profile(dir, kind_hint.as_deref(), &parent) {
+            let parent_dir = parent_path.parent().unwrap_or(dir);
+            load_inherited(parent_dir, &parent_path)?
         } else {
             serde_json::Map::new()
         }
@@ -33,11 +43,11 @@ pub(super) fn load_inherited(
         serde_json::Map::new()
     };
     for name in includes {
-        let include_path = dir.join(format!("{name}.json"));
-        if !include_path.is_file() {
+        let Some(include_path) = resolve_related_profile(dir, kind_hint.as_deref(), &name) else {
             continue;
-        }
-        let included = load_inherited(dir, &include_path)?;
+        };
+        let include_dir = include_path.parent().unwrap_or(dir);
+        let included = load_inherited(include_dir, &include_path)?;
         for (k, v) in included {
             if is_profile_metadata(&k) {
                 continue;
@@ -49,6 +59,45 @@ pub(super) fn load_inherited(
         out.insert(k, v);
     }
     Ok(out)
+}
+
+fn resolve_related_profile(dir: &Path, kind_hint: Option<&str>, name: &str) -> Option<PathBuf> {
+    let filename = format!("{name}.json");
+    let local = dir.join(&filename);
+    if local.is_file() {
+        return Some(local);
+    }
+    let kind = match kind_hint {
+        Some("filament") | Some("process") | Some("machine") => kind_hint.unwrap(),
+        _ => dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|k| matches!(*k, "filament" | "process" | "machine"))?,
+    };
+    // If `dir` is `<studio>/user/<uid>/<kind>`, check sibling `<studio>/system/BBL/<kind>`.
+    if let Some(studio_root) = dir.parent().and_then(Path::parent).and_then(Path::parent) {
+        let sibling_sys = studio_root
+            .join("system")
+            .join("BBL")
+            .join(kind)
+            .join(&filename);
+        if sibling_sys.is_file() {
+            return Some(sibling_sys);
+        }
+    }
+    // Check ~/.config/BambuStudio/system/BBL/<kind>.
+    let studio_sys = studio_system_bbl_dir().join(kind).join(&filename);
+    if studio_sys.is_file() {
+        return Some(studio_sys);
+    }
+    // Fallback to bundled BambuStudio/resources/profiles/BBL/<kind>.
+    if let Some(res) = bbl_resources_dir() {
+        let bundled = res.join("profiles/BBL").join(kind).join(&filename);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    None
 }
 
 fn take_includes(map: &mut serde_json::Map<String, Value>) -> Vec<String> {
