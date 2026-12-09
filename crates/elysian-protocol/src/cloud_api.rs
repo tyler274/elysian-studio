@@ -192,6 +192,140 @@ pub fn iot_subtask_path(subtask_id: &str) -> String {
     )
 }
 
+pub fn mw_user_preference_path() -> &'static str {
+    "/v1/design-user-service/my/preference"
+}
+
+pub fn mw_user_recommend_path(seed: i32, limit: i32) -> String {
+    format!("/v1/design-service/my/design/recommend?seed={seed}&limit={limit}")
+}
+
+pub fn model_mall_rating_inst_path(instance_id: i64) -> String {
+    format!("/v1/comment-service/rating/inst/{instance_id}")
+}
+
+pub fn model_mall_rating_put_path(rating_id: i64) -> String {
+    format!("/v1/comment-service/rating/{rating_id}")
+}
+
+pub fn oss_config_path(use_type: u32) -> String {
+    format!("/v1/user-service/my/ossconfig?useType={use_type}")
+}
+
+pub fn s3_config_path(use_type: u32) -> String {
+    format!("/v1/user-service/my/s3config?useType={use_type}")
+}
+
+pub fn user_project_detail_path(project_id: &str, profile_id: &str) -> String {
+    format!(
+        "/v1/iot-service/api/user/project/{}?profile_id={}",
+        crate::oauth::percent_encode_query(project_id),
+        crate::oauth::percent_encode_query(profile_id),
+    )
+}
+
+pub fn device_region_path() -> &'static str {
+    "/v1/user-service/device/region"
+}
+
+pub fn minors_decisions_path(scene_codes: &[&str]) -> String {
+    let mut out = String::from("/v1/user-service/minors/decisions");
+    for (idx, code) in scene_codes.iter().enumerate() {
+        out.push(if idx == 0 { '?' } else { '&' });
+        out.push_str("sceneCodes=");
+        out.push_str(&crate::oauth::percent_encode_query(code));
+    }
+    out
+}
+
+pub fn child_registration_key_path() -> &'static str {
+    "/v1/user-service/my/familyhub/child-registration/key"
+}
+
+/// Active-job plate thumbnail & summary parsed from `GET /v1/iot-service/api/user/task/<subtask_id>`
+/// (`MachineObject::update_slice_info`, `DeviceManager.cpp:3981-4028`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SubtaskCoverInfo {
+    pub plate_index: u32,
+    pub thumbnail_url: String,
+    pub prediction_s: Option<u64>,
+    pub weight_g: Option<f32>,
+}
+
+/// Parse `GET /v1/iot-service/api/user/task/<subtask_id>` response into [`SubtaskCoverInfo`].
+///
+/// Mirrors `DeviceManager.cpp:3985-4003`: extracts `plate_idx` from the JSON-encoded `content`
+/// string (`content.info.plate_idx`) when `hint_plate_idx` is absent, then selects the matching
+/// entry in `context.plates[]` (falling back to the first plate with a `thumbnail.url`).
+pub fn parse_subtask_cover_info(v: &Value, hint_plate_idx: Option<u32>) -> Option<SubtaskCoverInfo> {
+    let root = v.get("data").unwrap_or(v);
+    let content_plate_idx = root.get("content").and_then(|c| {
+        let parsed_owned;
+        let obj = if let Some(s) = c.as_str() {
+            parsed_owned = serde_json::from_str::<Value>(s).ok()?;
+            &parsed_owned
+        } else {
+            c
+        };
+        obj.pointer("/info/plate_idx")
+            .and_then(|n| {
+                n.as_u64()
+                    .or_else(|| n.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .map(|n| n as u32)
+            .filter(|&n| n > 0)
+    });
+    let plate_idx = content_plate_idx.or_else(|| hint_plate_idx.filter(|&n| n > 0));
+    let plates = root
+        .pointer("/context/plates")
+        .and_then(Value::as_array)?;
+    let chosen = plate_idx
+        .and_then(|idx| {
+            plates.iter().find(|p| {
+                p.get("index")
+                    .and_then(|n| {
+                        n.as_u64()
+                            .or_else(|| n.as_str().and_then(|s| s.trim().parse().ok()))
+                    })
+                    .map(|n| n as u32)
+                    == Some(idx)
+            })
+        })
+        .or_else(|| {
+            plates.iter().find(|p| {
+                p.pointer("/thumbnail/url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.is_empty())
+            })
+        })?;
+    let thumbnail_url = chosen
+        .pointer("/thumbnail/url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if thumbnail_url.is_empty() {
+        return None;
+    }
+    let resolved_idx = chosen
+        .get("index")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .or(plate_idx)
+        .unwrap_or(1);
+    let prediction_s = chosen.get("prediction").and_then(Value::as_u64);
+    let weight_g = chosen
+        .get("weight")
+        .and_then(|w| w.as_f64().or_else(|| w.as_str().and_then(|s| s.parse().ok())))
+        .map(|f| f as f32);
+    Some(SubtaskCoverInfo {
+        plate_index: resolved_idx,
+        thumbnail_url,
+        prediction_s,
+        weight_g,
+    })
+}
+
 pub fn device_info_path() -> &'static str {
     "/v1/iot-service/api/user/device/info"
 }
@@ -1280,6 +1414,95 @@ impl CloudApi {
     pub fn profile(&self) -> Result<CloudProfile, CloudApiError> {
         let v = self.send_json("GET", profile_path(), None)?;
         Ok(parse_profile(&v))
+    }
+
+    /// Download raw bytes from an absolute `https://` URL (e.g. cloud plate cover thumbnail).
+    pub fn download_public_url_bytes(url: &str) -> Result<Vec<u8>, CloudApiError> {
+        let resp = https::request_url("GET", url, &[], None)?;
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(CloudApiError::Message(format!(
+                "HTTP {} fetching thumbnail URL",
+                resp.status
+            )));
+        }
+        Ok(resp.body)
+    }
+
+    /// `GET /v1/design-user-service/my/preference` (`bambu_network_get_mw_user_preference`).
+    pub fn get_mw_user_preference(&self) -> Result<Value, CloudApiError> {
+        self.send_json("GET", mw_user_preference_path(), None)
+    }
+
+    /// `GET /v1/design-service/my/design/recommend?seed=&limit=` (`bambu_network_get_mw_user_4ulist`).
+    pub fn get_mw_user_recommend(&self, seed: i32, limit: i32) -> Result<Value, CloudApiError> {
+        self.send_json("GET", &mw_user_recommend_path(seed, limit), None)
+    }
+
+    /// `GET /v1/comment-service/rating/inst/<instance_id>` (`bambu_network_get_model_mall_rating`).
+    pub fn get_model_mall_rating(&self, instance_id: i64) -> Result<Value, CloudApiError> {
+        self.send_json("GET", &model_mall_rating_inst_path(instance_id), None)
+    }
+
+    /// `PUT /v1/comment-service/rating/<rating_id>` (`bambu_network_put_model_mall_rating`).
+    pub fn put_model_mall_rating(
+        &self,
+        rating_id: i64,
+        score: i32,
+        content: &str,
+        images: &[String],
+    ) -> Result<Value, CloudApiError> {
+        let body = json!({
+            "content": content,
+            "images": images,
+            "score": score,
+        });
+        self.send_json("PUT", &model_mall_rating_put_path(rating_id), Some(&body))
+    }
+
+    /// `GET /v1/user-service/my/ossconfig?useType=1` with `s3config` fallback (`bambu_network_get_oss_config`).
+    pub fn get_oss_config(&self, use_type: u32) -> Result<Value, CloudApiError> {
+        self.send_json("GET", &oss_config_path(use_type), None)
+            .or_else(|_| self.send_json("GET", &s3_config_path(use_type), None))
+    }
+
+    /// `GET /v1/iot-service/api/user/project/<project_id>?profile_id=<profile_id>` (`bambu_network_get_slice_info`).
+    pub fn get_user_project_detail(
+        &self,
+        project_id: &str,
+        profile_id: &str,
+    ) -> Result<Value, CloudApiError> {
+        self.send_json(
+            "GET",
+            &user_project_detail_path(project_id, profile_id),
+            None,
+        )
+    }
+
+    /// `POST /v1/user-service/device/region` (`bambu_network_post_device_region`, `02.08.04`+).
+    pub fn post_device_region(&self, client_type: &str) -> Result<Value, CloudApiError> {
+        let ct = if client_type.trim().is_empty() {
+            "slicer"
+        } else {
+            client_type.trim()
+        };
+        let body = json!({ "ClientType": ct });
+        self.send_json("POST", device_region_path(), Some(&body))
+    }
+
+    /// `GET /v1/user-service/minors/decisions?sceneCodes=...` (`bambu_network_get_minors_decisions`, `02.09.01`+).
+    pub fn get_minors_decisions(&self, scene_codes: &[&str]) -> Result<Value, CloudApiError> {
+        if scene_codes.is_empty() {
+            return Err(CloudApiError::Message(
+                "minors/decisions requires at least one scene code".into(),
+            ));
+        }
+        self.send_json("GET", &minors_decisions_path(scene_codes), None)
+    }
+
+    /// `POST /v1/user-service/my/familyhub/child-registration/key` (`bambu_network_get_child_registration_key`, `02.09.01`+).
+    pub fn get_child_registration_key(&self) -> Result<Value, CloudApiError> {
+        let body = json!({});
+        self.send_json("POST", child_registration_key_path(), Some(&body))
     }
 
     pub fn refresh(&mut self) -> Result<(), CloudApiError> {
@@ -2382,5 +2605,53 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn rea_cloud_rest_paths_and_subtask_cover_parser() {
+        assert_eq!(mw_user_preference_path(), "/v1/design-user-service/my/preference");
+        assert_eq!(
+            mw_user_recommend_path(7, 20),
+            "/v1/design-service/my/design/recommend?seed=7&limit=20"
+        );
+        assert_eq!(
+            model_mall_rating_inst_path(42),
+            "/v1/comment-service/rating/inst/42"
+        );
+        assert_eq!(
+            model_mall_rating_put_path(99),
+            "/v1/comment-service/rating/99"
+        );
+        assert_eq!(oss_config_path(1), "/v1/user-service/my/ossconfig?useType=1");
+        assert_eq!(s3_config_path(1), "/v1/user-service/my/s3config?useType=1");
+        assert_eq!(
+            user_project_detail_path("123", "456"),
+            "/v1/iot-service/api/user/project/123?profile_id=456"
+        );
+        assert_eq!(device_region_path(), "/v1/user-service/device/region");
+        assert_eq!(
+            minors_decisions_path(&["s1", "s2"]),
+            "/v1/user-service/minors/decisions?sceneCodes=s1&sceneCodes=s2"
+        );
+        assert_eq!(
+            child_registration_key_path(),
+            "/v1/user-service/my/familyhub/child-registration/key"
+        );
+
+        let subtask_json = json!({
+            "content": {
+                "title": "Dual Benchy",
+                "info": { "plate_idx": 2 }
+            },
+            "context": {
+                "plates": [
+                    { "index": 1, "thumbnail": { "url": "https://cdn.example/plate1.png" } },
+                    { "index": 2, "thumbnail": { "url": "https://cdn.example/plate2.png" } }
+                ]
+            }
+        });
+        let cover = parse_subtask_cover_info(&subtask_json, Some(1)).unwrap();
+        assert_eq!(cover.plate_index, 2);
+        assert_eq!(cover.thumbnail_url, "https://cdn.example/plate2.png");
     }
 }

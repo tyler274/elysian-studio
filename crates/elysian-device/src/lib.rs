@@ -536,6 +536,12 @@ pub struct MachineState {
     /// Skipped object IDs reported by firmware (`print.s_obj`).
     #[serde(default)]
     pub skipped_objects: Vec<u32>,
+    /// Active plate index reported by firmware (`print.plate_idx`, 1-based).
+    #[serde(default)]
+    pub plate_idx: Option<u32>,
+    /// Per-filament-index AMS slot mapping reported by firmware (`print.mapping`).
+    #[serde(default)]
+    pub print_job_filament_mapping: Vec<u16>,
     /// Live printer options parsed from `home_flag` / `xcam.cfg` / `print.*`.
     #[serde(default)]
     pub print_options: PrintOptionsState,
@@ -654,6 +660,8 @@ impl Default for MachineState {
             chamber_light_on: false,
             chamber_light2_on: false,
             skipped_objects: Vec::new(),
+            plate_idx: None,
+            print_job_filament_mapping: Vec::new(),
             print_options: PrintOptionsState::default(),
             fun: 0,
             fun2: 0,
@@ -774,6 +782,65 @@ impl MachineState {
     /// `aux` bit 29 or `device.fila_switch` present ⇒ Filament Track Switch installed.
     pub fn supports_fila_switch(&self) -> bool {
         self.aux_bit(29) || self.fila_switch.installed
+    }
+
+    /// `cfg` bit 42 (`DeviceManager.cpp:4426`) or `ipcam.liveview_preview` ⇒ `mem:/26` Printer Preview supported.
+    pub fn supports_liveview_preview(&self) -> bool {
+        self.cfg_bit(42) || self.ipcam.liveview_preview
+    }
+
+    /// `fun` bit 28 ⇒ internal-storage timelapse recording (`cfg` bit 2) supported.
+    pub fn supports_internal_timelapse(&self) -> bool {
+        self.fun_bit(28)
+    }
+
+    /// `fun` bit 48 ⇒ external-spool change assist (`cfg` bit 0) supported.
+    pub fn supports_ext_change_assist(&self) -> bool {
+        self.fun_bit(48)
+    }
+
+    /// `fun` bit 49 (`DeviceManager.cpp:4452`) ⇒ Skip Objects (`mem:/16` + `print.skip_objects`) supported.
+    pub fn supports_partskip(&self) -> bool {
+        self.fun_bit(49)
+    }
+
+    /// `fun2` bit 19 (`DeviceManager.cpp:4472`) ⇒ track-switch slice/printer match check supported.
+    pub fn supports_track_switch_match_check(&self) -> bool {
+        self.fun2_bit(19)
+    }
+
+    /// `fun2` bits 21..22 (`DeviceManager.cpp:4473`) ⇒ AMS preload protocol version (`0..=3`).
+    pub fn ams_preload_version(&self) -> u8 {
+        ((self.fun2 >> 21) & 0x3) as u8
+    }
+
+    /// `fun2` bit 23 (`DeviceManager.cpp:4474`) ⇒ manual multi-color filament change supported.
+    pub fn supports_filament_manual_multi_color(&self) -> bool {
+        self.fun2_bit(23)
+    }
+
+    /// Active 1-based plate index from `print.plate_idx` or parsed from `gcode_file` (`plate_<N>.gcode`).
+    pub fn active_plate_index(&self) -> u32 {
+        if let Some(idx) = self.plate_idx.filter(|&n| n > 0) {
+            return idx;
+        }
+        if let Some(rest) = self.gcode_file.rsplit("plate_").next() {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        1
+    }
+
+    /// True when the printer is actively running, preparing, or paused on a print job.
+    pub fn is_actively_printing(&self) -> bool {
+        matches!(
+            self.gcode_state.trim().to_ascii_uppercase().as_str(),
+            "RUNNING" | "PREPARE" | "PAUSE" | "PAUSED"
+        )
     }
 
     /// SD card state (`aux` bits 12..14 on NP printers, `home_flag` bits 8..10 on legacy).
@@ -1196,5 +1263,31 @@ mod tests {
         assert!(!ams.is_tray_present(0, 1));
         assert!(ams.is_tray_present(0, 2));
         assert!(ams.is_tray_present(1, 0));
+    }
+
+    #[test]
+    fn rea_capability_bits_and_plate_helpers() {
+        let mut st = MachineState::default();
+        st.cfg = 1u64 << 42;
+        st.fun = (1u64 << 28) | (1u64 << 48) | (1u64 << 49);
+        st.fun2 = (1u64 << 19) | (2u64 << 21) | (1u64 << 23);
+
+        assert!(st.supports_liveview_preview());
+        assert!(st.supports_internal_timelapse());
+        assert!(st.supports_ext_change_assist());
+        assert!(st.supports_partskip());
+        assert!(st.supports_track_switch_match_check());
+        assert_eq!(st.ams_preload_version(), 2);
+        assert!(st.supports_filament_manual_multi_color());
+
+        st.gcode_file = "/data/Metadata/plate_3.gcode".into();
+        assert_eq!(st.active_plate_index(), 3);
+        st.plate_idx = Some(5);
+        assert_eq!(st.active_plate_index(), 5);
+
+        st.gcode_state = "RUNNING".into();
+        assert!(st.is_actively_printing());
+        st.gcode_state = "IDLE".into();
+        assert!(!st.is_actively_printing());
     }
 }

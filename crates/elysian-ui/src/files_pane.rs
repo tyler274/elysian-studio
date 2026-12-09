@@ -85,6 +85,9 @@ pub struct FilesContext {
     pub has_bearer: bool,
     pub fun2_hex: String,
     pub supports_internal_read: bool,
+    pub has_cfg: bool,
+    pub supports_liveview_preview: bool,
+    pub camera_live: bool,
     pub firmware: String,
     pub lan_ip: String,
 }
@@ -95,6 +98,7 @@ impl FilesContext {
         access_code: &str,
         serial: &str,
         has_bearer: bool,
+        camera_live: bool,
         machine: &MachineState,
     ) -> Self {
         Self {
@@ -104,6 +108,9 @@ impl FilesContext {
             has_bearer,
             fun2_hex: machine.fun2_hex.clone(),
             supports_internal_read: machine.supports_model_internal_storage(),
+            has_cfg: machine.cfg != 0,
+            supports_liveview_preview: machine.supports_liveview_preview(),
+            camera_live,
             firmware: machine.ota_version.clone(),
             lan_ip: machine.lan_ip.clone(),
         }
@@ -929,6 +936,20 @@ impl FilesPaneState {
                     self.status = "Demo mode: refreshed mem:/26 bed preview photo.".into();
                     return Task::none();
                 }
+                // Bambu Studio MediaPlayCtrl::start_stream / update_preview_pic:
+                // skip mem:/26 while live camera playback is active, and gate on print.cfg bit 42.
+                if ctx.camera_live {
+                    self.status =
+                        "Stop live camera first — firmware pauses mem:/26 snapshots while liveview is active."
+                            .into();
+                    return Task::none();
+                }
+                if ctx.has_cfg && !ctx.supports_liveview_preview {
+                    self.status =
+                        "Printer does not advertise mem:/26 bed preview (print.cfg bit 42 = 0)."
+                            .into();
+                    return Task::none();
+                }
                 if !ctx.lan_ready() && !ctx.cloud_tutk_ready() {
                     self.status =
                         "Need LAN IP + access code (:6000) or Cloud login (TUTK 0x3001) to capture mem:/26."
@@ -937,7 +958,7 @@ impl FilesPaneState {
                 }
                 self.busy = true;
                 self.status = if ctx.lan_ready() {
-                    "Capturing mem:/26 bed preview photo via :6000…".into()
+                    "Capturing mem:/26 bed preview photo via :6000 (t_av=0)…".into()
                 } else {
                     "Capturing mem:/26 bed preview photo via remote TUTK 0x3001…".into()
                 };
@@ -946,19 +967,19 @@ impl FilesPaneState {
                     async move {
                         tokio::task::spawn_blocking(move || {
                             if ctx_owned.lan_ready() {
-                                match connect_6000(
+                                match connect_6000_ft(
                                     &ctx_owned.host,
                                     &ctx_owned.access_code,
                                     &ctx_owned.serial,
                                 )
                                 .and_then(|mut client| {
                                     client
-                                        .file_download(PRINTER_PREVIEW_MEM_PATH, None, None)
+                                        .download_printer_preview()
                                         .map_err(|e| e.to_string())
                                 }) {
                                     Ok(out) => {
                                         let img = decode_preview_image(
-                                            &out.data,
+                                            &out,
                                             "Bed preview (mem:/26)",
                                         )?;
                                         return Ok((img, FileTransport::LanTunnel6000));
@@ -1426,7 +1447,21 @@ fn connect_6000(host: &str, code: &str, serial: &str) -> Result<TlsTunnel6000Cli
     .map_err(|e| e.to_string())
 }
 
-fn decode_preview_image(bytes: &[u8], label: &str) -> Result<PreviewImage, String> {
+/// File-transfer `:6000` connection with `t_av = 0` (stock `ft_*` mode used for `mem:/26`).
+fn connect_6000_ft(host: &str, code: &str, serial: &str) -> Result<TlsTunnel6000Client, String> {
+    let serial_opt = (!serial.trim().is_empty()).then_some(serial.trim());
+    TlsTunnel6000Client::connect_with_t_av(
+        host.trim(),
+        LAN_TUNNEL_PORT,
+        code.trim(),
+        serial_opt,
+        Duration::from_secs(10),
+        0,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn decode_preview_image(bytes: &[u8], label: &str) -> Result<PreviewImage, String> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         let (width, height, rgba) = crate::decode_png(bytes)?;
         return Ok(PreviewImage {
@@ -1629,6 +1664,9 @@ mod tests {
             has_bearer: false,
             fun2_hex: "2011FF".into(),
             supports_internal_read: false,
+            has_cfg: true,
+            supports_liveview_preview: true,
+            camera_live: false,
             firmware: "01.03.00.00".into(),
             lan_ip: String::new(),
         };
@@ -1667,6 +1705,9 @@ mod tests {
             has_bearer: false,
             fun2_hex: "2011FF".into(), // H2C: bit 17 is 0
             supports_internal_read: false,
+            has_cfg: true,
+            supports_liveview_preview: true,
+            camera_live: false,
             firmware: "01.03.00.00".into(),
             lan_ip: "192.168.1.20".into(),
         };
@@ -1722,5 +1763,32 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn mem26_bed_preview_guards_liveview_and_cfg_bit_42() {
+        let mut st = FilesPaneState::new();
+        let mut ctx = FilesContext {
+            host: "192.168.1.20".into(),
+            access_code: "12345678".into(),
+            serial: "31B000000000001".into(),
+            has_bearer: false,
+            fun2_hex: "2011FF".into(),
+            supports_internal_read: false,
+            has_cfg: true,
+            supports_liveview_preview: true,
+            camera_live: true,
+            firmware: "01.03.00.00".into(),
+            lan_ip: "192.168.1.20".into(),
+        };
+        let _ = st.update(FilesPaneMsg::FetchBedPreview, &ctx);
+        assert!(!st.busy);
+        assert!(st.status.contains("live camera"));
+
+        ctx.camera_live = false;
+        ctx.supports_liveview_preview = false;
+        let _ = st.update(FilesPaneMsg::FetchBedPreview, &ctx);
+        assert!(!st.busy);
+        assert!(st.status.contains("bit 42"));
     }
 }

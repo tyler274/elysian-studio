@@ -6,6 +6,9 @@ use std::time::Duration;
 use elysian_device::{AmsState, MachineState};
 use elysian_gpu::SliceSummary;
 use elysian_protocol::cloud_print::{AmsSlotPair, PrintTransportPolicy};
+use elysian_protocol::mqtt::{
+    PHYSICAL_EXTRUDER_LEFT, PHYSICAL_EXTRUDER_RIGHT, VORTEX_RACK_POS_BASE,
+};
 use elysian_protocol::ProjectFileOpts;
 use iced::widget::{
     button, checkbox, column, container, pick_list, row, scrollable, text, tooltip, Space,
@@ -32,42 +35,149 @@ impl std::fmt::Display for AmsTrayChoice {
     }
 }
 
+/// Physical H2C / Vortex hotend assignment for `project_file.nozzle_mapping`.
+///
+/// Wire IDs match BambuStudio `DevDefs.h:98-106` & `DevMappingNozzle.cpp:370-377`:
+/// - `Right` -> `0` (`MAIN_EXTRUDER_ID`)
+/// - `Left`  -> `1` (`DEPUTY_EXTRUDER_ID`)
+/// - `Rack(0..=5)` -> `16..=21` (`0x10 + slot_id`, Vortex Rack R1..R6)
+/// - `Auto` -> omitted (never emits `-1`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NozzleChoice {
     Auto,
     Left,
     Right,
+    Rack(u8),
 }
 
 impl NozzleChoice {
     pub const ALL: &'static [Self] = &[Self::Auto, Self::Left, Self::Right];
+    pub const ALL_VORTEX: &'static [Self] = &[
+        Self::Auto,
+        Self::Left,
+        Self::Right,
+        Self::Rack(0),
+        Self::Rack(1),
+        Self::Rack(2),
+        Self::Rack(3),
+        Self::Rack(4),
+        Self::Rack(5),
+    ];
 
-    pub fn from_id(id: i32) -> Self {
-        match id {
+    /// Map a **logical** slicer extruder ID (`LOGIC_L=0`, `LOGIC_R=1`) to physical [`NozzleChoice`].
+    pub fn from_logical_extruder(ext_id: i32) -> Self {
+        match ext_id {
             0 => Self::Left,
             1 => Self::Right,
             _ => Self::Auto,
         }
     }
 
-    pub fn to_id(self) -> i32 {
+    /// Map a **physical** hardware/MQTT nozzle position ID (`0=R, 1=L, 16..=21=R1..R6`).
+    pub fn from_physical_id(pos_id: i32) -> Self {
+        match pos_id {
+            PHYSICAL_EXTRUDER_RIGHT => Self::Right,
+            PHYSICAL_EXTRUDER_LEFT => Self::Left,
+            p if (VORTEX_RACK_POS_BASE..VORTEX_RACK_POS_BASE + 6).contains(&p) => {
+                Self::Rack((p - VORTEX_RACK_POS_BASE) as u8)
+            }
+            _ => Self::Auto,
+        }
+    }
+
+    /// Physical wire ID for `project_file.nozzle_mapping` (`None` for `Auto` — never `-1`).
+    pub fn to_physical_id(self) -> Option<i32> {
         match self {
-            Self::Auto => -1,
-            Self::Left => 0,
-            Self::Right => 1,
+            Self::Auto => None,
+            Self::Right => Some(PHYSICAL_EXTRUDER_RIGHT),
+            Self::Left => Some(PHYSICAL_EXTRUDER_LEFT),
+            Self::Rack(slot) => Some(VORTEX_RACK_POS_BASE + i32::from(slot.min(5))),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
-            Self::Left => "Left (T0)",
-            Self::Right => "Right (T1)",
+            Self::Left => "Left (L)",
+            Self::Right => "Right (R)",
+            Self::Rack(0) => "Rack R1",
+            Self::Rack(1) => "Rack R2",
+            Self::Rack(2) => "Rack R3",
+            Self::Rack(3) => "Rack R4",
+            Self::Rack(4) => "Rack R5",
+            Self::Rack(_) => "Rack R6",
         }
     }
 }
 
 impl std::fmt::Display for NozzleChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// PA (flow-dynamics) calibration manual mode (`PrintParams::extruder_cali_manual_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaCaliMode {
+    #[default]
+    DefaultOmit,
+    Auto,
+    Manual,
+}
+
+impl PaCaliMode {
+    pub const ALL: &'static [Self] = &[Self::DefaultOmit, Self::Auto, Self::Manual];
+
+    pub fn to_wire(self) -> Option<i32> {
+        match self {
+            Self::DefaultOmit => None,
+            Self::Auto => Some(0),
+            Self::Manual => Some(1),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DefaultOmit => "Printer Default",
+            Self::Auto => "Auto PA (0)",
+            Self::Manual => "Manual PA (1)",
+        }
+    }
+}
+
+impl std::fmt::Display for PaCaliMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Nozzle offset calibration policy (`PrintParams::auto_offset_cali` -> `nozzle_offset_cali`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NozzleOffsetCali {
+    Off,
+    #[default]
+    Auto,
+}
+
+impl NozzleOffsetCali {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Off];
+
+    pub fn to_wire(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::Auto => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Offset Cali: Off (0)",
+            Self::Auto => "Offset Cali: Auto (2)",
+        }
+    }
+}
+
+impl std::fmt::Display for NozzleOffsetCali {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.label())
     }
@@ -92,9 +202,15 @@ pub enum PrintModalMsg {
     SetVibrationCali(bool),
     SetLayerInspect(bool),
     SetTimelapse(bool),
+    SetTimelapseUseInternal(bool),
+    SetExtChangeAssist(bool),
+    SetNozzleOffsetCali(NozzleOffsetCali),
+    SetPaCaliMode(PaCaliMode),
     SetUseAms(bool),
     SetFilamentTray { slot: usize, tray_index: i32 },
     SetFilamentNozzle { slot: usize, nozzle: NozzleChoice },
+    AutoMapNozzles,
+    AutoMapNozzlesResult(Result<Vec<i32>, String>),
     Export3mf,
     ConfirmSend,
 }
@@ -104,6 +220,12 @@ pub struct PrintModalState {
     pub open: bool,
     pub transport: PrintTransportPolicy,
     pub use_ams: bool,
+    pub timelapse_use_internal: bool,
+    pub ext_change_assist: bool,
+    pub nozzle_offset_cali: NozzleOffsetCali,
+    pub pa_cali_mode: PaCaliMode,
+    pub auto_nozzle_busy: bool,
+    pub auto_nozzle_status: String,
     pub rows: Vec<ModalFilamentRow>,
 }
 
@@ -113,6 +235,12 @@ impl Default for PrintModalState {
             open: false,
             transport: PrintTransportPolicy::TryLanFirst,
             use_ams: true,
+            timelapse_use_internal: false,
+            ext_change_assist: false,
+            nozzle_offset_cali: NozzleOffsetCali::Auto,
+            pa_cali_mode: PaCaliMode::DefaultOmit,
+            auto_nozzle_busy: false,
+            auto_nozzle_status: String::new(),
             rows: Vec::new(),
         }
     }
@@ -144,6 +272,8 @@ impl PrintModalState {
         self.open = true;
         self.transport = transport;
         self.use_ams = !ams.trays.is_empty();
+        self.auto_nozzle_busy = false;
+        self.auto_nozzle_status.clear();
         self.rows = slots
             .iter()
             .enumerate()
@@ -160,7 +290,7 @@ impl PrintModalState {
                     material: material.clone(),
                     color_hex: color_hex.clone(),
                     ams_tray_index: tray,
-                    nozzle: NozzleChoice::from_id(*ext_id),
+                    nozzle: NozzleChoice::from_logical_extruder(*ext_id),
                 }
             })
             .collect();
@@ -171,8 +301,16 @@ impl PrintModalState {
                 material: "PLA".into(),
                 color_hex: "#00AE42".into(),
                 ams_tray_index: if self.use_ams { 0 } else { EXTERNAL_SPOOL_INDEX },
-                nozzle: NozzleChoice::Left,
+                nozzle: NozzleChoice::Right,
             });
+        }
+    }
+
+    /// Apply a physical nozzle mapping returned by `print.get_auto_nozzle_mapping`
+    /// (`0 = Right`, `1 = Left`, `16..=21 = Rack R1..R6`).
+    pub fn apply_auto_nozzle_mapping(&mut self, mapping: &[i32]) {
+        for (row, &pos) in self.rows.iter_mut().zip(mapping.iter()) {
+            row.nozzle = NozzleChoice::from_physical_id(pos);
         }
     }
 
@@ -196,9 +334,28 @@ impl PrintModalState {
             .collect()
     }
 
-    /// Per-slot H2C dual-nozzle mapping (`0 = Left (T0)`, `1 = Right (T1)`, `-1 = Auto`).
+    /// Per-slot physical H2C/Vortex nozzle mapping (`0 = Right`, `1 = Left`, `16..=21 = R1..R6`).
+    ///
+    /// Never emits `-1` sentinels (matches BambuStudio `DevMappingNozzle.cpp` / OBN §8.8.1).
+    /// Returns empty when `supports_nozzle_rack` is false or any slot is unresolved `Auto`.
+    pub fn nozzle_mapping_for_machine(&self, supports_nozzle_rack: bool) -> Vec<i32> {
+        if !supports_nozzle_rack {
+            return Vec::new();
+        }
+        self.nozzle_mapping()
+    }
+
+    /// Physical nozzle mapping for all rows if every row has a resolved physical ID (`0=R, 1=L, 16..=21=R1..R6`).
+    /// Never emits `-1`.
     pub fn nozzle_mapping(&self) -> Vec<i32> {
-        self.rows.iter().map(|r| r.nozzle.to_id()).collect()
+        let mut out = Vec::with_capacity(self.rows.len());
+        for r in &self.rows {
+            match r.nozzle.to_physical_id() {
+                Some(id) => out.push(id),
+                None => return Vec::new(),
+            }
+        }
+        out
     }
 
     pub fn build_tray_choices(ams: &AmsState) -> Vec<AmsTrayChoice> {
@@ -361,31 +518,68 @@ impl PrintModalState {
 
         // AMS & H2C Nozzle mapping
         let tray_choices = Self::build_tray_choices(data.ams);
-        let mut mapping_col = column![
-            row![
-                text(if data.is_dual_nozzle {
-                    "Filament → AMS Tray & H2C Nozzle Mapping"
-                } else {
-                    "Filament → AMS Tray Mapping"
-                })
-                .size(12)
-                .color(tok.text),
-                Space::new().width(Fill),
-                checkbox(self.use_ams)
-                    .label("Enable AMS")
-                    .on_toggle(PrintModalMsg::SetUseAms)
-                    .style(theme::tick),
-            ]
-            .align_y(Alignment::Center),
+        let has_rack = data.machine.supports_nozzle_rack();
+        let show_nozzles = data.is_dual_nozzle || has_rack;
+        let nozzle_options: &'static [NozzleChoice] = if has_rack || data.is_dual_nozzle {
+            NozzleChoice::ALL_VORTEX
+        } else {
+            NozzleChoice::ALL
+        };
+        let mut mapping_hdr = row![
+            text(if has_rack {
+                "Filament → AMS Tray & H2C Vortex Nozzle Mapping"
+            } else if data.is_dual_nozzle {
+                "Filament → AMS Tray & H2C Nozzle Mapping"
+            } else {
+                "Filament → AMS Tray Mapping"
+            })
+            .size(12)
+            .color(tok.text),
+            Space::new().width(Fill),
         ]
-        .spacing(8);
+        .spacing(8)
+        .align_y(Alignment::Center);
 
-        if data.is_dual_nozzle {
+        if show_nozzles {
+            let mut auto_btn = button(
+                text(if self.auto_nozzle_busy {
+                    "Mapping…"
+                } else {
+                    "Auto-Map Nozzles"
+                })
+                .size(11)
+                .color(tok.text),
+            )
+            .padding([3, 8])
+            .style(|_, s| theme::quiet(s));
+            if !self.auto_nozzle_busy {
+                auto_btn = auto_btn.on_press(PrintModalMsg::AutoMapNozzles);
+            }
+            mapping_hdr = mapping_hdr.push(auto_btn);
+        }
+
+        mapping_hdr = mapping_hdr.push(
+            checkbox(self.use_ams)
+                .label("Enable AMS")
+                .on_toggle(PrintModalMsg::SetUseAms)
+                .style(theme::tick),
+        );
+
+        let mut mapping_col = column![mapping_hdr].spacing(8);
+
+        if show_nozzles {
             mapping_col = mapping_col.push(
-                text("H2C Nozzles: Left (T0) = primary/left extruder · Right (T1) = secondary/right extruder")
+                text("H2C Physical Nozzle IDs: Right (R) = 0 · Left (L) = 1 · Vortex Rack R1–R6 = 16–21")
                     .size(10)
                     .color(tok.text_muted),
             );
+            if !self.auto_nozzle_status.is_empty() {
+                mapping_col = mapping_col.push(
+                    text(&self.auto_nozzle_status)
+                        .size(10)
+                        .color(tok.preview),
+                );
+            }
         }
 
         for frow in &self.rows {
@@ -446,10 +640,10 @@ impl PrintModalState {
             .spacing(8)
             .align_y(Alignment::Center);
 
-            if data.is_dual_nozzle {
+            if show_nozzles {
                 r = r.push(
                     tooltip(
-                        pick_list(NozzleChoice::ALL, Some(frow.nozzle), move |nozzle| {
+                        pick_list(nozzle_options, Some(frow.nozzle), move |nozzle| {
                             PrintModalMsg::SetFilamentNozzle {
                                 slot: slot_idx,
                                 nozzle,
@@ -458,7 +652,7 @@ impl PrintModalState {
                         .width(110)
                         .style(theme::choice)
                         .menu_style(theme::menu),
-                        text("Assign slicer Left (T0), Right (T1), or Auto nozzle")
+                        text("Assign physical nozzle: Right (0), Left (1), Vortex Rack R1–R6 (16–21), or Auto")
                             .size(11)
                             .color(tok.text),
                         tooltip::Position::Top,
@@ -507,11 +701,38 @@ impl PrintModalState {
                             .label("Timelapse Recording")
                             .on_toggle(PrintModalMsg::SetTimelapse)
                             .style(theme::tick),
+                        checkbox(self.timelapse_use_internal)
+                            .label("Timelapse → Internal Storage (cfg 0x4)")
+                            .on_toggle(PrintModalMsg::SetTimelapseUseInternal)
+                            .style(theme::tick),
+                        checkbox(self.ext_change_assist)
+                            .label("Ext Spool Change Assist (cfg 0x1)")
+                            .on_toggle(PrintModalMsg::SetExtChangeAssist)
+                            .style(theme::tick),
                     ]
                     .spacing(6)
                     .width(Fill),
                 ]
                 .spacing(12),
+                row![
+                    pick_list(
+                        NozzleOffsetCali::ALL,
+                        Some(self.nozzle_offset_cali),
+                        PrintModalMsg::SetNozzleOffsetCali,
+                    )
+                    .width(Fill)
+                    .style(theme::choice)
+                    .menu_style(theme::menu),
+                    pick_list(
+                        PaCaliMode::ALL,
+                        Some(self.pa_cali_mode),
+                        PrintModalMsg::SetPaCaliMode,
+                    )
+                    .width(Fill)
+                    .style(theme::choice)
+                    .menu_style(theme::menu),
+                ]
+                .spacing(8),
                 text("Transport Policy").size(12).color(tok.text),
                 row![
                     transport_btn(
@@ -674,7 +895,20 @@ mod tests {
                 AmsSlotPair { ams_id: 128, slot_id: 0 },
             ]
         );
-        assert_eq!(modal.nozzle_mapping(), vec![0, 1]);
+        // Logical extruder 0 -> Physical Left (1), Logical extruder 1 -> Physical Right (0)
+        assert_eq!(modal.nozzle_mapping(), vec![1, 0]);
+        assert_eq!(modal.nozzle_mapping_for_machine(true), vec![1, 0]);
+        assert!(modal.nozzle_mapping_for_machine(false).is_empty());
+
+        // Vortex rack hotends R1..R6 map to 16..=21 (`0x10 + slot`)
+        modal.apply_auto_nozzle_mapping(&[16, 21]);
+        assert_eq!(modal.rows[0].nozzle, NozzleChoice::Rack(0));
+        assert_eq!(modal.rows[1].nozzle, NozzleChoice::Rack(5));
+        assert_eq!(modal.nozzle_mapping_for_machine(true), vec![16, 21]);
+
+        // Auto never emits `-1` sentinel
+        modal.rows[0].nozzle = NozzleChoice::Auto;
+        assert!(modal.nozzle_mapping_for_machine(true).is_empty());
 
         let choices = PrintModalState::build_tray_choices(&ams);
         assert!(choices.iter().any(|c| c.index == AUTO_MATCH_AMS_INDEX));

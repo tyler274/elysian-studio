@@ -5,19 +5,30 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use iced::advanced::layout;
+use iced::advanced::overlay;
+use iced::advanced::renderer;
+use iced::advanced::widget::{tree, Operation, Tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget};
+use iced::mouse;
 use iced::widget::{
     button, checkbox, column, container, image, pick_list, progress_bar, row, slider, text,
     text_input, Space,
 };
-use iced::{Alignment, Background, Border, Color, Element, Fill, Subscription, Task};
+use iced::{
+    Alignment, Background, Border, Color, ContentFit, Element, Event, Fill, Length, Rectangle, Size,
+    Subscription, Task, Vector,
+};
 use serde_json::Value;
 
 use elysian_device::{
-    AirductMode, AirductState, AmsState, AmsTray, AmsUnit, ExtruderInfo, ExtruderSystemState,
-    HmsCode, HmsSeverity, IpcamState, MachineState, ModuleVersionInfo, NozzleRackState, NozzleSlot,
-    UpgradeState, UpgradeVersionItem, XcamState,
+    AirductMode, AirductState, AmsState, AmsTray, AmsUnit, ExtToolState, ExtruderInfo,
+    ExtruderSystemState, FilaSwitchState, HmsCode, HmsSeverity, IpcamState, MachineState,
+    ModuleVersionInfo, NozzleRackState, NozzleSlot, UpgradeState, UpgradeVersionItem, XcamState,
 };
 use elysian_protocol::bind::{bind_detect, pin_bind, query_bind_status, unbind_device};
 use elysian_protocol::hms::{
@@ -25,14 +36,20 @@ use elysian_protocol::hms::{
 };
 use elysian_protocol::mqtt::{self, AmsFilamentSetting, PrintOptionCmd};
 use elysian_protocol::presets_sync::{get_user_preset, list_user_presets, PresetMeta};
+use elysian_protocol::tunnel6000::{
+    extract_pick_image_bounds, parse_skip_objects_slice_info, pick_image_id_at,
+    TlsTunnel6000Client, LAN_TUNNEL_PORT, SKIP_OBJECTS_MAX_COUNT,
+};
 use elysian_protocol::{
     default_config_dir, is_valid_tag_uid, load_cloud_session, load_from_dir, open_default_browser,
-    save_cloud_session, CloudApi, CloudApiError, CloudProfile, CloudSession, FilamentSpool,
-    MqttSession, SessionConfig, SessionSnapshot, SlotMappingItem, SlotMappingsSyncParams,
-    TransportMode,
+    parse_subtask_cover_info, save_cloud_session, tutk_download_project_file, CloudApi,
+    CloudApiError, CloudProfile, CloudSession, FilamentSpool, MqttSession, SessionConfig,
+    SessionSnapshot, SlotMappingItem, SlotMappingsSyncParams, TransportMode,
 };
 
-use crate::files_pane::{FilesContext, FilesPaneMsg, FilesPaneState, PreviewImage};
+use crate::files_pane::{
+    decode_preview_image, FilesContext, FilesPaneMsg, FilesPaneState, PreviewImage,
+};
 use crate::monitor::{format_ams_slot_name, lan_ready, retain_ams, retain_machine};
 use crate::theme;
 
@@ -151,6 +168,7 @@ pub struct DeviceContext<'a> {
     pub cloud_region: &'a str,
     pub cloud_user: &'a str,
     pub has_bearer: bool,
+    pub camera_live: bool,
     pub machine: &'a MachineState,
     pub ams: &'a AmsState,
 }
@@ -178,6 +196,31 @@ pub struct SkipObjectItem {
     pub id: u32,
     pub name: String,
     pub skipped: bool,
+}
+
+/// Decoded `Metadata/pick_<plate_idx>.png` interactive plate map for Skip Objects.
+#[derive(Debug, Clone)]
+pub struct SkipPickCanvasData {
+    pub width: u32,
+    pub height: u32,
+    /// Raw decoded `pick_<N>.png` RGBA8 pixels (`identify_id = R | (G << 8) | (B << 16)`).
+    pub pick_rgba: Arc<Vec<u8>>,
+    /// Color-coded interactive plate image rebuilt on selection / `s_obj` changes.
+    pub display_handle: image::Handle,
+    /// Per-object pixel bounding boxes `(min_x, min_y, max_x, max_y)` extracted from `pick_rgba`.
+    pub bounds: BTreeMap<u32, (u32, u32, u32, u32)>,
+}
+
+/// Payload delivered by async `mem:/16` `get_project_file` Skip Objects fetch.
+#[derive(Debug, Clone)]
+pub struct SkipObjectsLoadedPayload {
+    pub plate_idx: u32,
+    pub label_object_enabled: bool,
+    pub objects: Vec<(u32, String)>,
+    pub pick_width: u32,
+    pub pick_height: u32,
+    pub pick_rgba: Option<Arc<Vec<u8>>>,
+    pub source_note: String,
 }
 
 /// One AMS tray editor draft (`print.ams_filament_setting`).
@@ -342,13 +385,20 @@ pub enum DeviceExtMsg {
     AmsOptCalibrateRemain(bool),
     ApplyAmsUserSettings,
 
-    // Skip Objects
+    // Skip Objects (real mem:/16 get_project_file + interactive pick-image canvas)
+    FetchSkipObjects,
+    SkipObjectsLoaded(Result<SkipObjectsLoadedPayload, String>),
+    SkipCanvasClick(f32, f32),
     ToggleSkipObject(u32),
     SkipObjectIdInput(String),
     AddSkipObjectId,
     RequestSkipObjects,
     ConfirmSkipObjects,
     CancelSkipObjects,
+
+    // Active-job cover auto-fetch (Cloud iot/user/task/<subtask_id> + LAN mem:/16 fallback)
+    FetchActiveJobCover,
+    ActiveJobCoverLoaded(Result<PreviewImage, String>),
 
     // Print Options, AI (xcam) & Chamber Lights
     ToggleXcamSpaghetti(bool),
@@ -472,8 +522,10 @@ pub struct DeviceExtState {
     chamber_temp_dirty: bool,
     fan_dirty_until: [Option<Instant>; 3],
 
-    // Active job cover thumbnail (optional; falls back to bed preview or progress plate)
+    // Active job cover thumbnail (auto-fetched via Cloud iot subtask API or LAN mem:/16)
     pub active_job_cover: Option<PreviewImage>,
+    fetched_cover_key: String,
+    cover_fetching: bool,
 
     // Per-subtab auto-fetch latches (reset on printer switch)
     fetched_files: bool,
@@ -500,11 +552,16 @@ pub struct DeviceExtState {
     pub ams_tray_read: bool,
     pub ams_calibrate_remain: bool,
 
-    // Skip Objects
+    // Skip Objects (real mem:/16 get_project_file + interactive pick-image canvas)
     pub skip_objects: Vec<SkipObjectItem>,
     pub selected_skip_ids: BTreeSet<u32>,
     pub skip_id_input: String,
     pub confirm_skip_open: bool,
+    pub skip_pick_canvas: Option<SkipPickCanvasData>,
+    pub skip_label_object_enabled: bool,
+    pub skip_fetching: bool,
+    pub skip_fetch_status: String,
+    skip_fetched_key: String,
 
     // Print Options & AI (xcam) + Chamber Lights
     pub opt_nozzle_clump: bool,
@@ -581,6 +638,8 @@ impl DeviceExtState {
             chamber_temp_dirty: false,
             fan_dirty_until: [None; 3],
             active_job_cover: None,
+            fetched_cover_key: String::new(),
+            cover_fetching: false,
             fetched_files: false,
             fetched_firmware_history: false,
             fetched_filament_v2: false,
@@ -600,6 +659,11 @@ impl DeviceExtState {
             selected_skip_ids: BTreeSet::new(),
             skip_id_input: String::new(),
             confirm_skip_open: false,
+            skip_pick_canvas: None,
+            skip_label_object_enabled: true,
+            skip_fetching: false,
+            skip_fetch_status: String::new(),
+            skip_fetched_key: String::new(),
             opt_nozzle_clump: true,
             opt_air_print: true,
             opt_auto_recovery: true,
@@ -702,9 +766,12 @@ impl DeviceExtState {
             SkipObjectItem {
                 id: 3,
                 name: "Support Cap #3".into(),
-                skipped: false,
+                skipped: true,
             },
         ];
+        st.skip_pick_canvas = Some(synthetic_skip_pick_canvas(&st.skip_objects, &st.selected_skip_ids));
+        st.skip_fetch_status =
+            "Plate 1 pick map loaded via mem:/16 · click an object to toggle skip.".into();
         st.cloud_fw_updates = vec![CloudFirmwareUpdate {
             module: "ota".into(),
             version: "01.01.04.00".into(),
@@ -885,9 +952,18 @@ impl DeviceExtState {
             nozzle_diameter: "0.4".into(),
             nozzle_type: "hardened_steel".into(),
             chamber_light_on: true,
-            fun: (1u64 << 29) | (1u64 << 31) | (1u64 << 32) | (1u64 << 38) | (1u64 << 60),
-            fun2: 0x20_11FF,
-            fun2_hex: "2011FF".into(),
+            cfg: 1u64 << 42,
+            fun: (1u64 << 28)
+                | (1u64 << 29)
+                | (1u64 << 31)
+                | (1u64 << 32)
+                | (1u64 << 38)
+                | (1u64 << 48)
+                | (1u64 << 49)
+                | (1u64 << 60),
+            fun2: 0x00A8_11FF,
+            fun2_hex: "A811FF".into(),
+            plate_idx: Some(1),
             is_np: true,
             developer_mode: false,
             mc_percent: 64,
@@ -1035,8 +1111,27 @@ impl DeviceExtState {
                 timelapse: "enable".into(),
                 resolution: "1080p".into(),
                 tutk_server: "enable".into(),
+                liveview_preview: true,
                 resolution_supported: vec!["1080p".into(), "720p".into()],
                 ..IpcamState::default()
+            },
+            fila_switch: FilaSwitchState {
+                installed: true,
+                in_a: Some((0, 0)),
+                in_b: Some((1, 1)),
+                out_a_extruder: Some(0),
+                out_b_extruder: Some(1),
+                stat: 1,
+                info_bits: 0x1,
+            },
+            ext_tool: ExtToolState {
+                tool_type: "CP00".into(),
+                mount: 1,
+                mount_3d: 1,
+                calib: 1,
+                low_prec: false,
+                th_temp: 38,
+                laser_power: None,
             },
             xcam: XcamState {
                 spaghetti_detector: true,
@@ -1234,7 +1329,14 @@ impl DeviceExtState {
         self.skip_objects.clear();
         self.selected_skip_ids.clear();
         self.confirm_skip_open = false;
+        self.skip_pick_canvas = None;
+        self.skip_label_object_enabled = true;
+        self.skip_fetching = false;
+        self.skip_fetch_status.clear();
+        self.skip_fetched_key.clear();
         self.active_job_cover = None;
+        self.fetched_cover_key.clear();
+        self.cover_fetching = false;
         self.active_session = None;
         self.lan_connected = false;
         self.cloud_connected = false;
@@ -1439,6 +1541,7 @@ impl DeviceExtState {
                     ctx.access_code,
                     ctx.serial,
                     ctx.has_bearer,
+                    ctx.camera_live,
                     ctx.machine,
                 );
                 self.files.update(fmsg, &fctx).map(DeviceExtMsg::Files)
@@ -1448,8 +1551,63 @@ impl DeviceExtState {
                 Task::none()
             }
             DeviceExtMsg::SessionSnapshot(snap) => {
+                let is_printing = snap.machine.is_actively_printing();
+                let is_idle = snap.machine.gcode_state.eq_ignore_ascii_case("IDLE");
+                let subtask_id = snap.machine.subtask_id.trim().to_string();
+                let gcode_file = snap.machine.gcode_file.trim().to_string();
+                let plate_idx = snap.machine.active_plate_index();
+                let supports_partskip = snap.machine.supports_partskip()
+                    || snap.machine.xcam.allow_skip_parts;
+                let has_job = is_printing || (!subtask_id.is_empty() && subtask_id != "0");
+                let job_key = if has_job {
+                    format!("{subtask_id}:{gcode_file}:{plate_idx}")
+                } else {
+                    String::new()
+                };
+                let snap_machine = snap.machine.clone();
+                let snap_ams = snap.ams.clone();
+
                 self.apply_session_snapshot(*snap);
-                Task::none()
+
+                if is_idle && !has_job {
+                    self.fetched_cover_key.clear();
+                    self.skip_fetched_key.clear();
+                    return Task::none();
+                }
+
+                if self.demo_mode || job_key.is_empty() {
+                    return Task::none();
+                }
+
+                let next_ctx = DeviceContext {
+                    host: ctx.host,
+                    access_code: ctx.access_code,
+                    serial: ctx.serial,
+                    cloud_region: ctx.cloud_region,
+                    cloud_user: ctx.cloud_user,
+                    has_bearer: ctx.has_bearer,
+                    camera_live: ctx.camera_live,
+                    machine: &snap_machine,
+                    ams: &snap_ams,
+                };
+                let mut tasks = Vec::new();
+                if job_key != self.fetched_cover_key && !self.cover_fetching {
+                    self.fetched_cover_key = job_key.clone();
+                    tasks.push(self.update(DeviceExtMsg::FetchActiveJobCover, &next_ctx));
+                }
+                if is_printing
+                    && supports_partskip
+                    && job_key != self.skip_fetched_key
+                    && !self.skip_fetching
+                {
+                    self.skip_fetched_key = job_key;
+                    tasks.push(self.update(DeviceExtMsg::FetchSkipObjects, &next_ctx));
+                }
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
             }
             DeviceExtMsg::SessionError(err) => {
                 self.last_feedback = format!("Session: {err}");
@@ -1889,11 +2047,181 @@ impl DeviceExtState {
                 "ams_user_setting applied",
             ),
 
-            // Skip Objects
+            // Skip Objects (real mem:/16 get_project_file + interactive pick-image canvas)
+            DeviceExtMsg::FetchSkipObjects => {
+                if self.demo_mode {
+                    self.skip_pick_canvas =
+                        Some(synthetic_skip_pick_canvas(&self.skip_objects, &self.selected_skip_ids));
+                    self.skip_fetch_status =
+                        "Demo mode: refreshed plate 1 pick map (mem:/16).".into();
+                    return Task::none();
+                }
+                let lan_ok = lan_ready(ctx.host, ctx.access_code);
+                let tutk_ok = ctx.has_bearer && !ctx.serial.trim().is_empty();
+                if !lan_ok && !tutk_ok {
+                    self.skip_fetch_status =
+                        "Need LAN IP + access code (:6000) or Cloud login (TUTK) for mem:/16."
+                            .into();
+                    return Task::none();
+                }
+                let plate_idx = ctx.machine.active_plate_index();
+                self.skip_fetching = true;
+                self.skip_fetch_status =
+                    format!("Fetching plate {plate_idx} objects & pick map via mem:/16…");
+                let host = ctx.host.trim().to_string();
+                let code = ctx.access_code.trim().to_string();
+                let serial = ctx.serial.trim().to_string();
+                let fw = ctx.machine.ota_version.clone();
+                let lan_hint = host
+                    .parse::<Ipv4Addr>()
+                    .ok()
+                    .or_else(|| ctx.machine.lan_ip.trim().parse::<Ipv4Addr>().ok());
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            fetch_skip_objects_blocking(
+                                &host, &code, &serial, &fw, lan_hint, lan_ok, tutk_ok, plate_idx,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("worker join: {e}"))?
+                    },
+                    DeviceExtMsg::SkipObjectsLoaded,
+                )
+            }
+            DeviceExtMsg::SkipObjectsLoaded(res) => {
+                self.skip_fetching = false;
+                match res {
+                    Ok(payload) => {
+                        self.skip_label_object_enabled = payload.label_object_enabled;
+                        if !payload.objects.is_empty() {
+                            self.set_active_plate_objects(payload.objects);
+                        }
+                        if let Some(pick_rgba) = payload.pick_rgba {
+                            let bounds = extract_pick_image_bounds(
+                                &pick_rgba,
+                                payload.pick_width,
+                                payload.pick_height,
+                            );
+                            // Ensure every object visible in pick_<N>.png is selectable even if
+                            // slice_info.config had no name entry.
+                            for &id in bounds.keys() {
+                                if !self.skip_objects.iter().any(|o| o.id == id) {
+                                    self.skip_objects.push(SkipObjectItem {
+                                        id,
+                                        name: format!("Object #{id}"),
+                                        skipped: false,
+                                    });
+                                }
+                            }
+                            let skipped_set: BTreeSet<u32> = self
+                                .skip_objects
+                                .iter()
+                                .filter(|o| o.skipped)
+                                .map(|o| o.id)
+                                .collect();
+                            let display_handle = render_skip_pick_display(
+                                payload.pick_width,
+                                payload.pick_height,
+                                &pick_rgba,
+                                &self.selected_skip_ids,
+                                &skipped_set,
+                            );
+                            self.skip_pick_canvas = Some(SkipPickCanvasData {
+                                width: payload.pick_width,
+                                height: payload.pick_height,
+                                pick_rgba,
+                                display_handle,
+                                bounds,
+                            });
+                        }
+                        if !self.skip_label_object_enabled {
+                            self.skip_fetch_status = format!(
+                                "Plate {} loaded ({}) — label_object_enabled=false; skipping is disabled for this G-code.",
+                                payload.plate_idx, payload.source_note
+                            );
+                        } else if self.skip_objects.len() > SKIP_OBJECTS_MAX_COUNT {
+                            self.skip_fetch_status = format!(
+                                "Plate {} has {} objects (limit is {}) — skipping disabled.",
+                                payload.plate_idx,
+                                self.skip_objects.len(),
+                                SKIP_OBJECTS_MAX_COUNT
+                            );
+                        } else {
+                            self.skip_fetch_status = format!(
+                                "Plate {} · {} object(s) loaded via {}. Click plate or list to select.",
+                                payload.plate_idx,
+                                self.skip_objects.len(),
+                                payload.source_note
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.skip_fetch_status = format!("mem:/16 load unavailable: {err}");
+                    }
+                }
+                Task::none()
+            }
+            DeviceExtMsg::SkipCanvasClick(u, v) => {
+                if let Some(canvas) = &self.skip_pick_canvas {
+                    let px = ((u.clamp(0.0, 0.9999) * canvas.width as f32) as u32)
+                        .min(canvas.width.saturating_sub(1));
+                    let py = ((v.clamp(0.0, 0.9999) * canvas.height as f32) as u32)
+                        .min(canvas.height.saturating_sub(1));
+                    let id = pick_image_id_at(&canvas.pick_rgba, canvas.width, canvas.height, px, py);
+                    if id > 0 {
+                        let already_skipped = self
+                            .skip_objects
+                            .iter()
+                            .find(|o| o.id == id)
+                            .is_some_and(|o| o.skipped);
+                        if already_skipped {
+                            self.skip_fetch_status =
+                                format!("Object #{id} is already skipped.");
+                            return Task::none();
+                        }
+                        if !self.skip_objects.iter().any(|o| o.id == id) {
+                            self.skip_objects.push(SkipObjectItem {
+                                id,
+                                name: format!("Object #{id}"),
+                                skipped: false,
+                            });
+                        }
+                        let selected_now = if !self.selected_skip_ids.remove(&id) {
+                            self.selected_skip_ids.insert(id);
+                            true
+                        } else {
+                            false
+                        };
+                        let name = self
+                            .skip_objects
+                            .iter()
+                            .find(|o| o.id == id)
+                            .map(|o| o.name.as_str())
+                            .unwrap_or("Object");
+                        self.skip_fetch_status = if selected_now {
+                            format!("Selected #{id} ({name}) to skip.")
+                        } else {
+                            format!("Deselected #{id} ({name}).")
+                        };
+                        self.rebuild_skip_pick_display();
+                    }
+                }
+                Task::none()
+            }
             DeviceExtMsg::ToggleSkipObject(id) => {
+                if self
+                    .skip_objects
+                    .iter()
+                    .find(|o| o.id == id)
+                    .is_some_and(|o| o.skipped)
+                {
+                    return Task::none();
+                }
                 if !self.selected_skip_ids.remove(&id) {
                     self.selected_skip_ids.insert(id);
                 }
+                self.rebuild_skip_pick_display();
                 Task::none()
             }
             DeviceExtMsg::SkipObjectIdInput(s) => {
@@ -1911,10 +2239,23 @@ impl DeviceExtState {
                     }
                     self.selected_skip_ids.insert(id);
                     self.skip_id_input.clear();
+                    self.rebuild_skip_pick_display();
                 }
                 Task::none()
             }
             DeviceExtMsg::RequestSkipObjects => {
+                if !self.skip_label_object_enabled {
+                    self.set_feedback(
+                        "Cannot skip objects: label_object_enabled is false in this print's slice_info.config.",
+                    );
+                    return Task::none();
+                }
+                if self.skip_objects.len() > SKIP_OBJECTS_MAX_COUNT {
+                    self.set_feedback(format!(
+                        "Cannot skip objects: plate exceeds the {SKIP_OBJECTS_MAX_COUNT}-object firmware limit."
+                    ));
+                    return Task::none();
+                }
                 if !self.selected_skip_ids.is_empty() {
                     self.confirm_skip_open = true;
                 }
@@ -1930,17 +2271,76 @@ impl DeviceExtState {
                 if ids.is_empty() {
                     return Task::none();
                 }
+                if !self.skip_label_object_enabled || self.skip_objects.len() > SKIP_OBJECTS_MAX_COUNT {
+                    self.set_feedback("Skip objects blocked by firmware plate constraint.");
+                    return Task::none();
+                }
+                let abort_job = self.skip_would_abort_print();
                 for item in &mut self.skip_objects {
                     if ids.contains(&item.id) {
                         item.skipped = true;
                     }
                 }
                 self.selected_skip_ids.clear();
-                self.dispatch_mqtt(
-                    ctx,
-                    mqtt::skip_objects(mqtt::next_sequence_id(), &ids),
-                    &format!("skip_objects {:?}", ids),
+                self.rebuild_skip_pick_display();
+                if abort_job {
+                    // Bambu Studio PartSkipDialog::on_ok: skipping ALL remaining objects
+                    // sends command_task_abort (print.stop) instead of skip_objects.
+                    self.dispatch_mqtt(
+                        ctx,
+                        mqtt::stop(mqtt::next_sequence_id()),
+                        "stop print (all objects skipped)",
+                    )
+                } else {
+                    self.dispatch_mqtt(
+                        ctx,
+                        mqtt::skip_objects(mqtt::next_sequence_id(), &ids),
+                        &format!("skip_objects {:?}", ids),
+                    )
+                }
+            }
+
+            // Active-job cover auto-fetch (Cloud iot/user/task/<subtask_id> + LAN mem:/16 fallback)
+            DeviceExtMsg::FetchActiveJobCover => {
+                if self.demo_mode {
+                    return Task::none();
+                }
+                let subtask_id = ctx.machine.subtask_id.trim().to_string();
+                let plate_idx = ctx.machine.active_plate_index();
+                let has_cloud = ctx.has_bearer && !subtask_id.is_empty() && subtask_id != "0";
+                let lan_ok = lan_ready(ctx.host, ctx.access_code);
+                if !has_cloud && !lan_ok {
+                    return Task::none();
+                }
+                self.cover_fetching = true;
+                let host = ctx.host.trim().to_string();
+                let code = ctx.access_code.trim().to_string();
+                let serial = ctx.serial.trim().to_string();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            fetch_active_job_cover_blocking(
+                                &subtask_id,
+                                plate_idx,
+                                has_cloud,
+                                lan_ok,
+                                &host,
+                                &code,
+                                &serial,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("worker join: {e}"))?
+                    },
+                    DeviceExtMsg::ActiveJobCoverLoaded,
                 )
+            }
+            DeviceExtMsg::ActiveJobCoverLoaded(res) => {
+                self.cover_fetching = false;
+                if let Ok(img) = res {
+                    self.active_job_cover = Some(img);
+                }
+                Task::none()
             }
 
             // Print Options, AI (xcam) & Lights
@@ -2930,6 +3330,7 @@ impl DeviceExtState {
         // Sync live skipped objects (`print.s_obj`)
         if !snap.machine.skipped_objects.is_empty() {
             for &skipped_id in &snap.machine.skipped_objects {
+                self.selected_skip_ids.remove(&skipped_id);
                 if let Some(item) = self.skip_objects.iter_mut().find(|o| o.id == skipped_id) {
                     item.skipped = true;
                 } else {
@@ -2940,6 +3341,7 @@ impl DeviceExtState {
                     });
                 }
             }
+            self.rebuild_skip_pick_display();
         }
 
         // Sync rename_input with real printer name once when empty
@@ -2960,6 +3362,37 @@ impl DeviceExtState {
         self.pending_sync.ams = Some(snap.ams);
         self.pending_sync.hms_lines = Some(hms_lines);
         self.pending_sync.mqtt_status = Some(summary);
+    }
+
+    /// True when confirming the currently selected skips would leave zero unskipped objects
+    /// on the plate (in which case Bambu Studio sends `command_task_abort` / `print.stop`).
+    pub fn skip_would_abort_print(&self) -> bool {
+        if self.skip_objects.is_empty() || self.selected_skip_ids.is_empty() {
+            return false;
+        }
+        self.skip_objects
+            .iter()
+            .filter(|o| !o.skipped && !self.selected_skip_ids.contains(&o.id))
+            .count()
+            == 0
+    }
+
+    fn rebuild_skip_pick_display(&mut self) {
+        let skipped_set: BTreeSet<u32> = self
+            .skip_objects
+            .iter()
+            .filter(|o| o.skipped)
+            .map(|o| o.id)
+            .collect();
+        if let Some(canvas) = &mut self.skip_pick_canvas {
+            canvas.display_handle = render_skip_pick_display(
+                canvas.width,
+                canvas.height,
+                &canvas.pick_rgba,
+                &self.selected_skip_ids,
+                &skipped_set,
+            );
+        }
     }
 
     fn dispatch_mqtt(
@@ -3662,12 +4095,88 @@ impl DeviceExtState {
         card("AMS Extended Controls & External Spools", col)
     }
 
-    /// Skip Objects Picker card for active print jobs.
+    /// Skip Objects Picker card for active print jobs (`mem:/16` `get_project_file` + clickable pick canvas).
     pub fn view_skip_objects_card(&self) -> Element<'_, DeviceExtMsg> {
+        let mut body = column![].spacing(8);
+
+        body = body.push(
+            row![
+                text(if self.skip_fetching {
+                    "Fetching plate map via mem:/16…"
+                } else if !self.skip_fetch_status.is_empty() {
+                    self.skip_fetch_status.as_str()
+                } else {
+                    "Click Load Plate (mem:/16) to fetch live object map."
+                })
+                .size(11)
+                .color(if !self.skip_label_object_enabled
+                    || self.skip_objects.len() > SKIP_OBJECTS_MAX_COUNT
+                {
+                    theme::PLATE_ORANGE
+                } else {
+                    theme::TEXT_MUTED
+                })
+                .width(Fill),
+                quiet_btn(if self.skip_fetching {
+                    "Loading…"
+                } else {
+                    "Load Plate (mem:/16)"
+                })
+                .on_press(DeviceExtMsg::FetchSkipObjects),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+
+        if let Some(canvas) = &self.skip_pick_canvas {
+            let aspect = (canvas.height.max(1) as f32 / canvas.width.max(1) as f32).clamp(0.45, 1.0);
+            let canvas_h = (220.0 * aspect).clamp(130.0, 220.0);
+            let surface: Element<'_, DeviceExtMsg> = Element::new(PickSurface::new(
+                image(canvas.display_handle.clone())
+                    .width(Fill)
+                    .height(Length::Fixed(canvas_h))
+                    .content_fit(ContentFit::Fill)
+                    .into(),
+            ));
+            body = body.push(
+                container(
+                    column![
+                        surface,
+                        row![
+                            status_pill("Active".into(), theme::PREPARE),
+                            status_pill("Selected".into(), theme::PLATE_ORANGE),
+                            status_pill("Skipped".into(), Color::from_rgb8(0xE0, 0x6C, 0x69)),
+                            Space::new().width(Fill),
+                            text(format!("{} obj", self.skip_objects.len()))
+                                .size(10)
+                                .color(theme::TEXT_MUTED),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(6),
+                )
+                .padding(6)
+                .width(Fill)
+                .style(|_| {
+                    let p = theme::tokens();
+                    container::Style {
+                        background: Some(Background::Color(p.header)),
+                        border: Border {
+                            color: p.card_border,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..container::Style::default()
+                    }
+                }),
+            );
+        }
+
         let mut list = column![].spacing(4);
         if self.skip_objects.is_empty() {
             list = list.push(
-                text("No job objects populated yet — add an object ID below while printing.")
+                text("No job objects populated yet — load from mem:/16 or add an object ID below.")
                     .size(11)
                     .color(theme::TEXT_MUTED),
             );
@@ -3680,7 +4189,7 @@ impl DeviceExtState {
                 format!("#{} {}", obj.id, obj.name)
             };
             list = list.push(
-                checkbox(checked)
+                checkbox(checked || obj.skipped)
                     .label(label)
                     .size(14)
                     .text_size(12)
@@ -3688,13 +4197,13 @@ impl DeviceExtState {
                     .style(theme::tick),
             );
         }
+        body = body.push(list);
 
-        let mut body = column![
-            list,
+        body = body.push(
             row![
                 text_input("Object ID", &self.skip_id_input)
                     .on_input(DeviceExtMsg::SkipObjectIdInput)
-                    .width(100)
+                    .width(96)
                     .style(theme::field),
                 quiet_btn("Add ID").on_press(DeviceExtMsg::AddSkipObjectId),
                 Space::new().width(Fill),
@@ -3707,8 +4216,7 @@ impl DeviceExtState {
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-        ]
-        .spacing(8);
+        );
 
         if self.confirm_skip_open {
             let ids: Vec<String> = self
@@ -3716,16 +4224,42 @@ impl DeviceExtState {
                 .iter()
                 .map(u32::to_string)
                 .collect();
+            let will_abort = self.skip_would_abort_print();
+            let prompt = if will_abort {
+                "Skipping ALL remaining objects will STOP the entire print job. Confirm abort?"
+                    .to_string()
+            } else {
+                format!(
+                    "Skip object(s) [{}] permanently for this print?",
+                    ids.join(", ")
+                )
+            };
+            let btn_label = if will_abort {
+                "Stop Print"
+            } else {
+                "Confirm Skip"
+            };
+            let accent = if will_abort {
+                Color::from_rgb8(0xE0, 0x6C, 0x69)
+            } else {
+                theme::PLATE_ORANGE
+            };
             body = body.push(
                 container(
                     row![
-                        text(format!("Skip object(s) [{}] permanently for this print?", ids.join(", ")))
-                            .size(11),
-                        Space::new().width(Fill),
+                        text(prompt).size(11).width(Fill),
                         quiet_btn("Cancel").on_press(DeviceExtMsg::CancelSkipObjects),
-                        button(text("Confirm Skip").size(11))
+                        button(text(btn_label).size(11).color(Color::WHITE))
                             .padding([4, 10])
-                            .style(|_, s| theme::slice_plate(s))
+                            .style(move |_, _| button::Style {
+                                background: Some(Background::Color(accent)),
+                                text_color: Color::WHITE,
+                                border: Border {
+                                    radius: 4.0.into(),
+                                    ..Border::default()
+                                },
+                                ..button::Style::default()
+                            })
                             .on_press(DeviceExtMsg::ConfirmSkipObjects),
                     ]
                     .spacing(6)
@@ -3736,7 +4270,153 @@ impl DeviceExtState {
             );
         }
 
-        card("Skip Objects", body)
+        card("Skip Objects (mem:/16)", body)
+    }
+
+    /// H2C Extension Toolhead (`device.ext_tool` — Laser/Cutter/Fan) & Filament Track Switch (`device.fila_switch`) card.
+    pub fn view_h2c_hardware_modules_card(
+        &self,
+        machine: &MachineState,
+    ) -> Option<Element<'_, DeviceExtMsg>> {
+        let has_ext_tool = !machine.ext_tool.tool_type.is_empty()
+            || machine.ext_tool.mount != 0
+            || machine.ext_tool.laser_power.is_some();
+        let has_fila_switch = machine.fila_switch.installed || machine.supports_fila_switch();
+        if !has_ext_tool && !has_fila_switch {
+            return None;
+        }
+
+        let mut body = column![].spacing(8);
+
+        if has_ext_tool {
+            let (tool_name, tool_color) = match machine.ext_tool.tool_type.as_str() {
+                "LB00" => ("Laser Module (LB00)", Color::from_rgb8(0xE0, 0x6C, 0x69)),
+                "CP00" => ("Cutter Module (CP00)", theme::PREVIEW),
+                "F000" => ("External Fan (F000)", theme::PREPARE),
+                "" => ("3D Print Toolhead", theme::TEXT_MUTED),
+                other => (other, theme::PLATE_ORANGE),
+            };
+            let mount_label = if machine.ext_tool.mount > 0 {
+                "Mounted"
+            } else {
+                "Detached"
+            };
+            let calib_label = if machine.ext_tool.calib > 0 {
+                if machine.ext_tool.low_prec {
+                    "Calibrated (Low Prec)"
+                } else {
+                    "Calibrated"
+                }
+            } else {
+                "Uncalibrated"
+            };
+            let mut detail_parts = vec![
+                format!("Status: {mount_label}"),
+                format!("Calib: {calib_label}"),
+            ];
+            if machine.ext_tool.th_temp > 0 {
+                detail_parts.push(format!("Head: {}°C", machine.ext_tool.th_temp));
+            }
+            if let Some(pwr) = machine.ext_tool.laser_power {
+                detail_parts.push(format!("Laser Power: {pwr}%"));
+            }
+            body = body.push(
+                container(
+                    column![
+                        row![
+                            text("Extension Toolhead").size(12),
+                            Space::new().width(Fill),
+                            status_pill(tool_name.into(), tool_color),
+                        ]
+                        .align_y(Alignment::Center),
+                        text(detail_parts.join(" · "))
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(4),
+                )
+                .padding(8)
+                .width(Fill)
+                .style(|_| theme::chip()),
+            );
+        }
+
+        if has_fila_switch {
+            let fs = &machine.fila_switch;
+            let fmt_in = |opt: Option<(u8, u8)>| -> String {
+                opt.map(|(a, s)| format_ams_slot_name(a, s))
+                    .unwrap_or_else(|| "Empty".into())
+            };
+            let fmt_out = |opt: Option<u8>| -> &'static str {
+                match opt {
+                    Some(0) => "Right Nozzle (R)",
+                    Some(1) => "Left Nozzle (L)",
+                    _ => "Unrouted",
+                }
+            };
+            let sensor = if (fs.info_bits & 1) != 0 {
+                "Filament detected"
+            } else {
+                "No filament at input"
+            };
+            let calib = if fs.stat > 0 {
+                format!("Calibrated (stat={})", fs.stat)
+            } else {
+                "Standby".into()
+            };
+
+            let mut cap_pills = row![].spacing(6);
+            if machine.supports_track_switch_match_check() {
+                cap_pills = cap_pills.push(status_pill("Match Check".into(), theme::PREPARE));
+            }
+            let preload_v = machine.ams_preload_version();
+            if preload_v > 0 {
+                cap_pills = cap_pills.push(status_pill(
+                    format!("AMS Preload v{preload_v}"),
+                    theme::PREVIEW,
+                ));
+            }
+            if machine.supports_filament_manual_multi_color() {
+                cap_pills = cap_pills.push(status_pill("Manual Multi-Color".into(), theme::PLATE_ORANGE));
+            }
+
+            let mut fs_col = column![
+                row![
+                    text("Filament Track Switch").size(12),
+                    Space::new().width(Fill),
+                    status_pill(calib, theme::PREPARE),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text(format!("Track A: {} → {}", fmt_in(fs.in_a), fmt_out(fs.out_a_extruder)))
+                        .size(11),
+                    Space::new().width(Fill),
+                    text(format!("Track B: {} → {}", fmt_in(fs.in_b), fmt_out(fs.out_b_extruder)))
+                        .size(11),
+                ]
+                .spacing(8)
+                .wrap(),
+                text(format!("Input sensor: {sensor}"))
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(4);
+            if machine.supports_track_switch_match_check()
+                || preload_v > 0
+                || machine.supports_filament_manual_multi_color()
+            {
+                fs_col = fs_col.push(cap_pills.wrap());
+            }
+
+            body = body.push(
+                container(fs_col)
+                    .padding(8)
+                    .width(Fill)
+                    .style(|_| theme::chip()),
+            );
+        }
+
+        Some(card("H2C Toolhead & Track Switch", body))
     }
 
     /// Sub-tab 3: Print Options, AI (`xcam`), Chamber Lights, AMS User Settings & Bind/Unbind.
@@ -5150,6 +5830,433 @@ fn hms_alert_box<'a>(
     .into()
 }
 
+/// Interactive wrapper around a rendered Skip Objects plate image that converts left-clicks
+/// inside the image bounds into normalized `(u, v)` coordinates for [`DeviceExtMsg::SkipCanvasClick`].
+struct PickSurface<'a> {
+    content: Element<'a, DeviceExtMsg>,
+}
+
+impl<'a> PickSurface<'a> {
+    fn new(content: Element<'a, DeviceExtMsg>) -> Self {
+        Self { content }
+    }
+}
+
+impl Widget<DeviceExtMsg, iced::Theme, iced::Renderer> for PickSurface<'_> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, DeviceExtMsg>,
+        viewport: &Rectangle,
+    ) {
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
+            let bounds = layout.bounds();
+            if let Some(pos) = cursor.position_in(bounds) {
+                if bounds.width > 0.0 && bounds.height > 0.0 {
+                    let u = (pos.x / bounds.width).clamp(0.0, 1.0);
+                    let v = (pos.y / bounds.height).clamp(0.0, 1.0);
+                    shell.publish(DeviceExtMsg::SkipCanvasClick(u, v));
+                    shell.capture_event();
+                    return;
+                }
+            }
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, DeviceExtMsg, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+/// Render a high-contrast dark-theme plate overlay from raw `pick_<N>.png` RGBA8 pixels,
+/// highlighting active (green), selected-to-skip (orange), and skipped (crimson hatched) objects.
+fn render_skip_pick_display(
+    width: u32,
+    height: u32,
+    pick_rgba: &[u8],
+    selected: &BTreeSet<u32>,
+    skipped: &BTreeSet<u32>,
+) -> image::Handle {
+    let mut out = vec![0u8; (width as usize).saturating_mul(height as usize).saturating_mul(4)];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            let id = pick_image_id_at(pick_rgba, width, height, x, y);
+            let (r, g, b) = if id == 0 {
+                // Dark buildplate background with subtle 24px grid
+                let border = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+                let grid = x % 24 == 0 || y % 24 == 0;
+                if border {
+                    (0x36, 0x3D, 0x47)
+                } else if grid {
+                    (0x23, 0x28, 0x30)
+                } else {
+                    (0x16, 0x19, 0x1E)
+                }
+            } else {
+                // Edge detection for crisp 1px silhouette outline
+                let is_edge = x == 0
+                    || y == 0
+                    || x + 1 == width
+                    || y + 1 == height
+                    || pick_image_id_at(pick_rgba, width, height, x - 1, y) != id
+                    || pick_image_id_at(pick_rgba, width, height, x + 1, y) != id
+                    || pick_image_id_at(pick_rgba, width, height, x, y - 1) != id
+                    || pick_image_id_at(pick_rgba, width, height, x, y + 1) != id;
+                if skipped.contains(&id) {
+                    if is_edge {
+                        (0xC8, 0x4B, 0x4F)
+                    } else if (x + y) % 8 < 2 {
+                        (0x52, 0x20, 0x24)
+                    } else {
+                        (0x74, 0x2D, 0x32)
+                    }
+                } else if selected.contains(&id) {
+                    if is_edge {
+                        (0xFF, 0xE2, 0xB8)
+                    } else {
+                        (0xE8, 0x7A, 0x24)
+                    }
+                } else if is_edge {
+                    (0x63, 0xE6, 0xBE)
+                } else {
+                    match id % 4 {
+                        0 => (0x1B, 0x8F, 0x6A),
+                        1 => (0x20, 0xA4, 0x7B),
+                        2 => (0x17, 0x7D, 0x68),
+                        _ => (0x25, 0x99, 0x82),
+                    }
+                }
+            };
+            if idx + 3 < out.len() {
+                out[idx] = r;
+                out[idx + 1] = g;
+                out[idx + 2] = b;
+                out[idx + 3] = 255;
+            }
+        }
+    }
+    image::Handle::from_rgba(width, height, out)
+}
+
+/// Deterministic synthetic `pick_1.png` RGBA buffer for the 3 seeded H2C demo objects (IDs 1, 2, 3).
+fn synthetic_skip_pick_canvas(
+    objects: &[SkipObjectItem],
+    selected: &BTreeSet<u32>,
+) -> SkipPickCanvasData {
+    let w = 256u32;
+    let h = 160u32;
+    let mut pick_rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            // Object 1: main gear housing (left circular/rounded block)
+            let dx1 = x as i32 - 68;
+            let dy1 = y as i32 - 80;
+            // Object 2: planetary carrier (center-right rectangle)
+            let in_obj2 = (124..=196).contains(&x) && (32..=118).contains(&y);
+            // Object 3: support cap #3 (bottom-right rounded pad)
+            let dx3 = x as i32 - 218;
+            let dy3 = y as i32 - 118;
+            let id: u32 = if dx1 * dx1 + dy1 * dy1 <= 40 * 40 {
+                1
+            } else if in_obj2 {
+                2
+            } else if dx3 * dx3 + dy3 * dy3 <= 24 * 24 {
+                3
+            } else {
+                0
+            };
+            pick_rgba[idx] = (id & 0xFF) as u8;
+            pick_rgba[idx + 1] = ((id >> 8) & 0xFF) as u8;
+            pick_rgba[idx + 2] = ((id >> 16) & 0xFF) as u8;
+            pick_rgba[idx + 3] = 255;
+        }
+    }
+    let bounds = extract_pick_image_bounds(&pick_rgba, w, h);
+    let skipped: BTreeSet<u32> = objects.iter().filter(|o| o.skipped).map(|o| o.id).collect();
+    let display_handle = render_skip_pick_display(w, h, &pick_rgba, selected, &skipped);
+    SkipPickCanvasData {
+        width: w,
+        height: h,
+        pick_rgba: Arc::new(pick_rgba),
+        display_handle,
+        bounds,
+    }
+}
+
+/// Blocking worker fetching `Metadata/slice_info.config` + `Metadata/pick_<plate_idx>.png`
+/// via LAN `:6000` `mem:/16` (`get_project_file`), with remote TUTK `0x3001` fallback.
+#[allow(clippy::too_many_arguments)]
+fn fetch_skip_objects_blocking(
+    host: &str,
+    code: &str,
+    serial: &str,
+    fw: &str,
+    lan_hint: Option<Ipv4Addr>,
+    lan_ok: bool,
+    tutk_ok: bool,
+    plate_idx: u32,
+) -> Result<SkipObjectsLoadedPayload, String> {
+    let mut slice_xml: Option<String> = None;
+    let mut pick_png: Option<Vec<u8>> = None;
+    let mut source_note = "LAN :6000 mem:/16";
+
+    if lan_ok {
+        let serial_opt = (!serial.is_empty()).then_some(serial);
+        match TlsTunnel6000Client::connect_with_timeout(
+            host,
+            LAN_TUNNEL_PORT,
+            code,
+            serial_opt,
+            Duration::from_secs(10),
+        ) {
+            Ok(mut client) => match client.download_skip_objects_bundle(plate_idx) {
+                Ok(bundle) => {
+                    if !bundle.slice_info_xml.is_empty() {
+                        slice_xml = Some(bundle.slice_info_xml);
+                    }
+                    if !bundle.pick_png.is_empty() {
+                        pick_png = Some(bundle.pick_png);
+                    }
+                }
+                Err(err) if !tutk_ok => return Err(err.to_string()),
+                Err(_) => {}
+            },
+            Err(err) if !tutk_ok => return Err(err.to_string()),
+            Err(_) => {}
+        }
+    }
+
+    if slice_xml.is_none() && pick_png.is_none() && tutk_ok {
+        source_note = "TUTK 0x3001 mem:/16";
+        let dir = default_config_dir();
+        let mut api = CloudApi::from_config_dir_auto_refresh(&dir).map_err(|e| e.to_string())?;
+        let fw_opt = (!fw.is_empty()).then_some(fw);
+        let mut creds = api
+            .with_retry(|api| api.mint_camera_creds_with(serial, fw_opt))
+            .map_err(|e| e.to_string())?;
+        if creds.device.is_empty() {
+            creds.device = serial.to_string();
+        }
+        let pick_rel = format!("Metadata/pick_{plate_idx}.png");
+        if let Ok(out) = tutk_download_project_file(&creds, lan_hint, &pick_rel, Duration::from_secs(15)) {
+            if !out.data.is_empty() {
+                pick_png = Some(out.data);
+            }
+        }
+        if let Ok(out) = tutk_download_project_file(
+            &creds,
+            lan_hint,
+            "Metadata/slice_info.config",
+            Duration::from_secs(15),
+        ) {
+            if !out.data.is_empty() {
+                slice_xml = Some(String::from_utf8_lossy(&out.data).into_owned());
+            }
+        }
+    }
+
+    if slice_xml.is_none() && pick_png.is_none() {
+        return Err("printer returned neither pick_<N>.png nor slice_info.config over mem:/16".into());
+    }
+
+    let (label_object_enabled, objects) = if let Some(xml) = &slice_xml {
+        let info = parse_skip_objects_slice_info(xml, plate_idx);
+        (
+            info.label_object_enabled,
+            info.objects
+                .into_iter()
+                .map(|o| (o.identify_id, o.name))
+                .collect(),
+        )
+    } else {
+        (true, Vec::new())
+    };
+
+    let (pick_width, pick_height, pick_rgba) = if let Some(png_bytes) = pick_png {
+        let (w, h, rgba) = crate::decode_png(&png_bytes)?;
+        (w, h, Some(Arc::new(rgba)))
+    } else {
+        (0, 0, None)
+    };
+
+    Ok(SkipObjectsLoadedPayload {
+        plate_idx,
+        label_object_enabled,
+        objects,
+        pick_width,
+        pick_height,
+        pick_rgba,
+        source_note: source_note.to_string(),
+    })
+}
+
+/// Blocking worker fetching the active job's plate cover thumbnail from Bambu Cloud
+/// (`GET /v1/iot-service/api/user/task/<subtask_id>` -> `context.plates[plate_idx].thumbnail.url`),
+/// falling back to LAN `:6000` `mem:/16` `Metadata/plate_<plate_idx>.png`.
+fn fetch_active_job_cover_blocking(
+    subtask_id: &str,
+    plate_idx: u32,
+    has_cloud: bool,
+    lan_ok: bool,
+    host: &str,
+    code: &str,
+    serial: &str,
+) -> Result<PreviewImage, String> {
+    if has_cloud {
+        let dir = default_config_dir();
+        if let Ok(mut api) = CloudApi::from_config_dir_auto_refresh(&dir) {
+            if let Ok(v) = api.with_retry(|api| api.get_subtask_info(subtask_id)) {
+                if let Some(cover) = parse_subtask_cover_info(&v, Some(plate_idx)) {
+                    if let Ok(bytes) = CloudApi::download_public_url_bytes(&cover.thumbnail_url) {
+                        let label = format!("Plate {} cover", cover.plate_index);
+                        if let Ok(img) = decode_preview_image(&bytes, &label) {
+                            return Ok(img);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if lan_ok {
+        let serial_opt = (!serial.is_empty()).then_some(serial);
+        let mut client = TlsTunnel6000Client::connect_with_timeout(
+            host,
+            LAN_TUNNEL_PORT,
+            code,
+            serial_opt,
+            Duration::from_secs(3),
+        )
+        .map_err(|e| e.to_string())?;
+        let rel = format!("Metadata/plate_{plate_idx}.png");
+        if let Ok(out) = client.download_project_file(&rel, None) {
+            if !out.data.is_empty() {
+                if let Ok(img) = decode_preview_image(
+                    &out.data,
+                    &format!("Plate {plate_idx} cover (mem:/16)"),
+                ) {
+                    return Ok(img);
+                }
+            }
+        }
+    }
+
+    Err("no active job cover available from cloud subtask or LAN mem:/16".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5214,6 +6321,7 @@ mod tests {
             cloud_region: "us",
             cloud_user: "test",
             has_bearer: false,
+            camera_live: false,
             machine: &machine,
             ams: &ams,
         };
@@ -5338,6 +6446,7 @@ mod tests {
             cloud_region: "us",
             cloud_user: "test",
             has_bearer: false,
+            camera_live: false,
             machine: &machine,
             ams: &ams,
         };
@@ -5412,5 +6521,81 @@ mod tests {
             .expect("non-RFID slot mapping");
         assert_eq!(non_rfid_entry.spool_id, 990001);
         assert!(non_rfid_entry.rfid.is_empty());
+    }
+
+    #[test]
+    fn skip_objects_canvas_click_limit_and_all_skipped_abort_guard() {
+        let mut st = DeviceExtState::seeded_h2c_demo();
+        let (machine, ams) = DeviceExtState::seeded_h2c_machine_and_ams();
+        let ctx = DeviceContext {
+            host: "",
+            access_code: "",
+            serial: "31B00A000000001",
+            cloud_region: "us",
+            cloud_user: "test",
+            has_bearer: false,
+            camera_live: false,
+            machine: &machine,
+            ams: &ams,
+        };
+
+        // Clicking object 1 center (68/256 ≈ 0.265, 80/160 = 0.5) toggles object 1
+        let _ = st.update(DeviceExtMsg::SkipCanvasClick(68.0 / 256.0, 0.5), &ctx);
+        assert!(st.selected_skip_ids.contains(&1));
+        assert!(!st.skip_would_abort_print()); // object 2 is still active
+
+        // Clicking object 2 center (160/256 = 0.625, 75/160 ≈ 0.47) selects last remaining object
+        // (object 3 is already skipped in demo) => skipping all remaining objects triggers abort!
+        let _ = st.update(DeviceExtMsg::SkipCanvasClick(160.0 / 256.0, 75.0 / 160.0), &ctx);
+        assert!(st.selected_skip_ids.contains(&2));
+        assert!(st.skip_would_abort_print());
+
+        // Clicking already-skipped object 3 (218/256, 118/160) does not add it to selection
+        let _ = st.update(DeviceExtMsg::SkipCanvasClick(218.0 / 256.0, 118.0 / 160.0), &ctx);
+        assert!(!st.selected_skip_ids.contains(&3));
+
+        // Loading slice_info with label_object_enabled=false blocks RequestSkipObjects
+        let _ = st.update(
+            DeviceExtMsg::SkipObjectsLoaded(Ok(SkipObjectsLoadedPayload {
+                plate_idx: 1,
+                label_object_enabled: false,
+                objects: vec![(1, "PartA".into()), (2, "PartB".into())],
+                pick_width: 0,
+                pick_height: 0,
+                pick_rgba: None,
+                source_note: "test".into(),
+            })),
+            &ctx,
+        );
+        assert!(!st.skip_label_object_enabled);
+        let _ = st.update(DeviceExtMsg::RequestSkipObjects, &ctx);
+        assert!(!st.confirm_skip_open);
+
+        // Loading > 64 objects blocks RequestSkipObjects
+        let many: Vec<(u32, String)> = (1..=65).map(|i| (i, format!("Obj {i}"))).collect();
+        let _ = st.update(
+            DeviceExtMsg::SkipObjectsLoaded(Ok(SkipObjectsLoadedPayload {
+                plate_idx: 1,
+                label_object_enabled: true,
+                objects: many,
+                pick_width: 0,
+                pick_height: 0,
+                pick_rgba: None,
+                source_note: "test".into(),
+            })),
+            &ctx,
+        );
+        let _ = st.update(DeviceExtMsg::RequestSkipObjects, &ctx);
+        assert!(!st.confirm_skip_open);
+    }
+
+    #[test]
+    fn h2c_hardware_modules_card_visibility() {
+        let st = DeviceExtState::seeded_h2c_demo();
+        let (machine, _) = DeviceExtState::seeded_h2c_machine_and_ams();
+        assert!(st.view_h2c_hardware_modules_card(&machine).is_some());
+        assert!(st
+            .view_h2c_hardware_modules_card(&MachineState::default())
+            .is_none());
     }
 }

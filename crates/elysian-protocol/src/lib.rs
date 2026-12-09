@@ -60,14 +60,18 @@ pub use cloud::{
     save_cloud_session, store_login_tokens, CloudBackend, CloudSession,
 };
 pub use cloud_api::{
-    api_host, bind_path, camera_serial_from_bind, camera_url_key, cloud_error_is_rate_limited,
-    cloud_http_error, http_user_id, iot_user_id, jwt_iot_user_id, jwt_user_id, login_body, md5_hex,
-    parse_bind_devices, parse_camera_creds, parse_camera_url_key, parse_login, parse_profile,
-    parse_upload_ticket, profile_path, refresh_body, slicer_device_id, slicer_http_headers,
-    ticket_body, ticket_path, ttcode_after_post, ttcode_get_path, ttcode_path, ttcode_post_body,
-    ttcode_should_retry_get, ttcode_should_retry_protocol, upload_ticket_body, CameraCreds,
+    api_host, bind_path, camera_serial_from_bind, camera_url_key, child_registration_key_path,
+    cloud_error_is_rate_limited, cloud_http_error, device_region_path, http_user_id,
+    iot_subtask_path, iot_user_id, jwt_iot_user_id, jwt_user_id, login_body, md5_hex,
+    minors_decisions_path, model_mall_rating_inst_path, model_mall_rating_put_path,
+    mw_user_preference_path, mw_user_recommend_path, oss_config_path, parse_bind_devices,
+    parse_camera_creds, parse_camera_url_key, parse_login, parse_profile,
+    parse_subtask_cover_info, parse_upload_ticket, profile_path, refresh_body, s3_config_path,
+    slicer_device_id, slicer_http_headers, ticket_body, ticket_path, ttcode_after_post,
+    ttcode_get_path, ttcode_path, ttcode_post_body, ttcode_should_retry_get,
+    ttcode_should_retry_protocol, upload_ticket_body, user_project_detail_path, CameraCreds,
     CameraProto, CameraUrlKey, CloudApi, CloudApiError, CloudDevice, CloudProfile, LoginResult,
-    UploadTicket, SLICER_AGENT_VERSION, SLICER_CLIENT_VERSION,
+    SubtaskCoverInfo, UploadTicket, SLICER_AGENT_VERSION, SLICER_CLIENT_VERSION,
 };
 pub use credentials::{
     candidate_import_dirs, default_config_dir, import_from_known_locations, load_device_cert,
@@ -133,21 +137,25 @@ pub use ssdp::{
     SsdpError, SsdpListener, SsdpRegistry, SSDP_PORT,
 };
 pub use studio_import::{
-    auto_import_if_needed, default_studio_data_dir, import_studio, is_dummy_serial, load_lan_codes,
-    parse_studio_conf, parse_studio_slicer_uuid, save_lan_codes, StudioImport, StudioImportSummary,
-    StudioPrinter,
+    auto_import_if_needed, default_studio_data_dir, detect_encrypted_engine_conf, import_studio,
+    is_dummy_serial, load_lan_codes, parse_studio_conf, parse_studio_slicer_uuid, save_lan_codes,
+    StudioImport, StudioImportSummary, StudioPrinter,
 };
 pub use tls::{
     cloud_client_config, discover_printer_ca_pem, lan_client_config, lan_pinned_client_config,
     lan_pinned_client_config_with_ca, parse_pem_certs, peek_peer_cn, peek_peer_leaf, TlsError,
 };
-pub use tunnel6000::{filter_entries_by_storage, infer_storage_from_path};
+pub use tunnel6000::{
+    decode_pick_image_rgb, extract_pick_image_bounds, filter_entries_by_storage,
+    infer_storage_from_path, parse_skip_objects_slice_info, pick_image_id_at, PlateSkipInfo,
+    SkipObjectMeta, SkipObjectsBundle, PROJECT_FILE_MEM_PATH, SKIP_OBJECTS_MAX_COUNT,
+};
 pub use tutk::{
     for_each_jpeg as for_each_tutk_jpeg, iotc_masters, is_avc_sample, jpeg_from_av_sample,
     stream_ttcode_frames, stream_ttcode_frames_with_opts, stream_ttcode_frames_with_readiness,
-    stream_ttcode_jpegs, tutk_download_file, tutk_list_files, tutk_region,
-    tutk_request_media_ability, AvFrameInfo, IotcPeer, TutkPathMode, TutkReadiness, TutkRegion,
-    CODEC_H264, CODEC_HEVC, CODEC_MJPEG,
+    stream_ttcode_jpegs, tutk_download_file, tutk_download_project_file, tutk_list_files,
+    tutk_region, tutk_request_media_ability, AvFrameInfo, IotcPeer, TutkPathMode, TutkReadiness,
+    TutkRegion, CODEC_H264, CODEC_HEVC, CODEC_MJPEG,
 };
 
 #[derive(Debug, Error)]
