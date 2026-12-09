@@ -922,4 +922,166 @@ mod tests {
         assert_eq!(v["print"]["command"], "pause");
         assert_ne!(v["print"]["sequence_id"], "20001");
     }
+
+    #[test]
+    #[ignore = "live read-only hardware check against real LAN printer & cloud account"]
+    fn live_readonly_h2c_smoke() {
+        let host = std::env::var("OBN_PRINTER_IP").unwrap_or_else(|_| "192.168.1.165".into());
+        let cfg_dir = crate::credentials::default_config_dir();
+
+        // 1. Multi-NIC SSDP discovery (with VPN/firewall ARP fallback)
+        let discovered = crate::ssdp::discover(Duration::from_secs(4)).unwrap_or_default();
+        eprintln!("[live-ssdp] found {} printer(s)", discovered.len());
+        for p in &discovered {
+            eprintln!(
+                "  serial={} ip={} name={} type={} bind={}",
+                crate::cloud_api::redact_id(&p.dev_id),
+                p.dev_ip,
+                p.dev_name,
+                p.dev_type,
+                p.bind_state
+            );
+        }
+        assert!(
+            discovered.iter().any(|p| p.dev_ip == host),
+            "expected discover() to find printer at {host}"
+        );
+
+        // 2. Cloud auto-refresh bind list
+        let devices = crate::cloud_api::CloudApi::run_with_refresh(&cfg_dir, |api| api.list_devices())
+            .expect("cloud list_devices with auto-refresh");
+        eprintln!("[live-cloud] bound devices={}", devices.len());
+        let target = devices
+            .iter()
+            .find(|d| !crate::studio_import::is_dummy_serial(&d.dev_id))
+            .expect("at least one real bound device");
+        let serial = target.dev_id.clone();
+        let access_code = crate::studio_import::load_lan_codes(&cfg_dir)
+            .get(&serial)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| target.access_code.clone());
+        eprintln!(
+            "[live-target] serial={} name={} model={} online={}",
+            crate::cloud_api::redact_id(&serial),
+            target.name,
+            target.dev_name,
+            target.online
+        );
+
+        // 3. Persistent MqttSession: wait_connected + 19 modules + real name + print_options + HMS
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cfg = SessionConfig::new(&serial);
+            cfg.lan_host = Some(host.clone());
+            cfg.lan_access_code = Some(access_code.clone());
+            let sess = MqttSession::spawn(cfg);
+            sess.wait_connected(Duration::from_secs(8))
+                .await
+                .expect("wait_connected");
+            assert!(sess.is_connected());
+            // Wait up to 4s for full push_status + get_version modules
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                let snap = sess.snapshot();
+                if !snap.machine.module_versions.is_empty() && snap.machine.print_options.parsed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let snap = sess.snapshot();
+            eprintln!(
+                "[live-mqtt] transport={:?} name={:?} subtask={:?} state={} modules={} opts_parsed={} xcam_cfg_present={} light1={} light2={} hms={} ams_units={}",
+                snap.transport,
+                snap.machine.name,
+                snap.machine.subtask_name,
+                snap.machine.gcode_state,
+                snap.machine.module_versions.len(),
+                snap.machine.print_options.parsed,
+                snap.machine.xcam.cfg_present,
+                snap.machine.chamber_light_on,
+                snap.machine.chamber_light2_on,
+                snap.machine.hms.len(),
+                snap.ams.units.len(),
+            );
+            for u in &snap.ams.units {
+                eprintln!(
+                    "  [live-ams] unit={} type={} sn_present={} humidity={:?}",
+                    u.id,
+                    u.ams_type,
+                    !u.ams_sn.is_empty(),
+                    u.humidity
+                );
+            }
+            let cat = crate::hms::HmsCatalog::load_for_device(&cfg_dir, &serial, "en");
+            for code in &snap.machine.hms {
+                let res = cat.resolve_hms(*code, &serial);
+                let labels: Vec<&str> = res.actions.iter().map(|a| a.label.as_str()).collect();
+                eprintln!(
+                    "  [live-hms] code={} actions={:?} msg={:?}",
+                    res.long_error_code, labels, res.message
+                );
+                assert!(
+                    !labels.iter().any(|l| *l == "Action"),
+                    "unexpected fallback 'Action' label for live H2C HMS"
+                );
+            }
+            assert!(
+                !snap.machine.module_versions.is_empty(),
+                "expected module_versions to be preserved across push_status updates"
+            );
+            assert_ne!(
+                snap.machine.name, snap.machine.subtask_name,
+                "machine.name must not be overwritten by subtask_name"
+            );
+            assert_eq!(snap.transport, TransportMode::LanPreferred);
+            sess.shutdown().await;
+        });
+
+        // 4. :6000 storage path inference & filtering + mem:/26 probe
+        let mut t6 = crate::tunnel6000::TlsTunnel6000Client::connect(
+            &host,
+            &access_code,
+            Some(&serial),
+        )
+        .expect("connect :6000");
+        let ab = t6.media_ability().expect("media_ability");
+        eprintln!(
+            "[live-6000] api={} storage={:?} upload_storage={:?}",
+            ab.api_version, ab.storage, ab.upload_storage
+        );
+        let emmc = t6.list_models("emmc").expect("list emmc");
+        let udisk_res = t6.list_models("udisk");
+        match &udisk_res {
+            Ok(udisk) => {
+                eprintln!(
+                    "[live-6000] emmc_models={} udisk_models={}",
+                    emmc.len(),
+                    udisk.len()
+                );
+                assert!(
+                    udisk.iter().all(|e| !e.path.starts_with("/userdata/")),
+                    "udisk listing must not include /userdata/ eMMC paths"
+                );
+            }
+            Err(crate::tunnel6000::Tunnel6000Error::WireError {
+                result: crate::tunnel6000::RESULT_STORAGE_UNAVAILABLE,
+                ..
+            }) => {
+                eprintln!(
+                    "[live-6000] emmc_models={} udisk=STORAGE_UNAVAILABLE (no USB stick inserted)",
+                    emmc.len()
+                );
+            }
+            Err(err) => panic!("list udisk unexpected error: {err}"),
+        }
+        let prev_res = t6.download_printer_preview();
+        match &prev_res {
+            Ok(bytes) => eprintln!("[live-6000] mem:/26 ok bytes={}", bytes.len()),
+            Err(err) => eprintln!("[live-6000] mem:/26 err={err}"),
+        }
+    }
 }

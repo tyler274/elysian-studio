@@ -163,6 +163,50 @@ pub fn profile_path() -> &'static str {
     "/v1/user-service/my/profile"
 }
 
+pub fn user_print_path() -> &'static str {
+    "/v1/iot-service/api/user/print?force=true"
+}
+
+pub fn user_tasks_path(dev_id: Option<&str>, status: i32, offset: i32, limit: i32) -> String {
+    let mut path = format!(
+        "/v1/user-service/my/tasks?limit={limit}&offset={offset}&status={status}"
+    );
+    if let Some(id) = dev_id.map(str::trim).filter(|s| !s.is_empty()) {
+        path.push_str("&deviceId=");
+        path.push_str(&crate::oauth::percent_encode_query(id));
+    }
+    path
+}
+
+pub fn user_task_detail_path(task_id: &str) -> String {
+    format!(
+        "/v1/user-service/my/task/{}",
+        crate::oauth::percent_encode_query(task_id)
+    )
+}
+
+pub fn iot_subtask_path(subtask_id: &str) -> String {
+    format!(
+        "/v1/iot-service/api/user/task/{}",
+        crate::oauth::percent_encode_query(subtask_id)
+    )
+}
+
+pub fn device_info_path() -> &'static str {
+    "/v1/iot-service/api/user/device/info"
+}
+
+pub fn logout_path() -> &'static str {
+    "/v1/user-service/my/logout"
+}
+
+pub fn device_version_path(dev_id: &str) -> String {
+    format!(
+        "/v1/iot-service/api/user/device/version?dev_id={}",
+        crate::oauth::percent_encode_query(dev_id)
+    )
+}
+
 pub fn ticket_path(ticket: &str) -> String {
     format!(
         "/v1/user-service/user/ticket/{}",
@@ -274,12 +318,13 @@ fn parse_device(v: &Value) -> Option<CloudDevice> {
     let dev_name =
         string_field(v, &["dev_name", "dev_product_name", "dev_model_name"]).unwrap_or_default();
     let online = v
-        .get("online")
-        .and_then(Value::as_bool)
-        .or_else(|| {
-            v.get("online")
-                .and_then(Value::as_str)
-                .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .get("dev_online")
+        .or_else(|| v.get("online"))
+        .and_then(|val| {
+            val.as_bool().or_else(|| {
+                val.as_str()
+                    .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+            })
         })
         .unwrap_or(false);
     let access_code = string_field(v, &["dev_access_code", "access_code", "user_access_code"])
@@ -660,6 +705,57 @@ impl CloudApi {
         self
     }
 
+    /// Construct a `CloudApi` from `cloud_region`, `cloud_token`, `cloud_refresh`,
+    /// and `cloud_user` stored under `dir`.
+    pub fn from_config_dir(dir: &std::path::Path) -> Result<Self, CloudApiError> {
+        let session = crate::cloud::load_cloud_session(dir)
+            .map_err(|e| CloudApiError::Message(format!("load cloud session: {e}")))?;
+        if session.access_token.is_empty() && session.refresh_token.is_empty() {
+            return Err(CloudApiError::Message(
+                "not signed in to Bambu Cloud (missing cloud_token and cloud_refresh)".into(),
+            ));
+        }
+        let mut api = Self::new(session.region, session.access_token, session.refresh_token);
+        if !session.user_id.is_empty() {
+            api = api.with_user_id(session.user_id);
+        } else if let Some(id) = jwt_user_id(&api.access_token) {
+            api = api.with_user_id(id);
+        }
+        Ok(api)
+    }
+
+    /// Construct a `CloudApi` from `dir`, auto-importing from `~/.config/BambuStudio`
+    /// if credentials are missing and proactively refreshing when the JWT is absent or expired.
+    pub fn from_config_dir_auto_refresh(dir: &std::path::Path) -> Result<Self, CloudApiError> {
+        let _ = crate::studio_import::auto_import_if_needed(dir);
+        let mut api = Self::from_config_dir(dir)?;
+        let needs_proactive_refresh = api.access_token.is_empty()
+            || jwt_is_expired(&api.access_token, 60);
+        if needs_proactive_refresh && !api.refresh_token.is_empty() {
+            if api.refresh().is_ok() {
+                persist_refreshed_tokens(dir, &api);
+            }
+        }
+        Ok(api)
+    }
+
+    /// Load `CloudApi` from `dir`, run `f`, and on HTTP 401 automatically refresh the
+    /// session token, persist the refreshed `cloud_token` / `cloud_refresh` back to `dir`,
+    /// and retry `f` once.
+    pub fn run_with_refresh<T, F>(dir: &std::path::Path, mut f: F) -> Result<T, CloudApiError>
+    where
+        F: FnMut(&CloudApi) -> Result<T, CloudApiError>,
+    {
+        let mut api = Self::from_config_dir_auto_refresh(dir)?;
+        let prev_access = api.access_token.clone();
+        let prev_refresh = api.refresh_token.clone();
+        let res = api.with_retry(|a| f(a));
+        if api.access_token != prev_access || api.refresh_token != prev_refresh {
+            persist_refreshed_tokens(dir, &api);
+        }
+        res
+    }
+
     /// iot-service `user-id`: JWT `username`, else `u_{uid}`.
     pub fn auth_user_id(&self) -> String {
         if let Some(id) = jwt_iot_user_id(&self.access_token) {
@@ -712,7 +808,7 @@ impl CloudApi {
         h
     }
 
-    fn send_json(
+    pub(crate) fn send_json(
         &self,
         method: &str,
         path: &str,
@@ -721,7 +817,7 @@ impl CloudApi {
         self.send_json_typed(method, path, body, body.is_some(), None)
     }
 
-    fn send_json_typed(
+    pub(crate) fn send_json_typed(
         &self,
         method: &str,
         path: &str,
@@ -777,6 +873,80 @@ impl CloudApi {
     pub fn list_devices(&self) -> Result<Vec<CloudDevice>, CloudApiError> {
         let v = self.send_json("GET", bind_path(), None)?;
         Ok(parse_bind_devices(&v))
+    }
+
+    /// Fetch cloud devices via `/v1/iot-service/api/user/print?force=true`, falling back
+    /// to `/v1/iot-service/api/user/bind` when empty or unavailable.
+    pub fn list_user_print_devices(&self) -> Result<Vec<CloudDevice>, CloudApiError> {
+        if let Ok(v) = self.send_json("GET", user_print_path(), None) {
+            let devs = parse_bind_devices(&v);
+            if !devs.is_empty() {
+                return Ok(devs);
+            }
+        }
+        self.list_devices()
+    }
+
+    /// Fetch Print History tasks from `GET /v1/user-service/my/tasks`.
+    pub fn get_user_tasks(
+        &self,
+        dev_id: Option<&str>,
+        status: i32,
+        offset: i32,
+        limit: i32,
+    ) -> Result<TaskListResponse, CloudApiError> {
+        let path = user_tasks_path(dev_id, status, offset, limit);
+        let v = self.send_json("GET", &path, None)?;
+        Ok(parse_user_tasks(&v))
+    }
+
+    /// Fetch a single task record from `GET /v1/user-service/my/task/<id>`.
+    pub fn get_user_task_detail(&self, task_id: &str) -> Result<Value, CloudApiError> {
+        let path = user_task_detail_path(task_id);
+        self.send_json("GET", &path, None)
+    }
+
+    /// Fetch active/recent print subtask metadata (cover thumbnail URL + plate index)
+    /// from `GET /v1/iot-service/api/user/task/<subtask_id>`.
+    pub fn get_subtask_info(&self, subtask_id: &str) -> Result<Value, CloudApiError> {
+        let path = iot_subtask_path(subtask_id);
+        self.send_json("GET", &path, None)
+    }
+
+    /// Rename a cloud-bound printer via `PATCH /v1/iot-service/api/user/device/info`.
+    pub fn rename_device(&self, dev_id: &str, dev_name: &str) -> Result<Value, CloudApiError> {
+        let body = json!({
+            "dev_id": dev_id,
+            "dev_name": dev_name,
+        });
+        self.send_json("PATCH", device_info_path(), Some(&body))
+    }
+
+    /// Log out the active cloud session via `POST /v1/user-service/my/logout`.
+    pub fn logout(&self) -> Result<(), CloudApiError> {
+        if self.access_token.is_empty() {
+            return Ok(());
+        }
+        // Stock uses all-lowercase `refreshtoken` with empty string; Bearer alone authorizes.
+        let body = json!({ "refreshtoken": "" });
+        let _ = self.send_json("POST", logout_path(), Some(&body))?;
+        Ok(())
+    }
+
+    /// Fetch cloud OTA firmware catalogue from `GET /v1/iot-service/api/user/device/version?dev_id=`.
+    /// Filters out `status == "beta"` entries unless `include_beta` is true.
+    pub fn get_device_version(
+        &self,
+        dev_id: &str,
+        include_beta: bool,
+    ) -> Result<Value, CloudApiError> {
+        let path = device_version_path(dev_id);
+        let v = self.send_json("GET", &path, None)?;
+        if include_beta {
+            Ok(v)
+        } else {
+            Ok(filter_device_version_beta(&v))
+        }
     }
 
     pub fn ttcode(&self, dev_id: &str) -> Result<CameraCreds, CloudApiError> {
@@ -838,30 +1008,13 @@ impl CloudApi {
             firmware = fw.unwrap_or(""),
             "mint camera creds"
         );
-        // One POST. Extra protocol/user-id retries on iot-service code 8 never
-        // succeeded and trip Cloudflare 1015.
-        let protocols: &[&str] = if fw.is_some() {
-            &["agora"]
-        } else {
-            &["tutk", "agora"]
-        };
-        match self.ttcode_with(&serial, fw, protocols) {
-            Ok(mut creds) => {
-                creds.device = serial;
-                Ok(creds)
-            }
-            Err(err) if !ttcode_should_retry_protocol(&err) => Err(err),
-            Err(err) if protocols == ["agora"] => {
-                match self.ttcode_with(&serial, fw, &["tutk", "agora"]) {
-                    Ok(mut creds) => {
-                        creds.device = serial;
-                        Ok(creds)
-                    }
-                    Err(_) => Err(err),
-                }
-            }
-            Err(err) => Err(err),
-        }
+        // Always advertise both TUTK and Agora so printers whose remote liveview
+        // uses TUTK (such as H2C / O1C2) receive TUTK credentials instead of being
+        // forced onto Agora when firmware is known.
+        let protocols: &[&str] = default_camera_protocols();
+        let mut creds = self.ttcode_with(&serial, fw, protocols)?;
+        creds.device = serial;
+        Ok(creds)
     }
 
     /// Studio `NetworkAgent::get_camera_url`: `dev|fw|proto[|channel]`.
@@ -983,6 +1136,62 @@ impl CloudApi {
         Ok(crate::parse_cloud_filaments(&v))
     }
 
+    pub fn list_filaments_query(
+        &self,
+        params: &crate::spools::FilamentQueryParams,
+    ) -> Result<Vec<crate::FilamentSpool>, CloudApiError> {
+        let path = crate::spools::filament_v2_list_path(params);
+        let v = self.send_json("GET", &path, None)?;
+        Ok(crate::parse_cloud_filaments(&v))
+    }
+
+    pub fn get_filament_config(&self) -> Result<Value, CloudApiError> {
+        self.send_json("GET", crate::spools::filament_config_path(), None)
+    }
+
+    pub fn sync_slot_mappings(
+        &self,
+        params: &crate::spools::SlotMappingsSyncParams,
+    ) -> Result<Value, CloudApiError> {
+        if !crate::spools::slot_mappings_valid(params) {
+            return Err(CloudApiError::Message(
+                "invalid slot mapping (empty amsSn/slotId or negative id)".into(),
+            ));
+        }
+        let body = crate::spools::slot_mappings_sync_body(params);
+        self.send_json(
+            "POST",
+            crate::spools::filament_v2_slot_mappings_sync_path(),
+            Some(&body),
+        )
+    }
+
+    pub fn get_soft_match_pending(
+        &self,
+        dev_id: &str,
+        ams_sn: &str,
+    ) -> Result<crate::spools::SoftMatchPendingResponse, CloudApiError> {
+        let path = crate::spools::filament_v2_soft_match_pending_query_path(dev_id, ams_sn);
+        // Stock keeps Content-Type: application/json on this GET.
+        let v = self.send_json_typed("GET", &path, None, true, None)?;
+        Ok(crate::spools::parse_soft_match_pending(&v))
+    }
+
+    pub fn post_soft_match_pending(
+        &self,
+        action: &str,
+        spool_id: i64,
+        target_spool_id: i64,
+    ) -> Result<Value, CloudApiError> {
+        let body =
+            crate::spools::soft_match_pending_action_body(action, spool_id, target_spool_id);
+        self.send_json(
+            "POST",
+            crate::spools::filament_v2_soft_match_pending_path(),
+            Some(&body),
+        )
+    }
+
     pub fn create_filament(
         &self,
         spool: &crate::FilamentSpool,
@@ -1013,6 +1222,16 @@ impl CloudApi {
 
     pub fn delete_filaments(&self, ids: &[String]) -> Result<(), CloudApiError> {
         let body = crate::batch_delete_body(ids);
+        let _ = self.send_json("DELETE", crate::filament_v2_batch_path(), Some(&body))?;
+        Ok(())
+    }
+
+    pub fn delete_filaments_with_rfids(
+        &self,
+        ids: &[String],
+        rfids: &[String],
+    ) -> Result<(), CloudApiError> {
+        let body = crate::spools::batch_delete_params_body(ids, rfids);
         let _ = self.send_json("DELETE", crate::filament_v2_batch_path(), Some(&body))?;
         Ok(())
     }
@@ -1118,7 +1337,62 @@ impl CloudApi {
 }
 
 fn auth_rejected(err: &CloudApiError) -> bool {
-    err.to_string().contains("HTTP 401")
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("HTTP 401")
+        || lower.contains("unauthorized")
+        || lower.contains("token expired")
+        || lower.contains("invalid token")
+}
+
+/// Return `true` when `token` is a JWT whose `exp` claim is within `leeway_secs` of now.
+/// Non-JWT tokens or tokens without an `exp` claim return `false`.
+pub(crate) fn jwt_is_expired(token: &str, leeway_secs: u64) -> bool {
+    let mut parts = token.split('.');
+    let _hdr = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_none() {
+        return false;
+    }
+    let Ok(bytes) = base64_url_decode(payload_b64) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(exp) = v.get("exp").and_then(Value::as_u64) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_add(leeway_secs) >= exp
+}
+
+fn base64_url_decode(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(input.trim_end_matches('='))
+}
+
+fn persist_refreshed_tokens(dir: &std::path::Path, api: &CloudApi) {
+    let mut session = crate::cloud::load_cloud_session(dir).unwrap_or_default();
+    if session.region.is_empty() && !api.region.is_empty() {
+        session.region = api.region.clone();
+    }
+    if !api.access_token.is_empty() {
+        session.access_token = api.access_token.clone();
+    }
+    if !api.refresh_token.is_empty() {
+        session.refresh_token = api.refresh_token.clone();
+    }
+    if !api.user_id.is_empty() {
+        session.user_id = api.user_id.clone();
+    }
+    let _ = crate::cloud::save_cloud_session(dir, &session);
 }
 
 fn json_error_code(text: &str) -> Option<i64> {
@@ -1159,6 +1433,111 @@ fn json_error_hint(text: &str) -> String {
     }
 }
 
+/// Default camera protocol list advertised on `POST /v1/iot-service/api/user/ttcode`.
+/// Always includes `"tutk"` so H2C / O1C2 receives TUTK credentials.
+pub fn default_camera_protocols() -> &'static [&'static str] {
+    &["tutk", "agora"]
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserTask {
+    pub id: String,
+    pub title: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub cover: String,
+    pub status: i64,
+    pub start_time: String,
+    pub end_time: String,
+    pub profile_id: String,
+    pub design_id: String,
+    pub design_title: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskListResponse {
+    pub total: u64,
+    pub hits: Vec<UserTask>,
+}
+
+pub fn parse_user_tasks(v: &Value) -> TaskListResponse {
+    let data = v.get("data").unwrap_or(v);
+    let total = data.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let hits = data
+        .get("hits")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|item| UserTask {
+                    id: string_field(item, &["id"]).unwrap_or_default(),
+                    title: string_field(item, &["title"]).unwrap_or_default(),
+                    device_id: string_field(item, &["deviceId", "device_id"]).unwrap_or_default(),
+                    device_name: string_field(item, &["deviceName", "device_name"])
+                        .unwrap_or_default(),
+                    cover: string_field(item, &["cover"]).unwrap_or_default(),
+                    status: item.get("status").and_then(Value::as_i64).unwrap_or(0),
+                    start_time: string_field(item, &["startTime", "start_time"])
+                        .unwrap_or_default(),
+                    end_time: string_field(item, &["endTime", "end_time"]).unwrap_or_default(),
+                    profile_id: string_field(item, &["profileId", "profile_id"])
+                        .unwrap_or_default(),
+                    design_id: string_field(item, &["designId", "design_id"]).unwrap_or_default(),
+                    design_title: string_field(item, &["designTitle", "design_title"])
+                        .unwrap_or_default(),
+                    mode: string_field(item, &["mode"]).unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    TaskListResponse { total, hits }
+}
+
+/// Remove `status == "beta"` firmware entries from a `/v1/iot-service/api/user/device/version` payload.
+pub fn filter_device_version_beta(v: &Value) -> Value {
+    let filter_fw = |arr: &Value| -> Value {
+        let Some(items) = arr.as_array() else {
+            return json!([]);
+        };
+        Value::Array(
+            items
+                .iter()
+                .filter(|e| e.get("status").and_then(Value::as_str) != Some("beta"))
+                .cloned()
+                .collect(),
+        )
+    };
+    let Some(devs) = v.get("devices").and_then(Value::as_array) else {
+        return v.clone();
+    };
+    let filtered_devs: Vec<Value> = devs
+        .iter()
+        .map(|dev| {
+            let mut obj = dev.as_object().cloned().unwrap_or_default();
+            if let Some(fw) = obj.get("firmware").cloned() {
+                obj.insert("firmware".into(), filter_fw(&fw));
+            }
+            if let Some(ams_arr) = obj.get("ams").and_then(Value::as_array).cloned() {
+                let filtered_ams: Vec<Value> = ams_arr
+                    .into_iter()
+                    .map(|ams| {
+                        let mut aobj = ams.as_object().cloned().unwrap_or_default();
+                        if let Some(fw) = aobj.get("firmware").cloned() {
+                            aobj.insert("firmware".into(), filter_fw(&fw));
+                        }
+                        Value::Object(aobj)
+                    })
+                    .collect();
+                obj.insert("ams".into(), Value::Array(filtered_ams));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let mut out = v.as_object().cloned().unwrap_or_default();
+    out.insert("devices".into(), Value::Array(filtered_devs));
+    Value::Object(out)
+}
+
 pub fn ttcode_post_body(dev_id: &str, firmware: Option<&str>, protocols: &[&str]) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("dev_id".into(), json!(dev_id));
@@ -1191,26 +1570,72 @@ pub fn slicer_device_id() -> String {
     .clone()
 }
 
-fn read_studio_slicer_uuid() -> Option<String> {
-    let mut paths = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        paths.push(PathBuf::from(xdg).join("BambuStudio/BambuStudio.conf"));
+/// Extract `slicer_uuid` from a parsed `BambuStudio.conf` JSON value (`/app/slicer_uuid`,
+/// falling back to top-level `slicer_uuid`).
+pub fn parse_studio_slicer_uuid(v: &Value) -> Option<String> {
+    v.pointer("/app/slicer_uuid")
+        .or_else(|| v.get("slicer_uuid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Extract `iot_environment` from a parsed `BambuStudio.conf` JSON value (`/app/iot_environment`,
+/// falling back to top-level `iot_environment`).
+pub fn parse_studio_iot_environment(v: &Value) -> Option<String> {
+    let val = v
+        .pointer("/app/iot_environment")
+        .or_else(|| v.get("iot_environment"))?;
+    match val {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
     }
-    if let Ok(home) = std::env::var("HOME") {
-        paths.push(PathBuf::from(home).join(".config/BambuStudio/BambuStudio.conf"));
-    }
-    for path in paths {
+}
+
+/// Read `iot_environment` from the local `BambuStudio.conf` if present.
+#[allow(dead_code)]
+pub fn studio_iot_environment() -> Option<String> {
+    for path in studio_conf_candidate_paths() {
         let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        if let Some(id) = v.get("slicer_uuid").and_then(Value::as_str) {
-            let id = id.trim();
-            if !id.is_empty() {
-                return Some(id.to_string());
-            }
+        if let Some(env) = parse_studio_iot_environment(&v) {
+            return Some(env);
+        }
+    }
+    None
+}
+
+fn studio_conf_candidate_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            paths.push(PathBuf::from(xdg).join("BambuStudio/BambuStudio.conf"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            paths.push(PathBuf::from(home).join(".config/BambuStudio/BambuStudio.conf"));
+        }
+    }
+    paths
+}
+
+fn read_studio_slicer_uuid() -> Option<String> {
+    for path in studio_conf_candidate_paths() {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(id) = parse_studio_slicer_uuid(&v) {
+            return Some(id);
         }
     }
     None
@@ -1838,5 +2263,124 @@ mod tests {
         assert!(shown.starts_with("31B8"));
         assert!(shown.contains("len=15"));
         assert!(!shown.contains("00000000001"));
+    }
+
+    #[test]
+    fn reads_slicer_uuid_and_iot_environment_from_app_section() {
+        let nested = json!({
+            "app": {
+                "slicer_uuid": "11111111-2222-3333-4444-555555555555",
+                "iot_environment": "3"
+            }
+        });
+        assert_eq!(
+            parse_studio_slicer_uuid(&nested).as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(parse_studio_iot_environment(&nested).as_deref(), Some("3"));
+
+        let flat = json!({
+            "slicer_uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "iot_environment": 1
+        });
+        assert_eq!(
+            parse_studio_slicer_uuid(&flat).as_deref(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+        assert_eq!(parse_studio_iot_environment(&flat).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn default_camera_protocols_always_includes_tutk_and_agora() {
+        assert_eq!(default_camera_protocols(), &["tutk", "agora"]);
+    }
+
+    #[test]
+    fn parses_user_print_dev_online_and_new_cloud_endpoints() {
+        assert_eq!(user_print_path(), "/v1/iot-service/api/user/print?force=true");
+        assert_eq!(
+            user_tasks_path(Some("31B1"), 0, 0, 20),
+            "/v1/user-service/my/tasks?limit=20&offset=0&status=0&deviceId=31B1"
+        );
+        assert_eq!(
+            user_tasks_path(None, 0, 10, 5),
+            "/v1/user-service/my/tasks?limit=5&offset=10&status=0"
+        );
+        assert_eq!(
+            user_task_detail_path("1114566547"),
+            "/v1/user-service/my/task/1114566547"
+        );
+        assert_eq!(
+            iot_subtask_path("1114566547"),
+            "/v1/iot-service/api/user/task/1114566547"
+        );
+        assert_eq!(device_info_path(), "/v1/iot-service/api/user/device/info");
+        assert_eq!(logout_path(), "/v1/user-service/my/logout");
+        assert_eq!(
+            device_version_path("31B1"),
+            "/v1/iot-service/api/user/device/version?dev_id=31B1"
+        );
+
+        let print_resp = json!({
+            "devices": [{
+                "dev_id": "31B800000000001",
+                "dev_name": "H2C",
+                "dev_online": true,
+                "dev_access_code": "12345678",
+                "dev_product_name": "H2C"
+            }]
+        });
+        let devs = parse_bind_devices(&print_resp);
+        assert_eq!(devs.len(), 1);
+        assert!(devs[0].online);
+        assert_eq!(devs[0].name, "H2C");
+
+        let tasks_resp = json!({
+            "total": 1,
+            "hits": [{
+                "id": 9991,
+                "title": "Benchy",
+                "deviceId": "31B800000000001",
+                "deviceName": "H2C",
+                "cover": "https://cdn.example/cover.png",
+                "status": 2,
+                "startTime": "2026-04-21T10:00:00Z",
+                "endTime": "2026-04-21T11:00:00Z",
+                "mode": "cloud_file"
+            }]
+        });
+        let parsed = parse_user_tasks(&tasks_resp);
+        assert_eq!(parsed.total, 1);
+        assert_eq!(parsed.hits.len(), 1);
+        assert_eq!(parsed.hits[0].id, "9991");
+        assert_eq!(parsed.hits[0].title, "Benchy");
+        assert_eq!(parsed.hits[0].mode, "cloud_file");
+
+        let ver_resp = json!({
+            "devices": [{
+                "dev_id": "31B1",
+                "firmware": [
+                    {"version": "01.02.00.00", "status": "release"},
+                    {"version": "01.03.00.01", "status": "beta"}
+                ],
+                "ams": [{
+                    "ams_id": 0,
+                    "firmware": [
+                        {"version": "00.01.02.00", "status": "release"},
+                        {"version": "00.01.03.00", "status": "beta"}
+                    ]
+                }]
+            }]
+        });
+        let filtered = filter_device_version_beta(&ver_resp);
+        assert_eq!(filtered["devices"][0]["firmware"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["devices"][0]["firmware"][0]["version"], "01.02.00.00");
+        assert_eq!(
+            filtered["devices"][0]["ams"][0]["firmware"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
