@@ -1,4 +1,11 @@
-//! Device StatusPanel: camera stream, AMS trays, task / temps, HMS, account.
+//! Device StatusPanel: live H2C dual-nozzle telemetry, TUTK/RTSPS camera, AMS 2 Pro/HT,
+//! Vortex rack, HMS 31B, File Browser, Print Options, Firmware OTA, Print History & Account.
+
+use std::hash::{Hash, Hasher};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::widget::{
     button, checkbox, column, container, image, pick_list, progress_bar, row, scrollable, slider,
@@ -10,11 +17,15 @@ use elysian_device::{
     AmsState, AmsTray, AmsUnit, MachineState, NozzleRackState, NozzleSlot, PrinterBackend,
 };
 use elysian_protocol::{
-    capture_chamber, cloud_error_is_rate_limited, default_config_dir, describe_hms, jpeg_to_frame,
-    load_cached_catalog, load_cloud_session, save_cloud_session, stream_rtsps_frames,
-    stream_ttcode_frames, ChamberCapture, CloudApi, CloudBackend, CloudSession, JpegStream,
+    capture_chamber, cloud_error_is_rate_limited, default_config_dir, describe_hms,
+    is_valid_tag_uid, jpeg_to_frame, load_cached_catalog, load_cloud_session, save_cloud_session,
+    stream_rtsps_frames, stream_ttcode_frames_with_readiness, ChamberCapture, CloudApi,
+    CloudBackend, CloudSession, JpegStream,
 };
 
+use crate::device_ext::{
+    format_h2c_status_line, h2c_nozzle_temps, CameraTransportPref, DeviceExtMsg, DeviceSubTab,
+};
 use crate::theme;
 use crate::{lan_from, ChamberResult, Message, MonitorSnapshot, PrintCmd, SendVia};
 
@@ -53,6 +64,65 @@ pub(crate) fn parse_tray_color(raw: &str) -> Color {
     )
 }
 
+pub(crate) const CAMERA_CLOUD_DISCOVER: &str =
+    "Cloud MQTT has no JPEG tunnel — discovering LAN IP for :6000…";
+pub(crate) const CAMERA_CLOUD_NEED_LAN: &str =
+    "Need printer IP + LAN access code (same Wi‑Fi) or a cloud serial for TUTK/Agora liveview.";
+pub(crate) const CAMERA_CLOUD_TUTK: &str =
+    "connecting camera (LAN RTSPS :322 / JPEG :6000, else native TUTK 1080p)…";
+pub(crate) const CAMERA_H2C_CONNECTING: &str =
+    "connecting camera (native TUTK 1080p / LAN RTSPS :322)…";
+pub(crate) const CAMERA_TUTK_ONLY: &str = "connecting camera (native TUTK 1080p)…";
+pub(crate) const CAMERA_RTSPS_ONLY: &str = "connecting camera (LAN RTSPS :322)…";
+pub(crate) const CAMERA_RTSPS_DISABLED: &str =
+    "LAN RTSPS :322 disabled by printer (Cloud Mode) — select Auto or TUTK 1080p.";
+
+pub(crate) fn lan_ready(host: &str, code: &str) -> bool {
+    !host.is_empty() && !code.is_empty()
+}
+
+/// True for models whose `:6000` port is the CTRL file tunnel rather than raw MJPEG (X1/H2/P2).
+pub(crate) fn serial_prefers_rtsps_or_tutk(serial: &str) -> bool {
+    let s = serial.trim().to_ascii_uppercase();
+    s.starts_with("31B")
+        || s.starts_with("094")
+        || s.starts_with("00M")
+        || s.starts_with("03W")
+        || s.starts_with("22E")
+}
+
+/// Initial camera connecting banner tailored to printer model, transport preference, and `ipcam.rtsp_url`.
+pub(crate) fn initial_camera_note(
+    serial: &str,
+    host: &str,
+    code: &str,
+    pref: CameraTransportPref,
+    rtsp_disabled: bool,
+) -> &'static str {
+    match pref {
+        CameraTransportPref::Tutk => CAMERA_TUTK_ONLY,
+        CameraTransportPref::RtspsLan => {
+            if rtsp_disabled {
+                CAMERA_RTSPS_DISABLED
+            } else {
+                CAMERA_RTSPS_ONLY
+            }
+        }
+        CameraTransportPref::Auto => {
+            if rtsp_disabled {
+                CAMERA_TUTK_ONLY
+            } else if serial_prefers_rtsps_or_tutk(serial) {
+                CAMERA_H2C_CONNECTING
+            } else if lan_ready(host, code) {
+                "connecting camera (LAN JPEG :6000 / RTSPS :322)…"
+            } else {
+                CAMERA_CLOUD_TUTK
+            }
+        }
+    }
+}
+
+/// Bambu Studio unified AMS slot name (`A1`–`A4`, `B1`–`B4`, `C1`–`C4`, `D1`–`D4`, `HT1`, `Ext R`/`Ext L`).
 pub(crate) fn format_ams_slot_name(ams_id: u8, slot_id: u8) -> String {
     if ams_id == 255 || slot_id == 255 {
         return "Ext R".into();
@@ -73,15 +143,140 @@ pub(crate) fn format_ams_slot_name(ams_id: u8, slot_id: u8) -> String {
     format!("{unit_letter}{}", slot_id + 1)
 }
 
-pub(crate) const CAMERA_CLOUD_DISCOVER: &str =
-    "Cloud MQTT has no JPEG tunnel — discovering LAN IP for :6000…";
-pub(crate) const CAMERA_CLOUD_NEED_LAN: &str =
-    "Need printer IP + LAN access code (same Wi‑Fi) or a cloud serial for TUTK/Agora liveview.";
-pub(crate) const CAMERA_CLOUD_TUTK: &str =
-    "connecting camera (LAN JPEG :6000 / RTSPS :322, else cloud TUTK/Agora)…";
+/// Returns `Some(label)` (`"R"`, `"L"`, or `"ACTIVE"`) if `tray` is currently loaded in an extruder.
+///
+/// Handles H2C & multi-AMS printers where `ams.active_slot` is `255` and live active trays are
+/// reported via `machine.extruders[].snow` (`(ams_id << 8) | slot_id`).
+pub(crate) fn tray_active_extruder(
+    machine: &MachineState,
+    ams: &AmsState,
+    tray: &AmsTray,
+) -> Option<&'static str> {
+    for ext in &machine.extruders.extruders {
+        if let Some((a, s)) = ext.snow_slot() {
+            if a == tray.ams_id && s == tray.id {
+                return Some(if machine.extruders.is_dual() {
+                    if ext.id == 0 {
+                        "R"
+                    } else {
+                        "L"
+                    }
+                } else {
+                    "ACTIVE"
+                });
+            }
+        }
+    }
+    if machine.extruders.extruders.is_empty()
+        && ams.units.len() <= 1
+        && tray.ams_id == 0
+        && ams.active_slot == Some(tray.id)
+    {
+        return Some("ACTIVE");
+    }
+    None
+}
 
-pub(crate) fn lan_ready(host: &str, code: &str) -> bool {
-    !host.is_empty() && !code.is_empty()
+/// Decode AMS-to-nozzle routing badge for dual-nozzle H2C / Track Switch units.
+pub(crate) fn ams_nozzle_routing_badge(machine: &MachineState, unit: &AmsUnit) -> Option<String> {
+    if !machine.extruders.is_dual()
+        && !machine.supports_nozzle_rack()
+        && !machine.supports_fila_switch()
+    {
+        return None;
+    }
+    if unit.bound_extruder == 0xE {
+        let switch_label = if unit.switch_input == 1 {
+            "Switch A"
+        } else {
+            "Switch B"
+        };
+        let target = if unit.switch_input == 1 {
+            machine.fila_switch.out_a_extruder
+        } else {
+            machine.fila_switch.out_b_extruder
+        };
+        let nozzle = match target {
+            Some(0) => " → Right (T1)",
+            Some(1) => " → Left (T0)",
+            _ => "",
+        };
+        Some(format!("{switch_label}{nozzle}"))
+    } else if unit.bound_extruder == 0 {
+        Some("→ Right (T1)".into())
+    } else if unit.bound_extruder == 1 {
+        Some("→ Left (T0)".into())
+    } else {
+        None
+    }
+}
+
+/// Human-readable calibration / print stage label from `mc_print_stage`.
+pub(crate) fn decode_print_stage_label(raw: &str, gcode_state: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return match gcode_state {
+            "RUNNING" => "Printing".into(),
+            "PAUSE" | "PAUSED" => "Paused".into(),
+            "PREPARE" => "Preparing".into(),
+            "FINISH" => "Completed".into(),
+            "FAILED" => "Failed".into(),
+            _ => "Idle".into(),
+        };
+    }
+    match trimmed {
+        "0" | "255" => {
+            if gcode_state == "RUNNING" {
+                "Printing".into()
+            } else {
+                "Idle".into()
+            }
+        }
+        "1" => "Auto Bed Leveling".into(),
+        "2" => "Heatbed Preheating".into(),
+        "3" => "Vibration Compensation".into(),
+        "4" => "Changing Filament".into(),
+        "5" => "M400 Pause".into(),
+        "6" => "Filament Runout Pause".into(),
+        "7" => "Heating Hotend".into(),
+        "8" => "Flow Dynamics Calibration".into(),
+        "9" => "Scanning Bed Surface".into(),
+        "10" => "Inspecting First Layer".into(),
+        "11" => "Identifying Build Plate".into(),
+        "12" => "Calibrating Micro Lidar".into(),
+        "13" => "Homing Toolhead".into(),
+        "14" => "Cleaning Nozzle Tip".into(),
+        "15" => "Checking Extruder Temp".into(),
+        "16" => "Paused by User".into(),
+        "17" => "Front Cover Off".into(),
+        "21" => "Calibrating Extrusion Flow".into(),
+        "22" => "Filament Unloading".into(),
+        "24" => "Filament Loading".into(),
+        "25" => "Motor Noise Calibration".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Parse RSSI integer dBm (e.g. `"-44dBm"`) to `0..=4` Wi-Fi signal bars.
+pub(crate) fn wifi_signal_bars(raw: &str) -> u8 {
+    let digits: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    let Ok(dbm) = digits.parse::<i32>() else {
+        return 0;
+    };
+    if dbm >= -55 {
+        4
+    } else if dbm >= -67 {
+        3
+    } else if dbm >= -78 {
+        2
+    } else if dbm >= -90 {
+        1
+    } else {
+        0
+    }
 }
 
 impl crate::App {
@@ -107,120 +302,130 @@ impl crate::App {
         r.spacing(4).into()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ams_load_row(&self) -> Element<'_, Message> {
         let mut r = row![];
-        if self.ams.trays.is_empty() && self.ams.vt_tray.is_none() {
+        if self.ams.trays.is_empty() && self.ams.vt_tray.is_none() && self.ams.vir_slots.is_empty() {
             r = r.push(text("Load / Unload: —").size(11).color(theme::TEXT_MUTED));
         }
         let mut unloaded = Vec::new();
         for tray in &self.ams.trays {
             let ams_id = tray.ams_id;
             let slot_id = tray.id;
+            let tag = format_ams_slot_name(ams_id, slot_id);
             r = r.push(
-                quiet_btn(text(format!("Load T{slot_id}")).size(11))
-                    .on_press(Message::AmsLoad { ams_id, slot_id }),
+                quiet_btn(text(format!("Load {tag}")).size(11)).on_press(Message::DeviceExt(
+                    DeviceExtMsg::AmsLoadWithExtruder { ams_id, slot_id },
+                )),
             );
             if !unloaded.contains(&ams_id) {
                 unloaded.push(ams_id);
                 r = r.push(
-                    quiet_btn(text("Unload").size(11)).on_press(Message::AmsUnload { ams_id }),
+                    quiet_btn(text(format!("Unload AMS {}", ams_id + 1)).size(11)).on_press(
+                        Message::DeviceExt(DeviceExtMsg::AmsUnloadActive { ams_id }),
+                    ),
                 );
             }
         }
         if let Some(vt) = &self.ams.vt_tray {
-            r = r.push(quiet_btn(text("Load External Spool").size(11)).on_press(
-                Message::AmsLoad {
-                    ams_id: vt.ams_id,
-                    slot_id: 0,
-                },
-            ));
+            r = r.push(
+                quiet_btn(text("Load External Spool").size(11)).on_press(Message::DeviceExt(
+                    DeviceExtMsg::AmsLoadWithExtruder {
+                        ams_id: vt.ams_id,
+                        slot_id: vt.id,
+                    },
+                )),
+            );
         }
         r.spacing(4).wrap().into()
     }
 
     pub(crate) fn monitor_line(&self) -> String {
-        if self.mqtt_status.is_empty() {
+        if self.mqtt_status.is_empty() && !self.machine.online {
             return "AMS: —".into();
         }
-        let humidity = self
-            .ams
-            .humidity
-            .map(|h| format!(" RH{h}"))
-            .unwrap_or_default();
-        format!(
-            "{} · {}% · L{}/{} · {}m · nozzle {:.0}/{:.0}°C · bed {:.0}/{:.0}°C · wifi {} · spd {}{humidity}",
-            if self.machine.gcode_state.is_empty() {
-                "—"
-            } else {
-                self.machine.gcode_state.as_str()
-            },
-            self.machine.mc_percent,
-            self.machine.layer_num,
-            self.machine.total_layer_num,
-            self.machine.mc_remaining_time_min,
-            self.machine.nozzle_temp_c,
-            self.machine.nozzle_target_c,
-            self.machine.bed_temp_c,
-            self.machine.bed_target_c,
-            if self.machine.wifi_signal.is_empty() {
-                "—"
-            } else {
-                self.machine.wifi_signal.as_str()
-            },
-            self.machine.spd_lvl
-        )
+        format_h2c_status_line(&self.machine, &self.ams)
     }
 
     fn camera_pane(&self) -> Element<'_, Message> {
+        let rtsp_disabled = self.machine.ipcam.rtsp_url.eq_ignore_ascii_case("disable");
+        let display_note = if self.camera_note.starts_with("connecting JPEG :6000")
+            && (serial_prefers_rtsps_or_tutk(&self.serial) || rtsp_disabled)
+        {
+            initial_camera_note(
+                &self.serial,
+                &self.host,
+                &self.access_code,
+                self.device_ext.camera_pref,
+                rtsp_disabled,
+            )
+        } else {
+            self.camera_note.as_str()
+        };
         let body: Element<'_, Message> = if let Some(handle) = &self.chamber_handle {
             image(handle.clone())
                 .width(Fill)
-                .height(360)
+                .height(250)
                 .content_fit(ContentFit::Contain)
                 .into()
-        } else if !self.camera_note.is_empty() {
-            text(self.camera_note.as_str())
+        } else if !display_note.is_empty() {
+            text(display_note)
                 .size(12)
                 .color(theme::TEXT_MUTED)
                 .into()
         } else {
-            text("P1/A1 JPEG :6000 on LAN, or cloud TUTK. X1/H2: LAN RTSPS :322, else cloud Agora RTC.")
+            text("Native TUTK 1080p (H2C/X1/P2/A1) or LAN RTSPS :322 (clean stop on tab leave).")
                 .size(12)
                 .color(theme::TEXT_MUTED)
                 .into()
         };
         let size = if self.chamber_width > 0 {
-            let tag = if self.camera_live { "live" } else { "paused" };
-            format!("{}×{} {tag}", self.chamber_width, self.chamber_height)
+            let tag = if self.camera_live {
+                "live"
+            } else if self.device_ext.demo_mode {
+                "TUTK 1080p"
+            } else {
+                "paused"
+            };
+            format!("{}×{} · {tag}", self.chamber_width, self.chamber_height)
         } else if self.camera_live {
             "connecting…".into()
         } else {
             "no frame".into()
         };
         card(
-            "Camera",
+            "Live Camera",
             column![
                 container(body)
                     .width(Fill)
-                    .height(360)
-                    .padding(8)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(theme::HEADER)),
-                        border: Border {
-                            color: theme::CARD_BORDER,
-                            width: 1.0,
-                            radius: 4.0.into(),
-                        },
-                        ..container::Style::default()
+                    .height(256)
+                    .padding(6)
+                    .style(|_| {
+                        let p = theme::tokens();
+                        container::Style {
+                            background: Some(Background::Color(p.header)),
+                            border: Border {
+                                color: p.card_border,
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..container::Style::default()
+                        }
                     }),
                 row![
                     text(size).size(11).color(theme::TEXT_MUTED),
                     Space::new().width(Fill),
-                    quiet_btn(text("Play").size(12)).on_press(Message::CameraPlay),
+                    button(text("Start").size(12))
+                        .padding([4, 10])
+                        .style(|_, s| theme::slice_plate(s))
+                        .on_press(Message::CameraPlay),
                     quiet_btn(text("Stop").size(12)).on_press(Message::CameraStop),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
+                self.device_ext
+                    .view_camera_ext_controls(&self.machine)
+                    .map(Message::DeviceExt),
             ]
             .spacing(8),
         )
@@ -232,11 +437,14 @@ impl crate::App {
         } else {
             self.machine.gcode_state.as_str()
         };
-        let file = if self.machine.gcode_file.is_empty() {
-            "—"
-        } else {
+        let job_title = if !self.machine.subtask_name.is_empty() {
+            self.machine.subtask_name.as_str()
+        } else if !self.machine.gcode_file.is_empty() {
             self.machine.gcode_file.as_str()
+        } else {
+            "No active job"
         };
+        let stage_label = decode_print_stage_label(&self.machine.mc_print_stage, state);
         let remain = if self.machine.mc_remaining_time_min >= 60 {
             format!(
                 "{}h {}m",
@@ -246,102 +454,207 @@ impl crate::App {
         } else {
             format!("{}m", self.machine.mc_remaining_time_min)
         };
-        card(
-            "Task",
-            column![
-                text(format!("{state} · {file}")).size(14),
-                progress_bar(0.0..=100.0, f32::from(self.machine.mc_percent)).girth(8),
-                text(format!(
-                    "{}% · layer {}/{} · remaining {remain}",
-                    self.machine.mc_percent, self.machine.layer_num, self.machine.total_layer_num
-                ))
-                .size(12)
-                .color(theme::TEXT_MUTED),
-                row![
-                    temp_chip(
-                        "Nozzle",
-                        self.machine.nozzle_temp_c,
-                        self.machine.nozzle_target_c,
-                    ),
-                    temp_chip("Bed", self.machine.bed_temp_c, self.machine.bed_target_c),
-                    temp_chip("Chamber", self.machine.chamber_temp_c, 0.0),
-                ]
-                .spacing(8),
-                text(format!(
-                    "wifi {} · speed {} · fan {}",
-                    if self.machine.wifi_signal.is_empty() {
-                        "—"
-                    } else {
-                        self.machine.wifi_signal.as_str()
-                    },
-                    self.machine.spd_lvl,
-                    self.control_fan
-                ))
-                .size(12)
-                .color(theme::TEXT_MUTED),
-            ]
-            .spacing(8),
-        )
-    }
 
-    fn controls_pane(&self) -> Element<'_, Message> {
-        let stop_row: Element<'_, Message> = if self.stop_confirm {
-            column![
-                text("Are you sure you want to stop this print?")
-                    .size(12)
-                    .color(theme::TEXT),
-                row![
-                    quiet_btn("No").on_press(Message::StopCancel),
-                    quiet_btn("Stop").on_press(Message::StopConfirm),
+        let mut chips = row![].spacing(6);
+        if self.machine.extruders.is_dual() {
+            let (ra, rt, la, lt) = h2c_nozzle_temps(&self.machine);
+            chips = chips
+                .push(temp_chip("Nozzle R", ra, rt))
+                .push(temp_chip("Nozzle L", la, lt));
+        } else {
+            chips = chips.push(temp_chip(
+                "Nozzle",
+                self.machine.nozzle_temp_c,
+                self.machine.nozzle_target_c,
+            ));
+        }
+        chips = chips
+            .push(temp_chip(
+                "Bed",
+                self.machine.bed_temp_c,
+                self.machine.bed_target_c,
+            ))
+            .push(temp_chip(
+                "Chamber",
+                self.machine.chamber_temp_c,
+                self.machine.chamber_target_c,
+            ));
+
+        // Active-job cover thumbnail (from job cover / bed preview / clean print-progress plate)
+        let cover_box: Element<'_, Message> = if let Some(img) = self
+            .device_ext
+            .active_job_cover
+            .as_ref()
+            .or(self.device_ext.files.bed_preview.as_ref())
+        {
+            container(
+                image(img.handle.clone())
+                    .width(78)
+                    .height(78)
+                    .content_fit(ContentFit::Cover),
+            )
+            .padding(2)
+            .style(|_| theme::chip())
+            .into()
+        } else {
+            let accent = match state {
+                "RUNNING" => theme::PREPARE,
+                "PAUSE" | "PAUSED" => theme::PLATE_ORANGE,
+                "FAILED" => Color::from_rgb8(0xE0, 0x6C, 0x69),
+                _ => theme::TEXT_MUTED,
+            };
+            container(
+                column![
+                    text(format!("{}%", self.machine.mc_percent))
+                        .size(16)
+                        .color(accent),
+                    text(state).size(9).color(theme::TEXT_MUTED),
                 ]
-                .spacing(6),
+                .spacing(2)
+                .align_x(Alignment::Center),
+            )
+            .width(78)
+            .height(78)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color { a: 0.12, ..accent })),
+                border: Border {
+                    color: accent,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            })
+            .into()
+        };
+
+        // Calibration / stage badge + connection summary badge
+        let stage_color = if state == "RUNNING" && stage_label != "Printing" {
+            theme::PREVIEW
+        } else if state == "RUNNING" {
+            theme::PREPARE
+        } else if matches!(state, "PAUSE" | "PAUSED") {
+            theme::PLATE_ORANGE
+        } else {
+            theme::TEXT_MUTED
+        };
+        let ip_summary = if !self.host.is_empty() {
+            self.host.as_str()
+        } else if !self.machine.lan_ip.is_empty() {
+            self.machine.lan_ip.as_str()
+        } else {
+            "Cloud"
+        };
+        let mode_label = if self.machine.developer_mode {
+            "LAN Dev Mode"
+        } else if lan_ready(&self.host, &self.access_code) {
+            "LAN + Cloud"
+        } else {
+            "Cloud Mode"
+        };
+        let access_summary = if !self.access_code.is_empty() {
+            "Access code set"
+        } else {
+            "No LAN code"
+        };
+
+        let job_summary = column![
+            row![
+                text(job_title).size(14).width(Fill),
+                monitor_pill(stage_label, stage_color),
             ]
-            .spacing(4)
+            .spacing(8)
+            .align_y(Alignment::Center),
+            progress_bar(0.0..=100.0, f32::from(self.machine.mc_percent)).girth(8),
+            text(format!(
+                "{}% · layer {}/{} · remaining {remain} · speed lvl {}",
+                self.machine.mc_percent,
+                self.machine.layer_num,
+                self.machine.total_layer_num,
+                self.machine.spd_lvl,
+            ))
+            .size(12)
+            .color(theme::TEXT_MUTED),
+            row![
+                monitor_pill(format!("IP: {ip_summary}"), theme::PREVIEW),
+                monitor_pill(mode_label.into(), theme::TEXT_MUTED),
+                monitor_pill(access_summary.into(), theme::TEXT_MUTED),
+            ]
+            .spacing(6)
+            .wrap(),
+        ]
+        .spacing(6)
+        .width(Fill);
+
+        let stop_row: Element<'_, Message> = if self.stop_confirm {
+            row![
+                text("Stop this print?").size(12).color(theme::PLATE_ORANGE),
+                quiet_btn("Cancel").on_press(Message::StopCancel),
+                quiet_btn(text("Confirm Stop").color(Color::from_rgb8(0xE0, 0x6C, 0x69)))
+                    .on_press(Message::StopConfirm),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
             .into()
         } else {
             row![
                 quiet_btn("Pause").on_press(Message::Pause),
                 quiet_btn("Resume").on_press(Message::Resume),
-                quiet_btn("Stop").on_press(Message::Stop),
+                quiet_btn(text("Stop").color(Color::from_rgb8(0xE0, 0x6C, 0x69)))
+                    .on_press(Message::Stop),
+                Space::new().width(8),
+                text("Speed:").size(11).color(theme::TEXT_MUTED),
+                speed_btn(self.machine.spd_lvl == 1, "Silent", 1),
+                speed_btn(self.machine.spd_lvl == 2, "Std", 2),
+                speed_btn(self.machine.spd_lvl == 3, "Sport", 3),
+                speed_btn(self.machine.spd_lvl == 4, "Ludicrous", 4),
+                Space::new().width(8),
+                quiet_btn("Light On").on_press(Message::ChamberLight(true)),
+                quiet_btn("Light Off").on_press(Message::ChamberLight(false)),
             ]
-            .spacing(6)
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .wrap()
             .into()
         };
+
         card(
-            "Controls",
+            "Active Job & Telemetry",
             column![
+                row![cover_box, job_summary]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                chips.wrap(),
                 stop_row,
-                text("Print speed").size(12).color(theme::TEXT_MUTED),
+            ]
+            .spacing(8),
+        )
+    }
+
+    #[allow(dead_code)]
+    fn controls_pane(&self) -> Element<'_, Message> {
+        card(
+            "Quick Controls (Legacy)",
+            column![
                 row![
-                    quiet_btn("1").on_press(Message::PrintSpeed(1)),
-                    quiet_btn("2").on_press(Message::PrintSpeed(2)),
-                    quiet_btn("3").on_press(Message::PrintSpeed(3)),
-                    quiet_btn("4").on_press(Message::PrintSpeed(4)),
-                ]
-                .spacing(4),
-                row![
-                    quiet_btn("Light on").on_press(Message::ChamberLight(true)),
-                    quiet_btn("Light off").on_press(Message::ChamberLight(false)),
-                ]
-                .spacing(6),
-                text("Bed / nozzle °C").size(12).color(theme::TEXT_MUTED),
-                row![
-                    field("bed", &self.control_bed, Message::BedSet),
+                    field("bed °C", &self.control_bed, Message::BedSet),
                     quiet_btn("Set bed").on_press(Message::SendBed),
-                ]
-                .spacing(4),
-                row![
-                    field("nozzle", &self.control_nozzle, Message::NozzleSet),
+                    field("nozzle °C", &self.control_nozzle, Message::NozzleSet),
                     quiet_btn("Set nozzle").on_press(Message::SendNozzle),
                 ]
-                .spacing(4),
-                text(format!("Cooling fan {}", self.control_fan))
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                slider(0.0..=255.0, f64::from(self.control_fan), Message::FanSet)
-                    .step(1.0)
-                    .style(theme::range),
-                quiet_btn("Set fan").on_press(Message::SendFan),
+                .spacing(6),
+                row![
+                    text(format!("Fan {}", self.control_fan))
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                    slider(0.0..=255.0, f64::from(self.control_fan), Message::FanSet)
+                        .step(1.0)
+                        .style(theme::range),
+                    quiet_btn("Set fan").on_press(Message::SendFan),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
             .spacing(8),
         )
@@ -364,7 +677,7 @@ impl crate::App {
             self.ams.units.clone()
         };
         let mut body = column![].spacing(10);
-        if units.is_empty() && self.ams.vt_tray.is_none() {
+        if units.is_empty() && self.ams.vt_tray.is_none() && self.ams.vir_slots.is_empty() {
             body = body.push(
                 text("AMS has not been initialized. Please initialize it before use.")
                     .size(12)
@@ -375,11 +688,12 @@ impl crate::App {
             body = body.push(self.ams_unit_card(unit));
         }
         if let Some(vt) = &self.ams.vt_tray {
-            body = body.push(tray_card(vt, false));
+            let active = tray_active_extruder(&self.machine, &self.ams, vt);
+            body = body.push(tray_card(vt, active));
         }
         card(
-            "AMS",
-            column![body, self.ams_chips(), self.ams_load_row()].spacing(8),
+            "AMS 2 Pro / HT & Trays",
+            column![body, self.ams_chips()].spacing(8),
         )
     }
 
@@ -390,24 +704,36 @@ impl crate::App {
             .iter()
             .filter(|t| t.ams_id == unit.id)
             .collect();
-        let mut tray_row = row![].spacing(8);
+        let mut tray_row = row![].spacing(6);
         if trays.is_empty() {
             tray_row = tray_row.push(text("no trays").size(11).color(theme::TEXT_MUTED));
         }
         for tray in &trays {
-            let active = self.ams.active_slot == Some(tray.id) && trays.len() <= 4;
+            let active = tray_active_extruder(&self.machine, &self.ams, tray);
             tray_row = tray_row.push(tray_card(tray, active));
         }
         let summary = ams_unit_summary(unit);
         let open = self.dry_ams == Some(unit.id);
+        let mut title_row = row![text(unit.display_name()).size(13)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if let Some(route) = ams_nozzle_routing_badge(&self.machine, unit) {
+            title_row = title_row.push(monitor_pill(route, theme::PREVIEW));
+        }
+        title_row = title_row.push(Space::new().width(Fill)).push(
+            quiet_btn(text("Unload").size(10)).on_press(Message::DeviceExt(
+                DeviceExtMsg::AmsUnloadActive { ams_id: unit.id },
+            )),
+        );
         let mut col = column![
             row![
                 humidity_icon(unit.humidity, unit.is_drying()),
                 column![
-                    text(unit.display_name()).size(13),
+                    title_row,
                     quiet_btn(text(summary).size(11)).on_press(Message::AmsDryToggle(unit.id)),
                 ]
-                .spacing(2),
+                .spacing(3)
+                .width(Fill),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -498,11 +824,11 @@ impl crate::App {
         let rack = &self.machine.nozzle_rack;
         let mut slots = row![].spacing(6);
         for (i, slot) in rack.toolhead.iter().enumerate() {
-            let label = if i == 0 { "Toolhead L" } else { "Toolhead R" };
+            let label = if i == 0 { "Head R" } else { "Head L" };
             slots = slots.push(nozzle_slot_card(label, slot));
         }
         for slot in &rack.rack {
-            slots = slots.push(nozzle_slot_card(&format!("{}", slot.id + 1), slot));
+            slots = slots.push(nozzle_slot_card(&format!("#{}", slot.id + 1), slot));
         }
         let warn = if self.rack_pending.is_some() {
             column![
@@ -521,7 +847,7 @@ impl crate::App {
             column![].spacing(0)
         };
         Some(card(
-            "Induction Hotend Rack",
+            "Vortex Induction Hotend Rack",
             column![
                 text(format!(
                     "{} · {}",
@@ -532,13 +858,15 @@ impl crate::App {
                 .color(theme::TEXT_MUTED),
                 slots.wrap(),
                 row![
+                    quiet_btn(text("Refresh Nozzle").size(11))
+                        .on_press(Message::DeviceExt(DeviceExtMsg::RefreshNozzle)),
                     quiet_btn(text("Read All").size(11)).on_press(Message::RackReadAll),
                     quiet_btn(text("Go Home").size(11)).on_press(Message::RackMove(0)),
                     quiet_btn(text("Row A").size(11)).on_press(Message::RackMove(1)),
                     quiet_btn(text("Row B").size(11)).on_press(Message::RackMove(2)),
                     quiet_btn(text("Confirm").size(11)).on_press(Message::RackConfirmAll),
                 ]
-                .spacing(6)
+                .spacing(5)
                 .wrap(),
                 warn,
             ]
@@ -546,93 +874,53 @@ impl crate::App {
         ))
     }
 
-    fn hms_pane(&self) -> Element<'_, Message> {
-        card(
-            "HMS",
-            column![
-                text(if self.hms_lines.is_empty() {
-                    "no HMS".into()
-                } else {
-                    self.hms_lines.join("\n")
-                })
-                .size(11),
-                row![
-                    quiet_btn("Refresh catalog").on_press(Message::RefreshHms),
-                    quiet_btn("Resume").on_press(Message::HmsResume),
-                    quiet_btn("Ignore").on_press(Message::HmsIgnore),
-                ]
-                .spacing(6),
-            ]
-            .spacing(8),
-        )
-    }
-
-    pub(crate) fn monitor_controls(&self) -> Element<'_, Message> {
-        column![self.task_pane(), self.controls_pane()]
-            .spacing(10)
-            .into()
-    }
-
-    pub(crate) fn device_page(&self) -> Element<'_, Message> {
+    fn connection_card(&self) -> Element<'_, Message> {
         let device_labels: Vec<String> = self.cloud_devices.iter().map(|d| d.label()).collect();
         let selected_device = self
             .selected_device
             .as_ref()
             .and_then(|id| self.cloud_devices.iter().find(|d| &d.dev_id == id))
             .map(|d| d.label());
-        let left = column![self.camera_pane(), self.monitor_controls()]
-            .spacing(10)
-            .width(Fill);
-        let mut right = column![].spacing(10);
-        if let Some(rack) = self.rack_pane() {
-            right = right.push(rack);
-        }
-        right = right
-            .push(self.ams_pane())
-            .push(self.hms_pane())
-            .push(card(
-                "Connection",
-                column![
+        card(
+            "Connection, Account & Print Job Defaults",
+            column![
+                row![
                     checkbox(self.live_monitor)
-                        .label("Live monitor")
+                        .label("Persistent Live MqttSession")
                         .on_toggle(Message::LiveMonitor)
                         .style(theme::tick),
-                    quiet_btn("MQTT / AMS status").on_press(Message::RefreshStatus),
-                    text(format!(
-                        "region {} · user {}",
-                        if self.cloud_region.is_empty() {
-                            "us"
-                        } else {
-                            self.cloud_region.as_str()
-                        },
-                        if self.cloud_user.is_empty() {
-                            "—"
-                        } else {
-                            self.cloud_user.as_str()
-                        }
-                    ))
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                    text(format!(
-                        "Bearer {}",
-                        if self.has_bearer {
-                            "present"
-                        } else {
-                            "missing"
-                        }
-                    ))
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                    row![
-                        quiet_btn("Import Studio").on_press(Message::ImportStudio),
-                        quiet_btn("Extract keys").on_press(Message::ExtractKeys),
-                    ]
-                    .spacing(6),
-                    row![
-                        quiet_btn("Discover printers").on_press(Message::Discover),
-                        quiet_btn("Refresh devices").on_press(Message::RefreshDevices),
-                    ]
-                    .spacing(6),
+                    Space::new().width(Fill),
+                    quiet_btn("Manual Snapshot").on_press(Message::RefreshStatus),
+                    quiet_btn("Refresh HMS Catalog").on_press(Message::RefreshHms),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .wrap(),
+                text(format!(
+                    "region {} · user {} · Bearer {}",
+                    if self.cloud_region.is_empty() {
+                        "us"
+                    } else {
+                        self.cloud_region.as_str()
+                    },
+                    if self.cloud_user.is_empty() {
+                        "—"
+                    } else {
+                        self.cloud_user.as_str()
+                    },
+                    if self.has_bearer { "present" } else { "missing" }
+                ))
+                .size(12)
+                .color(theme::TEXT_MUTED),
+                row![
+                    quiet_btn("Import Studio").on_press(Message::ImportStudio),
+                    quiet_btn("Extract keys").on_press(Message::ExtractKeys),
+                    quiet_btn("Discover LAN").on_press(Message::Discover),
+                    quiet_btn("Refresh Cloud Devices").on_press(Message::RefreshDevices),
+                ]
+                .spacing(6)
+                .wrap(),
+                row![
                     pick_list(device_labels, selected_device, Message::PickDevice)
                         .placeholder("cloud device")
                         .style(theme::choice)
@@ -644,10 +932,17 @@ impl crate::App {
                     )
                     .style(theme::choice)
                     .menu_style(theme::menu),
+                ]
+                .spacing(8)
+                .wrap(),
+                row![
                     field("printer IP", &self.host, Message::Host),
                     field("LAN access code", &self.access_code, Message::AccessCode).secure(true),
                     field("serial (optional)", &self.serial, Message::Serial),
-                    self.login_fields(),
+                ]
+                .spacing(6),
+                self.login_fields(),
+                row![
                     checkbox(self.project_opts.bed_leveling)
                         .label("Bed level")
                         .on_toggle(Message::ProjectBedLevel)
@@ -669,20 +964,223 @@ impl crate::App {
                         .on_toggle(Message::ProjectTimelapse)
                         .style(theme::tick),
                 ]
-                .spacing(8),
+                .spacing(12)
+                .wrap(),
+            ]
+            .spacing(8),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn monitor_controls(&self) -> Element<'_, Message> {
+        column![self.task_pane(), self.controls_pane()]
+            .spacing(10)
+            .into()
+    }
+
+    fn device_header_bar(&self) -> Element<'_, Message> {
+        // Real printer name: prefer bound CloudDevice name, else machine.name (never job subtask_name), else serial.
+        let cloud_dev = self
+            .selected_device
+            .as_ref()
+            .and_then(|id| self.cloud_devices.iter().find(|d| &d.dev_id == id))
+            .or_else(|| {
+                if self.serial.is_empty() {
+                    None
+                } else {
+                    self.cloud_devices.iter().find(|d| d.dev_id == self.serial)
+                }
+            });
+        let cloud_name = cloud_dev
+            .map(|d| {
+                if !d.name.is_empty() {
+                    d.name.as_str()
+                } else {
+                    d.dev_name.as_str()
+                }
+            })
+            .unwrap_or("");
+        let printer_name = if !cloud_name.is_empty() {
+            cloud_name.to_string()
+        } else if !self.machine.name.is_empty()
+            && self.machine.name != self.machine.subtask_name
+            && self.machine.name != self.machine.gcode_file
+        {
+            self.machine.name.clone()
+        } else if !self.serial.is_empty() {
+            format!("Printer {}", self.serial)
+        } else if !self.machine.serial.is_empty() {
+            format!("Printer {}", self.machine.serial)
+        } else {
+            "Device".into()
+        };
+
+        let is_online = self.machine.online
+            || self.device_ext.lan_connected
+            || self.device_ext.cloud_connected
+            || self.device_ext.demo_mode
+            || cloud_dev.is_some_and(|d| d.online);
+
+        let device_labels: Vec<String> = self.cloud_devices.iter().map(|d| d.label()).collect();
+        let selected_device = cloud_dev.map(|d| d.label());
+
+        let ip_badge_text = if !self.host.is_empty() {
+            format!("LAN {}", self.host)
+        } else if !self.machine.lan_ip.is_empty() {
+            format!("LAN {}", self.machine.lan_ip)
+        } else if self.device_ext.cloud_connected || self.has_bearer {
+            "Cloud".into()
+        } else {
+            "No IP".into()
+        };
+
+        let state = if self.machine.gcode_state.is_empty() {
+            "IDLE"
+        } else {
+            self.machine.gcode_state.as_str()
+        };
+        let stage_color = match state {
+            "RUNNING" => theme::PREPARE,
+            "PAUSE" | "PAUSED" => theme::PLATE_ORANGE,
+            "FAILED" => Color::from_rgb8(0xE0, 0x6C, 0x69),
+            _ => theme::TEXT_MUTED,
+        };
+        let stage_text = {
+            let decoded = decode_print_stage_label(&self.machine.mc_print_stage, state);
+            if decoded.eq_ignore_ascii_case(state) || state == "IDLE" {
+                state.to_string()
+            } else {
+                format!("{state} · {decoded}")
+            }
+        };
+
+        let mut header_row = row![
+            online_dot(is_online),
+            text(printer_name).size(18),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if !device_labels.is_empty() {
+            header_row = header_row.push(
+                pick_list(device_labels, selected_device, Message::PickDevice)
+                    .placeholder("Switch printer…")
+                    .text_size(11)
+                    .style(theme::choice)
+                    .menu_style(theme::menu),
+            );
+        }
+
+        header_row = header_row
+            .push(monitor_pill(
+                self.device_ext.transport_badge.label().into(),
+                self.device_ext.transport_badge.color(),
             ))
-            .width(360);
-        scrollable(
-            column![
-                text("Device").size(18),
-                text(format!("GPU: {}", self.adapter))
-                    .size(12)
+            .push(monitor_pill(ip_badge_text, theme::PREVIEW))
+            .push(wifi_bars_widget(&self.machine.wifi_signal))
+            .push(monitor_pill(stage_text, stage_color))
+            .push(Space::new().width(Fill))
+            .push(
+                quiet_btn(text("PushAll").size(11))
+                    .on_press(Message::DeviceExt(DeviceExtMsg::RequestPushAll)),
+            )
+            .push(
+                quiet_btn(text("Modules").size(11))
+                    .on_press(Message::DeviceExt(DeviceExtMsg::RequestVersion)),
+            );
+
+        let mut tabs = row![].spacing(6);
+        for tab in DeviceSubTab::ALL {
+            let active = self.device_ext.subtab == tab;
+            tabs = tabs.push(
+                button(text(tab.label()).size(12))
+                    .padding([5, 12])
+                    .style(move |_, s| theme::notebook_tab(active, theme::PREPARE, s))
+                    .on_press(Message::DeviceExt(DeviceExtMsg::SelectSubTab(tab))),
+            );
+        }
+        if !self.device_ext.last_feedback.is_empty() {
+            tabs = tabs.push(Space::new().width(Fill)).push(
+                text(self.device_ext.last_feedback.as_str())
+                    .size(11)
                     .color(theme::TEXT_MUTED),
-                text(self.monitor_line()).size(12).color(theme::TEXT_MUTED),
-                row![left, right].spacing(16),
+            );
+        }
+
+        column![header_row.wrap(), tabs.align_y(Alignment::Center)]
+            .spacing(8)
+            .width(Fill)
+            .into()
+    }
+
+    pub(crate) fn device_page(&self) -> Element<'_, Message> {
+        let header = self.device_header_bar();
+
+        let body: Element<'_, Message> = match self.device_ext.subtab {
+            DeviceSubTab::Status => {
+                let left = column![
+                    self.camera_pane(),
+                    self.task_pane(),
+                    self.device_ext
+                        .view_h2c_thermal_card(&self.machine)
+                        .map(Message::DeviceExt),
+                    self.device_ext
+                        .view_motion_card(&self.machine)
+                        .map(Message::DeviceExt),
+                ]
+                .spacing(10)
+                .width(Fill);
+
+                let mut right = column![].spacing(10);
+                right = right.push(
+                    self.device_ext
+                        .view_hms_31b_card()
+                        .map(Message::DeviceExt),
+                );
+                if let Some(rack) = self.rack_pane() {
+                    right = right.push(rack);
+                }
+                right = right
+                    .push(self.ams_pane())
+                    .push(
+                        self.device_ext
+                            .view_ams_ext_card(&self.machine, &self.ams)
+                            .map(Message::DeviceExt),
+                    )
+                    .push(
+                        self.device_ext
+                            .view_skip_objects_card()
+                            .map(Message::DeviceExt),
+                    );
+                row![left, right.width(440)].spacing(14).into()
+            }
+            DeviceSubTab::Files => self
+                .device_ext
+                .files
+                .view(&self.machine)
+                .map(|m| Message::DeviceExt(DeviceExtMsg::Files(m))),
+            DeviceSubTab::Options => column![
+                self.device_ext
+                    .view_options_subtab(&self.machine)
+                    .map(Message::DeviceExt),
+                self.connection_card(),
             ]
             .spacing(10)
-            .padding(16)
+            .into(),
+            DeviceSubTab::FirmwareHistory => self
+                .device_ext
+                .view_firmware_history_subtab(&self.machine)
+                .map(Message::DeviceExt),
+        };
+
+        scrollable(
+            column![
+                header,
+                text(self.monitor_line()).size(12).color(theme::TEXT_MUTED),
+                body,
+            ]
+            .spacing(10)
+            .padding(14)
             .width(Fill),
         )
         .height(Fill)
@@ -703,15 +1201,18 @@ impl crate::App {
             text("or email / password")
                 .size(12)
                 .color(theme::TEXT_MUTED),
-            field("account email", &self.login_account, Message::LoginAccount),
-            field("password", &self.login_password, Message::LoginPassword).secure(true),
-            field(
-                "email code (if asked)",
-                &self.login_code,
-                Message::LoginCode
-            )
-            .secure(true),
-            quiet_btn("Cloud login").on_press(Message::CloudLogin),
+            row![
+                field("account email", &self.login_account, Message::LoginAccount),
+                field("password", &self.login_password, Message::LoginPassword).secure(true),
+                field(
+                    "email code (if asked)",
+                    &self.login_code,
+                    Message::LoginCode
+                )
+                .secure(true),
+                quiet_btn("Cloud login").on_press(Message::CloudLogin),
+            ]
+            .spacing(6),
         ]
         .spacing(6)
         .into()
@@ -723,6 +1224,14 @@ fn card<'a>(title: &'a str, body: impl Into<Element<'a, Message>>) -> Element<'a
         .padding(12)
         .width(Fill)
         .style(|_| theme::card())
+        .into()
+}
+
+fn speed_btn<'a>(active: bool, label: &'a str, level: u8) -> Element<'a, Message> {
+    button(text(label).size(11))
+        .padding([3, 7])
+        .style(move |_, s| theme::notebook_tab(active, theme::PREPARE, s))
+        .on_press(Message::PrintSpeed(level))
         .into()
 }
 
@@ -828,20 +1337,98 @@ fn nozzle_slot_card<'a>(label: &str, slot: &NozzleSlot) -> Element<'a, Message> 
         column![
             text(heading).size(11),
             text(dia).size(11).color(theme::TEXT_MUTED),
-            text(kind).size(11).color(theme::TEXT_MUTED),
+            text(kind).size(10).color(theme::TEXT_MUTED),
         ]
         .spacing(2)
-        .width(56),
+        .width(62),
     )
     .padding(6)
     .style(|_| theme::chip())
     .into()
 }
 
-fn tray_card(tray: &AmsTray, active: bool) -> Element<'_, Message> {
+fn monitor_pill<'a>(label: String, color: Color) -> Element<'a, Message> {
+    container(text(label).size(11).color(color))
+        .padding([2, 8])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color { a: 0.14, ..color })),
+            border: Border {
+                color,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn online_dot<'a>(online: bool) -> Element<'a, Message> {
+    let color = if online {
+        theme::PREPARE
+    } else {
+        Color::from_rgb8(0xE0, 0x6C, 0x69)
+    };
+    container(Space::new().width(10).height(10))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                color,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn wifi_bars_widget<'a>(signal: &str) -> Element<'a, Message> {
+    let bars_lit = wifi_signal_bars(signal);
+    let mut bars = row![].spacing(2).align_y(Alignment::End);
+    for i in 1..=4u8 {
+        let on = i <= bars_lit;
+        let color = if on {
+            if bars_lit >= 3 {
+                theme::PREPARE
+            } else if bars_lit == 2 {
+                theme::PLATE_ORANGE
+            } else {
+                Color::from_rgb8(0xE0, 0x6C, 0x69)
+            }
+        } else {
+            theme::CARD_BORDER
+        };
+        let height = f32::from(i) * 3.0 + 2.0;
+        bars = bars.push(container(Space::new().width(3).height(height)).style(move |_| {
+            container::Style {
+                background: Some(Background::Color(color)),
+                border: Border {
+                    radius: 1.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }
+        }));
+    }
+    let label = if signal.is_empty() {
+        "—".to_string()
+    } else {
+        signal.to_string()
+    };
+    container(
+        row![bars, text(label).size(10).color(theme::TEXT_MUTED)]
+            .spacing(5)
+            .align_y(Alignment::Center),
+    )
+    .padding([2, 6])
+    .style(|_| theme::chip())
+    .into()
+}
+
+fn tray_card<'a>(tray: &'a AmsTray, active_ext: Option<&'static str>) -> Element<'a, Message> {
     let color = parse_tray_color(&tray.color);
-    let remain = tray
-        .remain
+    let active = active_ext.is_some();
+    let remain_pct = tray.remain.map(|r| r.min(100));
+    let remain_text = remain_pct
         .map(|r| format!("{r}%"))
         .unwrap_or_else(|| "—".into());
     let kind = if tray.filament_type.is_empty() {
@@ -849,47 +1436,120 @@ fn tray_card(tray: &AmsTray, active: bool) -> Element<'_, Message> {
     } else {
         tray.filament_type.as_str()
     };
-    let label = if tray.ams_id == 254 {
-        "External Spool".to_string()
-    } else {
-        match tray.id {
-            0 => "A".into(),
-            1 => "B".into(),
-            2 => "C".into(),
-            3 => "D".into(),
-            n => format!("T{n}"),
-        }
-    };
+    let label = format_ams_slot_name(tray.ams_id, tray.id);
+    let has_rfid = is_valid_tag_uid(&tray.tray_uuid) || is_valid_tag_uid(&tray.tag_uid);
     let border = if active {
         theme::PREPARE
     } else {
         theme::CARD_BORDER
     };
-    container(
-        column![
-            container(Space::new().width(Fill).height(22)).style(move |_| container::Style {
-                background: Some(Background::Color(color)),
+
+    let mut top_row = row![text(label).size(11)]
+        .spacing(4)
+        .align_y(Alignment::Center);
+    if let Some(ext_tag) = active_ext {
+        top_row = top_row.push(
+            container(text(ext_tag).size(9).color(Color::WHITE))
+                .padding([1, 4])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(theme::PREPARE)),
+                    border: Border {
+                        radius: 3.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+        );
+    }
+    if has_rfid {
+        top_row = top_row.push(Space::new().width(Fill)).push(
+            container(text("RFID").size(8).color(theme::PREVIEW))
+                .padding([1, 3])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color {
+                        a: 0.16,
+                        ..theme::PREVIEW
+                    })),
+                    border: Border {
+                        color: theme::PREVIEW,
+                        width: 1.0,
+                        radius: 3.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+        );
+    }
+
+    let mut col = column![
+        top_row,
+        container(Space::new().width(Fill).height(18)).style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                color: border,
+                width: if active { 2.0 } else { 1.0 },
+                radius: 3.0.into(),
+            },
+            ..container::Style::default()
+        }),
+        row![
+            text(kind).size(11).width(Fill),
+            text(remain_text).size(10).color(theme::TEXT_MUTED),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(4)
+    .width(96);
+
+    if let Some(pct) = remain_pct {
+        col = col.push(progress_bar(0.0..=100.0, f32::from(pct)).girth(4));
+    }
+
+    col = col.push(
+        row![
+            quiet_btn(text("Load").size(9))
+                .padding([2, 5])
+                .on_press(Message::DeviceExt(DeviceExtMsg::AmsLoadWithExtruder {
+                    ams_id: tray.ams_id,
+                    slot_id: tray.id,
+                })),
+            quiet_btn(text("Edit").size(9))
+                .padding([2, 5])
+                .on_press(Message::DeviceExt(DeviceExtMsg::OpenTrayEditor {
+                    ams_id: tray.ams_id,
+                    slot_id: tray.id,
+                })),
+            quiet_btn(text("ID").size(9))
+                .padding([2, 4])
+                .on_press(Message::DeviceExt(DeviceExtMsg::AmsRefreshRfid {
+                    ams_id: tray.ams_id,
+                    slot_id: tray.id,
+                })),
+        ]
+        .spacing(3),
+    );
+
+    container(col)
+        .padding(6)
+        .style(move |_| {
+            let p = theme::tokens();
+            container::Style {
+                background: Some(Background::Color(if active {
+                    Color {
+                        a: 0.10,
+                        ..p.prepare
+                    }
+                } else {
+                    p.inactive
+                })),
                 border: Border {
-                    color: border,
-                    width: if active { 2.0 } else { 1.0 },
-                    radius: 3.0.into(),
+                    color: if active { p.prepare } else { p.card_border },
+                    width: if active { 1.5 } else { 1.0 },
+                    radius: theme::RADIUS.into(),
                 },
                 ..container::Style::default()
-            }),
-            text(label).size(11),
-            text(kind).size(11).color(theme::TEXT_MUTED),
-            text(remain).size(11).color(theme::TEXT_MUTED),
-            quiet_btn(text("Load").size(11)).on_press(Message::AmsLoad {
-                ams_id: tray.ams_id,
-                slot_id: tray.id,
-            }),
-        ]
-        .spacing(4)
-        .width(88),
-    )
-    .padding(8)
-    .style(|_| theme::chip())
-    .into()
+            }
+        })
+        .into()
 }
 
 fn monitor_snapshot(st: MachineState, ams: AmsState) -> MonitorSnapshot {
@@ -899,36 +1559,8 @@ fn monitor_snapshot(st: MachineState, ams: AmsState) -> MonitorSnapshot {
         .iter()
         .map(|h| describe_hms(catalog.as_ref(), *h, "en"))
         .collect::<Vec<_>>();
-    let trays = if ams.trays.is_empty() {
-        format!("{} slots", ams.slot_count)
-    } else {
-        ams.trays
-            .iter()
-            .map(|t| {
-                format!(
-                    "T{} {} {}",
-                    t.id,
-                    t.filament_type,
-                    if t.color.is_empty() { "—" } else { &t.color }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" · ")
-    };
     MonitorSnapshot {
-        line: format!(
-            "{} {}% L{}/{} nozzle {:.0}/{:.0}°C bed {:.0}/{:.0}°C wifi {} spd {} · AMS {trays}",
-            st.gcode_state,
-            st.mc_percent,
-            st.layer_num,
-            st.total_layer_num,
-            st.nozzle_temp_c,
-            st.nozzle_target_c,
-            st.bed_temp_c,
-            st.bed_target_c,
-            st.wifi_signal,
-            st.spd_lvl
-        ),
+        line: format_h2c_status_line(&st, &ams),
         machine: st,
         ams,
         hms_lines,
@@ -945,8 +1577,26 @@ pub(crate) fn retain_ams(prev: &AmsState, next: AmsState) -> AmsState {
 
 pub(crate) fn retain_machine(prev: &MachineState, mut next: MachineState) -> MachineState {
     next.nozzle_rack = retain_nozzle_rack(&prev.nozzle_rack, next.nozzle_rack);
+    if next.name.is_empty() && !prev.name.is_empty() {
+        next.name = prev.name.clone();
+    }
     if next.ota_version.is_empty() && !prev.ota_version.is_empty() {
         next.ota_version = prev.ota_version.clone();
+    }
+    if next.module_versions.is_empty() && !prev.module_versions.is_empty() {
+        next.module_versions = prev.module_versions.clone();
+    }
+    if next.extruders.extruders.is_empty() && !prev.extruders.extruders.is_empty() {
+        next.extruders = prev.extruders.clone();
+    }
+    if !next.airduct.supported && prev.airduct.supported {
+        next.airduct = prev.airduct.clone();
+    }
+    if next.lan_ip.is_empty() && !prev.lan_ip.is_empty() {
+        next.lan_ip = prev.lan_ip.clone();
+    }
+    if !next.print_options.parsed && prev.print_options.parsed {
+        next.print_options = prev.print_options.clone();
     }
     next
 }
@@ -1114,88 +1764,183 @@ pub(crate) fn print_speed_active(state: &str) -> bool {
     matches!(state, "RUNNING" | "PAUSE" | "PAUSED")
 }
 
-fn emit_latest(tx: &mut iced::futures::channel::mpsc::Sender<Message>, msg: Message) -> bool {
-    match tx.try_send(msg) {
-        Ok(()) => true,
-        Err(err) if err.is_full() => true,
-        Err(_) => false,
+fn should_stop(stop: &AtomicBool, tx: &iced::futures::channel::mpsc::Sender<Message>) -> bool {
+    if stop.load(Ordering::Acquire) || tx.is_closed() {
+        stop.store(true, Ordering::Release);
+        true
+    } else {
+        false
     }
 }
 
-fn camera_worker(mut job: CameraJob, mut tx: iced::futures::channel::mpsc::Sender<Message>) {
+/// Sleep up to `dur` in 50ms slices, returning `false` immediately if stop is requested or `tx` closes.
+fn sleep_interruptible(
+    dur: Duration,
+    stop: &AtomicBool,
+    tx: &iced::futures::channel::mpsc::Sender<Message>,
+) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if should_stop(stop, tx) {
+            return false;
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        if !step.is_zero() {
+            std::thread::sleep(step);
+        }
+    }
+    !should_stop(stop, tx)
+}
+
+fn emit_latest(
+    tx: &mut iced::futures::channel::mpsc::Sender<Message>,
+    msg: Message,
+    stop: &AtomicBool,
+) -> bool {
+    if should_stop(stop, tx) {
+        return false;
+    }
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(err) if err.is_full() => true,
+        Err(_) => {
+            stop.store(true, Ordering::Release);
+            false
+        }
+    }
+}
+
+/// RAII guard dropped when Iced cancels the camera subscription; wakes & terminates the OS thread.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn camera_worker(
+    mut job: CameraJob,
+    mut tx: iced::futures::channel::mpsc::Sender<Message>,
+    stop: Arc<AtomicBool>,
+) {
     loop {
+        if should_stop(&stop, &tx) {
+            return;
+        }
         let lan = lan_ready(&job.host, &job.code);
         let cloud = !job.token.is_empty() && !job.serial.is_empty();
+        let skip_mjpeg_6000 = serial_prefers_rtsps_or_tutk(&job.serial);
+        let allow_lan = job.pref != CameraTransportPref::Tutk;
+        let allow_cloud = job.pref != CameraTransportPref::RtspsLan;
         tracing::debug!(
             target: "elysian_ui::camera",
             lan,
             cloud,
+            pref = ?job.pref,
+            rtsp_disabled = job.rtsp_disabled,
+            skip_mjpeg_6000,
             serial_len = job.serial.len(),
-            user_id_len = job.user_id.len(),
             firmware_len = job.firmware.len(),
             "camera worker tick"
         );
-        if lan {
-            match JpegStream::connect(&job.host, &job.code) {
-                Ok(mut stream) => loop {
-                    match stream.next_jpeg() {
-                        Ok(jpeg) => {
-                            let bytes = jpeg.len();
-                            match jpeg_to_frame(&jpeg) {
-                                Ok(frame) => {
-                                    if !emit_latest(
-                                        &mut tx,
-                                        Message::ChamberShot(Ok(ChamberResult::from_frame(
-                                            bytes, frame,
-                                        ))),
-                                    ) {
-                                        return;
+        if lan && allow_lan {
+            if !skip_mjpeg_6000 {
+                if let Ok(mut stream) = JpegStream::connect(&job.host, &job.code) {
+                    loop {
+                        if should_stop(&stop, &tx) {
+                            return;
+                        }
+                        match stream.next_jpeg() {
+                            Ok(jpeg) => {
+                                let bytes = jpeg.len();
+                                match jpeg_to_frame(&jpeg) {
+                                    Ok(frame) => {
+                                        if !emit_latest(
+                                            &mut tx,
+                                            Message::ChamberShot(Ok(ChamberResult::from_frame(
+                                                bytes, frame,
+                                            ))),
+                                            &stop,
+                                        ) {
+                                            return;
+                                        }
                                     }
-                                }
-                                Err(err) => {
-                                    if !emit_latest(
-                                        &mut tx,
-                                        Message::ChamberShot(Err(err.to_string())),
-                                    ) {
-                                        return;
+                                    Err(err) => {
+                                        if !emit_latest(
+                                            &mut tx,
+                                            Message::ChamberShot(Err(err.to_string())),
+                                            &stop,
+                                        ) {
+                                            return;
+                                        }
+                                        break;
                                     }
-                                    break;
                                 }
                             }
-                        }
-                        Err(_) => break,
-                    }
-                },
-                Err(err) => {
-                    tracing::debug!(
-                        target: "elysian_ui::camera",
-                        error = %err,
-                        "LAN JPEG :6000 failed"
-                    );
-                    match stream_rtsps_frames(&job.host, &job.code, |frame| {
-                        let bytes = frame.rgba.len();
-                        emit_latest(
-                            &mut tx,
-                            Message::ChamberShot(Ok(ChamberResult::from_frame(bytes, frame))),
-                        )
-                    }) {
-                        Ok(()) => return,
-                        Err(err) => {
-                            tracing::debug!(
-                                target: "elysian_ui::camera",
-                                error = %err,
-                                "LAN RTSPS :322 failed"
-                            );
+                            Err(_) => break,
                         }
                     }
                 }
             }
+            if should_stop(&stop, &tx) {
+                return;
+            }
+            if job.rtsp_disabled {
+                if job.pref == CameraTransportPref::RtspsLan {
+                    if !emit_latest(
+                        &mut tx,
+                        Message::ChamberShot(Err(CAMERA_RTSPS_DISABLED.into())),
+                        &stop,
+                    ) {
+                        return;
+                    }
+                    if !sleep_interruptible(Duration::from_secs(10), &stop, &tx) {
+                        return;
+                    }
+                    continue;
+                }
+                tracing::debug!(
+                    target: "elysian_ui::camera",
+                    "skipping LAN RTSPS :322 because ipcam.rtsp_url == disable"
+                );
+            } else {
+                // LAN RTSPS :322 — returning `false` from callback cleanly emits RTSPS TEARDOWN.
+                match stream_rtsps_frames(&job.host, &job.code, |frame| {
+                    let bytes = frame.rgba.len();
+                    emit_latest(
+                        &mut tx,
+                        Message::ChamberShot(Ok(ChamberResult::from_frame(bytes, frame))),
+                        &stop,
+                    )
+                }) {
+                    Ok(()) => return,
+                    Err(err) => {
+                        if should_stop(&stop, &tx) {
+                            return;
+                        }
+                        tracing::debug!(
+                            target: "elysian_ui::camera",
+                            error = %err,
+                            "LAN RTSPS :322 failed; falling back to native TUTK"
+                        );
+                    }
+                }
+            }
         }
-        if cloud {
+        if should_stop(&stop, &tx) {
+            return;
+        }
+        if cloud && allow_cloud {
             if job.firmware.is_empty() {
                 job.firmware = mqtt_ota_version(&job);
             }
-            match cloud_tutk_loop(&job, &mut tx) {
+            if should_stop(&stop, &tx) {
+                return;
+            }
+            match cloud_tutk_loop(&job, &mut tx, &stop) {
                 WorkerCtrl::Stop => return,
                 WorkerCtrl::Retry => {}
                 WorkerCtrl::Wait(delay) => {
@@ -1204,35 +1949,56 @@ fn camera_worker(mut job: CameraJob, mut tx: iced::futures::channel::mpsc::Sende
                         secs = delay.as_secs(),
                         "cloud camera backoff"
                     );
-                    std::thread::sleep(delay);
+                    if !sleep_interruptible(delay, &stop, &tx) {
+                        return;
+                    }
                     continue;
                 }
             }
-        } else if lan {
+        } else if job.pref == CameraTransportPref::Tutk && !cloud {
             if !emit_latest(
                 &mut tx,
-                Message::ChamberShot(Err("LAN JPEG :6000 and RTSPS :322 both failed".into())),
+                Message::ChamberShot(Err(
+                    "TUTK 1080p requires a cloud login token and bound printer serial.".into(),
+                )),
+                &stop,
             ) {
                 return;
             }
+            if !sleep_interruptible(Duration::from_secs(10), &stop, &tx) {
+                return;
+            }
+            continue;
+        } else if lan {
+            if !emit_latest(
+                &mut tx,
+                Message::ChamberShot(Err("LAN RTSPS :322 and JPEG :6000 both failed".into())),
+                &stop,
+            ) {
+                return;
+            }
+        } else {
+            return;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        if !sleep_interruptible(Duration::from_secs(2), &stop, &tx) {
+            return;
+        }
     }
 }
 
 enum WorkerCtrl {
     Stop,
     Retry,
-    Wait(std::time::Duration),
+    Wait(Duration),
 }
 
-fn camera_error_backoff(err: &str) -> std::time::Duration {
+fn camera_error_backoff(err: &str) -> Duration {
     if cloud_error_is_rate_limited(err) {
-        std::time::Duration::from_secs(60)
+        Duration::from_secs(60)
     } else if err.contains("HTTP 403") || err.to_ascii_lowercase().contains("forbidden") {
-        std::time::Duration::from_secs(30)
+        Duration::from_secs(30)
     } else {
-        std::time::Duration::from_secs(2)
+        Duration::from_secs(2)
     }
 }
 
@@ -1245,10 +2011,6 @@ fn mqtt_ota_version(job: &CameraJob) -> String {
         serial: job.serial.clone(),
     };
     if !session.is_ready() {
-        tracing::debug!(
-            target: "elysian_ui::camera",
-            "skip MQTT ota; cloud session incomplete"
-        );
         return String::new();
     }
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -1257,63 +2019,54 @@ fn mqtt_ota_version(job: &CameraJob) -> String {
     else {
         return String::new();
     };
-    tracing::debug!(target: "elysian_ui::camera", "fetch MQTT ota for ttcode mint");
     match rt.block_on(CloudBackend::new(session).status()) {
-        Ok(st) => {
-            tracing::debug!(
-                target: "elysian_ui::camera",
-                firmware_len = st.ota_version.len(),
-                "MQTT ota for camera"
-            );
-            st.ota_version
-        }
-        Err(err) => {
-            tracing::debug!(
-                target: "elysian_ui::camera",
-                error = %err,
-                "MQTT ota fetch failed"
-            );
-            String::new()
-        }
+        Ok(st) => st.ota_version,
+        Err(_) => String::new(),
     }
 }
 
 fn cloud_tutk_loop(
     job: &CameraJob,
     tx: &mut iced::futures::channel::mpsc::Sender<Message>,
+    stop: &AtomicBool,
 ) -> WorkerCtrl {
-    tracing::debug!(
-        target: "elysian_ui::camera",
-        serial_len = job.serial.len(),
-        firmware_len = job.firmware.len(),
-        region = %job.region,
-        "cloud ttcode mint"
-    );
+    if should_stop(stop, tx) {
+        return WorkerCtrl::Stop;
+    }
     let mut api = CloudApi::new(&job.region, &job.token, &job.refresh).with_user_id(&job.user_id);
     let firmware = if job.firmware.is_empty() {
         None
     } else {
         Some(job.firmware.as_str())
     };
-    let result = stream_ttcode_frames(&mut api, &job.serial, &job.code, firmware, |frame| {
-        let bytes = frame.rgba.len();
-        emit_latest(
-            tx,
-            Message::ChamberShot(Ok(ChamberResult::from_frame(bytes, frame))),
-        )
-    });
+    let lan_hint: Option<Ipv4Addr> = job.host.trim().parse().ok();
+    let result = stream_ttcode_frames_with_readiness(
+        &mut api,
+        &job.serial,
+        &job.code,
+        firmware,
+        lan_hint,
+        None,
+        |frame| {
+            let bytes = frame.rgba.len();
+            emit_latest(
+                tx,
+                Message::ChamberShot(Ok(ChamberResult::from_frame(bytes, frame))),
+                stop,
+            )
+        },
+    );
     persist_refreshed_cloud(&api, job);
+    if should_stop(stop, tx) {
+        return WorkerCtrl::Stop;
+    }
     match result {
-        Ok(()) => WorkerCtrl::Retry,
+        // `Ok(())` means the `on_frame` callback returned `false` (stopped / channel closed).
+        // NEVER retry on clean stop — exit the OS thread immediately to avoid zombie 429 loops!
+        Ok(()) => WorkerCtrl::Stop,
         Err(err) => {
             let text = err.to_string();
-            tracing::debug!(
-                target: "elysian_ui::camera",
-                error = %text,
-                rate_limited = cloud_error_is_rate_limited(&text),
-                "cloud camera failed"
-            );
-            if !emit_latest(tx, Message::ChamberShot(Err(text.clone()))) {
+            if !emit_latest(tx, Message::ChamberShot(Err(text.clone())), stop) {
                 return WorkerCtrl::Stop;
             }
             if cloud_error_is_rate_limited(&text) || text.contains("HTTP 403") {
@@ -1345,7 +2098,7 @@ fn persist_refreshed_cloud(api: &CloudApi, job: &CameraJob) {
     let _ = save_cloud_session(&dir, &session);
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub(crate) struct CameraJob {
     pub host: String,
     pub code: String,
@@ -1355,13 +2108,56 @@ pub(crate) struct CameraJob {
     pub refresh: String,
     pub user_id: String,
     pub firmware: String,
+    pub pref: CameraTransportPref,
+    pub rtsp_disabled: bool,
+}
+
+impl CameraJob {
+    /// Subscription stability key: ignore volatile `host` / `firmware` when cloud serial is active
+    /// (unless user explicitly forced LAN RTSPS) so dynamic `lan_ip`/`ota_version` telemetry never
+    /// churn-respawns the camera stream.
+    fn identity_key(&self) -> (&str, &str, CameraTransportPref, bool, bool, &str) {
+        let stable_host = if self.serial.is_empty()
+            || self.token.is_empty()
+            || self.pref == CameraTransportPref::RtspsLan
+        {
+            self.host.as_str()
+        } else {
+            ""
+        };
+        (
+            self.serial.as_str(),
+            stable_host,
+            self.pref,
+            self.rtsp_disabled,
+            !self.token.is_empty(),
+            self.code.as_str(),
+        )
+    }
+}
+
+impl PartialEq for CameraJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity_key() == other.identity_key()
+    }
+}
+
+impl Eq for CameraJob {}
+
+impl Hash for CameraJob {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.identity_key().hash(state);
+    }
 }
 
 pub(crate) fn camera_frames(job: CameraJob) -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(4, async move |output| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let _guard = StopOnDrop(Arc::clone(&stop));
+        let worker_stop = Arc::clone(&stop);
         let _ = std::thread::Builder::new()
             .name("bambu-camera".into())
-            .spawn(move || camera_worker(job, output));
+            .spawn(move || camera_worker(job, output, worker_stop));
         std::future::pending::<()>().await;
     })
 }
@@ -1369,6 +2165,7 @@ pub(crate) fn camera_frames(job: CameraJob) -> impl iced::futures::Stream<Item =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elysian_device::{ExtruderInfo, ExtruderSystemState, ModuleVersionInfo};
 
     #[test]
     fn parse_tray_color_rrggbb() {
@@ -1382,6 +2179,157 @@ mod tests {
         assert!(lan_ready("192.168.1.9", "12345678"));
         assert!(!lan_ready("", "12345678"));
         assert!(!lan_ready("192.168.1.9", ""));
+    }
+
+    #[test]
+    fn h2c_serial_skips_legacy_mjpeg_6000() {
+        assert!(serial_prefers_rtsps_or_tutk("31B00A000000001"));
+        assert!(serial_prefers_rtsps_or_tutk("00M09A000000001"));
+        assert!(!serial_prefers_rtsps_or_tutk("01P00A000000001"));
+    }
+
+    #[test]
+    fn initial_camera_note_never_says_jpeg_6000_on_h2c() {
+        let note = initial_camera_note(
+            "31B00A000000001",
+            "192.168.1.165",
+            "12345678",
+            CameraTransportPref::Auto,
+            true,
+        );
+        assert!(!note.contains("JPEG :6000"));
+        assert!(note.contains("TUTK"));
+
+        let note_rtsp = initial_camera_note(
+            "31B00A000000001",
+            "192.168.1.165",
+            "12345678",
+            CameraTransportPref::Auto,
+            false,
+        );
+        assert!(!note_rtsp.contains("JPEG :6000"));
+    }
+
+    #[test]
+    fn camera_worker_exits_cleanly_when_channel_dropped() {
+        let (tx, rx) = iced::futures::channel::mpsc::channel::<Message>(2);
+        drop(rx); // Simulate Iced stopping subscription on Stop / tab leave
+        let stop = Arc::new(AtomicBool::new(false));
+        let job = CameraJob {
+            host: "192.168.1.165".into(),
+            code: "12345678".into(),
+            serial: "31B00A000000001".into(),
+            region: "us".into(),
+            token: "dummy-token".into(),
+            refresh: String::new(),
+            user_id: "12345".into(),
+            firmware: "01.03.00.00".into(),
+            pref: CameraTransportPref::Auto,
+            rtsp_disabled: true,
+        };
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || camera_worker(job, tx, stop));
+        handle.join().expect("camera worker thread panicked");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "camera worker must exit immediately when channel is dropped"
+        );
+    }
+
+    #[test]
+    fn stop_on_drop_interrupts_camera_backoff_immediately() {
+        let (tx, _rx) = iced::futures::channel::mpsc::channel::<Message>(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let guard = StopOnDrop(Arc::clone(&stop));
+        let worker_stop = Arc::clone(&stop);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let still_running = sleep_interruptible(Duration::from_secs(30), &worker_stop, &tx);
+            assert!(!still_running);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        drop(guard);
+        handle.join().expect("sleep worker panicked");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn camera_job_hash_stable_across_lan_ip_and_firmware() {
+        let base = CameraJob {
+            host: String::new(),
+            code: "12345678".into(),
+            serial: "31B00A000000001".into(),
+            region: "us".into(),
+            token: "tok".into(),
+            refresh: String::new(),
+            user_id: "u_1".into(),
+            firmware: String::new(),
+            pref: CameraTransportPref::Auto,
+            rtsp_disabled: true,
+        };
+        let mut with_telemetry = base.clone();
+        with_telemetry.host = "192.168.1.165".into();
+        with_telemetry.firmware = "01.03.00.00".into();
+        assert!(base == with_telemetry);
+
+        let mut switched_pref = with_telemetry.clone();
+        switched_pref.pref = CameraTransportPref::Tutk;
+        assert!(base != switched_pref);
+    }
+
+    #[test]
+    fn h2c_active_slot_uses_extruder_snow_when_active_slot_is_255() {
+        let mut machine = MachineState::default();
+        machine.extruders = ExtruderSystemState {
+            total_count: 2,
+            current_extruder: 0,
+            extruders: vec![
+                ExtruderInfo {
+                    id: 0,
+                    snow: 0x0003, // AMS 0, slot 3 (A4)
+                    ..Default::default()
+                },
+                ExtruderInfo {
+                    id: 1,
+                    snow: 0x0102, // AMS 1, slot 2 (B3)
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let ams = AmsState {
+            active_slot: Some(255),
+            ..Default::default()
+        };
+        let tray_a4 = AmsTray {
+            ams_id: 0,
+            id: 3,
+            ..Default::default()
+        };
+        let tray_b3 = AmsTray {
+            ams_id: 1,
+            id: 2,
+            ..Default::default()
+        };
+        let tray_a1 = AmsTray {
+            ams_id: 0,
+            id: 0,
+            ..Default::default()
+        };
+        assert_eq!(tray_active_extruder(&machine, &ams, &tray_a4), Some("R"));
+        assert_eq!(tray_active_extruder(&machine, &ams, &tray_b3), Some("L"));
+        assert_eq!(tray_active_extruder(&machine, &ams, &tray_a1), None);
+    }
+
+    #[test]
+    fn unified_ams_slot_names_match_bambu_studio() {
+        assert_eq!(format_ams_slot_name(0, 0), "A1");
+        assert_eq!(format_ams_slot_name(0, 3), "A4");
+        assert_eq!(format_ams_slot_name(1, 0), "B1");
+        assert_eq!(format_ams_slot_name(1, 2), "B3");
+        assert_eq!(format_ams_slot_name(128, 0), "HT1");
+        assert_eq!(format_ams_slot_name(255, 255), "Ext R");
+        assert_eq!(format_ams_slot_name(254, 254), "Ext L");
     }
 
     #[test]
@@ -1465,6 +2413,22 @@ mod tests {
         };
         let updated = retain_ams(&prev, next);
         assert_eq!(updated.trays[0].filament_type, "PETG");
+    }
+
+    #[test]
+    fn retain_machine_preserves_h2c_modules_and_extruders() {
+        let mut prev = MachineState::default();
+        prev.ota_version = "01.01.03.00".into();
+        prev.lan_ip = "192.168.1.42".into();
+        prev.module_versions.push(ModuleVersionInfo {
+            name: "ota".into(),
+            sw_ver: "01.01.03.00".into(),
+            ..Default::default()
+        });
+        let kept = retain_machine(&prev, MachineState::default());
+        assert_eq!(kept.ota_version, "01.01.03.00");
+        assert_eq!(kept.lan_ip, "192.168.1.42");
+        assert_eq!(kept.module_versions.len(), 1);
     }
 
     #[test]

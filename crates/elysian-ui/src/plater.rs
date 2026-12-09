@@ -1,17 +1,22 @@
 //! Prepare-tab plate tools: move / rotate / scale / lay-on-face / arrange.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use elysian_config::BedShape;
 use elysian_geom::Aabb3;
-use elysian_gpu::{GizmoAxis, PlaterTool};
+use elysian_gpu::{BrushCursor, GizmoAxis, PaintStrokePhase, PlaterTool};
 use elysian_model::{
     auto_orient_instance, drop_instance_to_bed, lay_instance_on_normal, Instance, Model,
 };
-use glam::Vec3;
-use iced::widget::{button, checkbox, column, container, pick_list, row, text, text_input};
-use iced::{Element, Fill};
+use glam::{Mat4, Vec3};
+use iced::widget::{
+    button, checkbox, column, container, pick_list, row, text, text_input, tooltip, Space,
+};
+use iced::{Alignment, Color, Element, Fill};
 
+use crate::prefs::{from_display_length, to_display_length, DisplayUnits};
+use crate::prepare_ext::{PrepareExtMsg, PrepareToolPanel};
 use crate::theme;
 use crate::Message;
 
@@ -50,62 +55,193 @@ pub(crate) enum XformField {
 
 impl crate::App {
     pub(crate) fn plater_toolbar(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
         let tool = self.scene.tool;
-        let chip = |label: &'static str, t: PlaterTool| {
-            let active = tool == t;
-            let color = if active {
-                iced::Color::WHITE
-            } else {
-                theme::TEXT_MUTED
-            };
-            container(
-                button(text(label).size(12).color(color))
-                    .padding([3, 8])
+        let active_drawer = self.prepare_ext.active_tool;
+        let can_undo = self.prepare_ext.history.can_undo();
+        let can_redo = self.prepare_ext.history.can_redo();
+        let can_del_plate = self.plate_count() > 1;
+        let has_obj = self
+            .model
+            .as_ref()
+            .is_some_and(|m| !m.objects.is_empty());
+
+        let tool_btn = |label: &'static str, tip: &'static str, t: PlaterTool| -> Element<'_, Message> {
+            let active = tool == t && active_drawer == PrepareToolPanel::None;
+            let color = if active { Color::WHITE } else { tok.text };
+            let btn = button(text(label).size(10).color(color))
+                .padding([3, 5])
+                .style(move |_, status| theme::process_tab(active, status))
+                .on_press(Message::PlaterTool(t));
+            plater_tip(btn.into(), tip)
+        };
+
+        let drawer_btn =
+            |label: &'static str, tip: &'static str, panel: PrepareToolPanel| -> Element<'_, Message> {
+                let active = active_drawer == panel;
+                let color = if active { Color::WHITE } else { tok.text };
+                let btn = button(text(label).size(10).color(color))
+                    .padding([3, 5])
                     .style(move |_, status| theme::process_tab(active, status))
-                    .on_press(Message::PlaterTool(t)),
-            )
-            .style(move |_| {
-                if active {
-                    container::Style {
-                        background: Some(iced::Background::Color(theme::PREPARE)),
-                        border: iced::Border {
-                            radius: theme::RADIUS.into(),
-                            width: 0.0,
-                            color: iced::Color::TRANSPARENT,
-                        },
-                        ..container::Style::default()
-                    }
-                } else {
-                    container::Style::default()
-                }
-            })
-        };
-        let quiet = |label: &'static str, message: Message| {
-            button(text(label).size(12))
-                .padding([3, 8])
+                    .on_press(Message::PrepareExt(PrepareExtMsg::ToggleToolPanel(panel)));
+                plater_tip(btn.into(), tip)
+            };
+
+        let action_btn =
+            |label: &'static str, tip: &'static str, message: Message| -> Element<'_, Message> {
+                let btn = button(text(label).size(10).color(tok.text))
+                    .padding([3, 5])
+                    .style(|_, status| theme::quiet(status))
+                    .on_press(message);
+                plater_tip(btn.into(), tip)
+            };
+
+        let maybe_btn = |label: &'static str,
+                         tip: &'static str,
+                         message: Option<Message>|
+         -> Element<'_, Message> {
+            let color = if message.is_some() {
+                tok.text
+            } else {
+                tok.text_muted
+            };
+            let btn = button(text(label).size(10).color(color))
+                .padding([3, 5])
                 .style(|_, status| theme::quiet(status))
-                .on_press(message)
+                .on_press_maybe(message);
+            plater_tip(btn.into(), tip)
         };
-        column![
-            chip("Select", PlaterTool::Orbit),
-            chip("Move", PlaterTool::Move),
-            chip("Rotate", PlaterTool::Rotate),
-            chip("Scale", PlaterTool::Scale),
-            chip("Lay on face", PlaterTool::LayOnFace),
-            checkbox(self.show_axes)
-                .label("Axes")
-                .on_toggle(Message::ShowAxes)
-                .style(theme::tick),
-            quiet("Arrange", Message::Arrange),
-            quiet("Orient", Message::AutoOrient),
-            quiet("Mirror X", Message::Mirror(0)),
-            quiet("Mirror Y", Message::Mirror(1)),
-            quiet("Mirror Z", Message::Mirror(2)),
-            quiet("Rot 90°", Message::Rotate90),
-        ]
-        .spacing(4)
-        .padding([4, 4])
-        .into()
+
+        let sep = || -> Element<'_, Message> {
+            container(Space::new().width(1).height(14))
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(tok.card_border)),
+                    ..container::Style::default()
+                })
+                .into()
+        };
+
+        let axes_on = self.show_axes;
+        let axes_btn = plater_tip(
+            button(
+                text("Axes")
+                    .size(10)
+                    .color(if axes_on { Color::WHITE } else { tok.text_muted }),
+            )
+            .padding([3, 5])
+            .style(move |_, status| theme::process_tab(axes_on, status))
+            .on_press(Message::ShowAxes(!axes_on))
+            .into(),
+            "Toggle 3D axis gizmo overlay",
+        );
+
+        let cur_plate = self.plate;
+        let pill = container(
+            row![
+                // History
+                maybe_btn(
+                    "↶",
+                    "Undo (Ctrl+Z)",
+                    can_undo.then_some(Message::PrepareExt(PrepareExtMsg::Undo))
+                ),
+                maybe_btn(
+                    "↷",
+                    "Redo (Ctrl+Y)",
+                    can_redo.then_some(Message::PrepareExt(PrepareExtMsg::Redo))
+                ),
+                sep(),
+                // Plates & Add
+                action_btn(
+                    "+Plt",
+                    "Add build plate",
+                    Message::PrepareExt(PrepareExtMsg::AddPlate)
+                ),
+                maybe_btn(
+                    "−Plt",
+                    "Remove current build plate",
+                    can_del_plate
+                        .then_some(Message::PrepareExt(PrepareExtMsg::DeletePlate(cur_plate)))
+                ),
+                drawer_btn(
+                    "+Obj",
+                    "Add primitive shape (Cube, Cylinder, Sphere…)",
+                    PrepareToolPanel::AddPrimitive
+                ),
+                action_btn("Arr", "Auto-arrange objects on plate (A)", Message::Arrange),
+                sep(),
+                // 3D Transform gizmos
+                tool_btn("Sel", "Select / Orbit camera (Esc)", PlaterTool::Orbit),
+                tool_btn("Mov", "Move object (M)", PlaterTool::Move),
+                tool_btn("Rot", "Rotate object (R)", PlaterTool::Rotate),
+                tool_btn("Scl", "Scale object (S)", PlaterTool::Scale),
+                tool_btn("Lay", "Lay selected face flat on bed (F)", PlaterTool::LayOnFace),
+                action_btn("Ori", "Auto-orient object for minimal support", Message::AutoOrient),
+                action_btn("90°", "Rotate 90° around Z", Message::Rotate90),
+                action_btn("Mir", "Mirror object across X axis", Message::Mirror(0)),
+                sep(),
+                // Advanced Bambu Studio tools
+                drawer_btn("Cut", "Planar cut object at Z height (C)", PrepareToolPanel::Cut),
+                drawer_btn(
+                    "Col",
+                    "MMU Color Painting (N)",
+                    PrepareToolPanel::ColorPaint
+                ),
+                drawer_btn(
+                    "Pnt",
+                    "Support / Seam / Fuzzy Skin Paint (L)",
+                    PrepareToolPanel::SupportSeamPaint
+                ),
+                drawer_btn(
+                    "VLH",
+                    "Variable / Adaptive Layer Height",
+                    PrepareToolPanel::VariableLayerHeight
+                ),
+                drawer_btn(
+                    "Msr",
+                    "Measure distance between two points (U)",
+                    PrepareToolPanel::Measure
+                ),
+                sep(),
+                // Object actions
+                maybe_btn(
+                    "Spl",
+                    "Split shells to separate objects",
+                    has_obj.then_some(Message::PrepareExt(PrepareExtMsg::SplitSelectedToObjects))
+                ),
+                maybe_btn(
+                    "Dup",
+                    "Clone selected object (Ctrl+K)",
+                    has_obj.then_some(Message::PrepareExt(PrepareExtMsg::CloneSelectedObject))
+                ),
+                maybe_btn(
+                    "Del",
+                    "Delete selected object (Delete)",
+                    has_obj.then_some(Message::PrepareExt(PrepareExtMsg::DeleteSelectedObject))
+                ),
+                sep(),
+                axes_btn,
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 6])
+        .style(|_| theme::floating_bar());
+
+        let centered_bar = row![Space::new().width(Fill), pill, Space::new().width(Fill)]
+            .width(Fill)
+            .padding([8, 8]);
+
+        if let Some(drawer) = self.active_prepare_tool_drawer() {
+            column![
+                centered_bar,
+                row![Space::new().width(Fill), drawer, Space::new().width(Fill)].width(Fill),
+            ]
+            .spacing(6)
+            .width(Fill)
+            .into()
+        } else {
+            centered_bar.into()
+        }
     }
 
     pub(crate) fn plate_hint(&self) -> String {
@@ -150,6 +286,7 @@ impl crate::App {
         } else {
             "Position"
         };
+        let unit = self.prefs_state.prefs.units.suffix();
         column![
             text("Move").size(16),
             pick_list(
@@ -160,9 +297,9 @@ impl crate::App {
             .style(theme::choice)
             .menu_style(theme::menu),
             text(pos_label).size(12),
-            axis_input("X", &self.pos_edit[0], XformField::Pos(0), "mm"),
-            axis_input("Y", &self.pos_edit[1], XformField::Pos(1), "mm"),
-            axis_input("Z", &self.pos_edit[2], XformField::Pos(2), "mm"),
+            axis_input("X", &self.pos_edit[0], XformField::Pos(0), unit),
+            axis_input("Y", &self.pos_edit[1], XformField::Pos(1), unit),
+            axis_input("Z", &self.pos_edit[2], XformField::Pos(2), unit),
             button(text("Drop to bed").size(12))
                 .style(|_, status| theme::quiet(status))
                 .on_press(Message::DropToBed),
@@ -192,6 +329,7 @@ impl crate::App {
     }
 
     fn scale_panel(&self) -> iced::widget::Column<'_, Message> {
+        let unit = self.prefs_state.prefs.units.suffix();
         column![
             text("Scale").size(16),
             pick_list(
@@ -206,9 +344,9 @@ impl crate::App {
             axis_input("Y", &self.scale_pct_edit[1], XformField::ScalePct(1), "%"),
             axis_input("Z", &self.scale_pct_edit[2], XformField::ScalePct(2), "%"),
             text("Size").size(12),
-            axis_input("X", &self.size_edit[0], XformField::Size(0), "mm"),
-            axis_input("Y", &self.size_edit[1], XformField::Size(1), "mm"),
-            axis_input("Z", &self.size_edit[2], XformField::Size(2), "mm"),
+            axis_input("X", &self.size_edit[0], XformField::Size(0), unit),
+            axis_input("Y", &self.size_edit[1], XformField::Size(1), unit),
+            axis_input("Z", &self.size_edit[2], XformField::Size(2), unit),
             checkbox(self.uniform_scale)
                 .label("uniform scale")
                 .on_toggle(Message::UniformScale)
@@ -227,9 +365,8 @@ impl crate::App {
         } else {
             self.scene.tool = tool;
         }
-        if self.scene.tool != PlaterTool::Orbit {
-            self.paint_kind = None;
-        }
+        // Activating any plater tool cleanly closes open Paint/Cut/Measure modes.
+        self.close_all_prepare_tools();
         if self.scene.tool == PlaterTool::Move && self.coord_space == CoordSpace::Part {
             self.coord_space = CoordSpace::Object;
         }
@@ -270,25 +407,77 @@ impl crate::App {
             } => {
                 if self.scene.tool == PlaterTool::LayOnFace {
                     self.lay_on_face_pick(ndc_x, ndc_y, aspect);
-                } else {
+                } else if self.prepare_ext.is_measure_active() {
+                    self.measure_pick(ndc_x, ndc_y, aspect);
+                } else if !self.ext_paint_pick(ndc_x, ndc_y, aspect) {
                     self.paint_pick(ndc_x, ndc_y, aspect);
                 }
             }
+            ViewportEvent::SelectObject {
+                hit_object,
+                ndc_x,
+                ndc_y,
+                aspect,
+            } => {
+                if self.prepare_ext.is_measure_active() {
+                    self.measure_pick(ndc_x, ndc_y, aspect);
+                } else if self.prepare_ext.color_paint_active || self.paint_kind.is_some() {
+                    if !self.ext_paint_pick(ndc_x, ndc_y, aspect) {
+                        self.paint_pick(ndc_x, ndc_y, aspect);
+                    }
+                } else if let Some(solid_idx) = hit_object {
+                    self.select_object_by_solid_index(solid_idx);
+                }
+            }
+            ViewportEvent::ContextMenu {
+                screen_pos: _,
+                hit_object,
+            } => {
+                if let Some(solid_idx) = hit_object {
+                    self.select_object_by_solid_index(solid_idx);
+                }
+            }
+            ViewportEvent::PaintStroke {
+                ndc_x,
+                ndc_y,
+                aspect,
+                phase,
+            } => match phase {
+                PaintStrokePhase::Start => {
+                    self.ext_paint_stroke_begin();
+                    self.ext_paint_stroke(ndc_x, ndc_y, aspect);
+                }
+                PaintStrokePhase::Move => {
+                    self.ext_paint_stroke(ndc_x, ndc_y, aspect);
+                }
+                PaintStrokePhase::End => {
+                    self.ext_paint_stroke_begin();
+                }
+            },
             ViewportEvent::DragStart {
                 ndc_x,
                 ndc_y,
                 aspect,
             } => {
+                if matches!(
+                    self.scene.tool,
+                    PlaterTool::Move | PlaterTool::Rotate | PlaterTool::Scale
+                ) {
+                    self.push_undo_snapshot(format!("{:?}", self.scene.tool));
+                    self.capture_drag_start_instance();
+                }
                 self.drag_last_ndc = Some((ndc_x, ndc_y));
                 self.drag_last_bed = self
                     .scene
                     .camera
                     .hit_z0(ndc_x, ndc_y, aspect)
                     .map(|p| (p.x, p.y));
+                let tool = self.scene.tool;
                 self.drag_axis = self.scene.gizmo.and_then(|gizmo| {
                     let (origin, dir) = self.scene.camera.ray_from_ndc(ndc_x, ndc_y, aspect);
-                    gizmo.pick_axis(origin, dir)
+                    gizmo.pick_axis_for_tool(tool, origin, dir)
                 });
+                self.scene.active_gizmo_axis = self.drag_axis;
                 self.sync_gizmo();
             }
             ViewportEvent::Drag {
@@ -300,6 +489,9 @@ impl crate::App {
                 self.drag_last_ndc = None;
                 self.drag_last_bed = None;
                 self.drag_axis = None;
+                self.scene.active_gizmo_axis = None;
+                self.prepare_ext.drag_start_instance = None;
+                self.scene.clear_solid_transforms();
                 if matches!(
                     self.scene.tool,
                     PlaterTool::Move | PlaterTool::Rotate | PlaterTool::Scale
@@ -316,16 +508,174 @@ impl crate::App {
             } => {
                 self.scene.viewport_height = viewport_h.max(1.0);
                 self.gizmo_hover = self.cursor_near_selection(ndc_x, ndc_y, aspect);
+                if self.drag_axis.is_none() {
+                    let tool = self.scene.tool;
+                    self.scene.active_gizmo_axis = self.scene.gizmo.and_then(|gizmo| {
+                        let (origin, dir) = self.scene.camera.ray_from_ndc(ndc_x, ndc_y, aspect);
+                        gizmo.pick_axis_for_tool(tool, origin, dir)
+                    });
+                }
+                self.update_paint_brush_cursor(ndc_x, ndc_y, aspect);
                 self.sync_gizmo();
             }
             ViewportEvent::CursorLeft => {
                 self.gizmo_hover = false;
+                self.scene.paint_brush_cursor = None;
+                if self.drag_axis.is_none() {
+                    self.scene.active_gizmo_axis = None;
+                }
                 self.sync_gizmo();
             }
-            ViewportEvent::SelectObject { .. }
-            | ViewportEvent::ContextMenu { .. }
-            | ViewportEvent::PaintStroke { .. } => {}
         }
+    }
+
+    fn select_object_by_solid_index(&mut self, solid_idx: usize) {
+        let hit = {
+            let Some(model) = self.model.as_deref() else {
+                return;
+            };
+            let mut cursor = 0usize;
+            let mut found = None;
+            for oi in model.plate_object_indices(self.plate) {
+                let Some(obj) = model.objects.get(oi) else {
+                    continue;
+                };
+                let visible_vols = if obj.volumes.is_empty() {
+                    1
+                } else {
+                    obj.volumes
+                        .iter()
+                        .filter(|v| !v.hidden && v.volume_type.is_model_part())
+                        .count()
+                };
+                let inst_count = obj.instances.len().max(1);
+                let span = visible_vols.saturating_mul(inst_count);
+                if solid_idx < cursor + span {
+                    found = Some((oi, obj.name.clone()));
+                    break;
+                }
+                cursor += span;
+            }
+            found
+        };
+        if let Some((oi, name)) = hit {
+            self.selected_object = oi;
+            self.selected_volume = 0;
+            self.fill_xform_edits();
+            self.sync_gizmo();
+            if !name.is_empty() {
+                self.status = format!("Selected {name}");
+            }
+        }
+    }
+
+    fn capture_drag_start_instance(&mut self) {
+        let idx = self.selected_object;
+        let baseline = self.model.as_deref().and_then(|m| {
+            let obj = m.objects.get(idx)?;
+            let inst = obj.instances.first().copied().unwrap_or_default();
+            let pivot = self
+                .object_aabbs
+                .get(idx)
+                .copied()
+                .or_else(|| obj.printable_mesh().aabb())
+                .map(|a| (a.min + a.max) * 0.5)
+                .unwrap_or(Vec3::ZERO);
+            Some((idx, inst, pivot))
+        });
+        self.prepare_ext.drag_start_instance = baseline;
+    }
+
+    fn apply_live_solid_drag_transform(&mut self) {
+        let Some((obj_idx, start_inst, local_pivot)) = self.prepare_ext.drag_start_instance else {
+            self.needs_display_pack = true;
+            return;
+        };
+        let Some(cur_inst) = self
+            .model
+            .as_deref()
+            .and_then(|m| m.selected_instance(obj_idx))
+            .copied()
+        else {
+            return;
+        };
+        let m_start = start_inst.transform_matrix(local_pivot);
+        let m_cur = cur_inst.transform_matrix(local_pivot);
+        let delta = if m_start.determinant().abs() > 1e-8 {
+            m_cur * m_start.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
+
+        let mut solid_indices = Vec::new();
+        if let Some(model) = self.model.as_deref() {
+            let mut cursor = 0usize;
+            for oi in model.plate_object_indices(self.plate) {
+                let Some(obj) = model.objects.get(oi) else {
+                    continue;
+                };
+                let visible_vols = if obj.volumes.is_empty() {
+                    1
+                } else {
+                    obj.volumes
+                        .iter()
+                        .filter(|v| !v.hidden && v.volume_type.is_model_part())
+                        .count()
+                };
+                let inst_count = obj.instances.len().max(1);
+                let span = visible_vols.saturating_mul(inst_count);
+                if oi == obj_idx {
+                    for s in cursor..(cursor + span) {
+                        solid_indices.push(s);
+                    }
+                    break;
+                }
+                cursor += span;
+            }
+        }
+        if solid_indices.is_empty() || solid_indices.iter().any(|&s| s >= self.scene.solids.len()) {
+            self.needs_display_pack = true;
+        } else {
+            for s in solid_indices {
+                self.scene.set_solid_transform(s, delta);
+            }
+        }
+    }
+
+    fn update_paint_brush_cursor(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) {
+        let paint_on = self.prepare_ext.color_paint_active || self.paint_kind.is_some();
+        if !paint_on {
+            self.scene.paint_brush_cursor = None;
+            return;
+        }
+        let (origin, dir) = self.scene.camera.ray_from_ndc(ndc_x, ndc_y, aspect);
+        if let Some(hit_tri) = self.scene.pick_triangle(origin, dir) {
+            if let Some(&tri) = self.scene.mesh.indices.get(hit_tri) {
+                let [a, b, c] = self.scene.mesh.triangle(tri);
+                let center = (a + b + c) / 3.0;
+                let normal = (b - a).cross(c - a).normalize_or_zero();
+                let color = if self.prepare_ext.color_paint_active {
+                    let hex = self
+                        .filament_slots
+                        .get(self.prepare_ext.paint_color_slot)
+                        .map(|s| s.colour.as_str())
+                        .unwrap_or("#00AE42");
+                    crate::preview_pane::parse_hex_rgb(hex)
+                } else if self.paint_blocker {
+                    [0.92, 0.22, 0.28]
+                } else {
+                    [0.22, 0.86, 0.38]
+                };
+                self.scene.paint_brush_cursor = Some(BrushCursor {
+                    center,
+                    normal,
+                    radius_mm: self.brush_mm.max(0.5),
+                    color,
+                });
+                return;
+            }
+        }
+        self.scene.paint_brush_cursor = None;
     }
 
     fn apply_tool_drag(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) {
@@ -341,6 +691,7 @@ impl crate::App {
                         inst.offset.z += dz;
                     }
                     self.drag_last_ndc = Some((ndc_x, ndc_y));
+                    self.apply_live_solid_drag_transform();
                     self.fill_xform_edits();
                     self.sync_gizmo();
                     return;
@@ -364,6 +715,7 @@ impl crate::App {
                     inst.offset.y += dy;
                 }
                 self.drag_last_bed = Some((hit.x, hit.y));
+                self.apply_live_solid_drag_transform();
                 self.fill_xform_edits();
                 self.sync_gizmo();
             }
@@ -385,16 +737,30 @@ impl crate::App {
                     }
                 }
                 self.drag_last_ndc = Some((ndc_x, ndc_y));
+                self.apply_live_solid_drag_transform();
                 self.fill_xform_edits();
                 self.sync_gizmo();
             }
             PlaterTool::Scale => {
-                let Some((lx, _)) = self.drag_last_ndc else {
+                let Some((lx, ly)) = self.drag_last_ndc else {
                     self.drag_last_ndc = Some((ndc_x, ndc_y));
                     return;
                 };
-                let factor = (1.0 + (ndc_x - lx) * 0.8).clamp(0.5, 1.5);
+                let origin = self
+                    .scene
+                    .gizmo
+                    .map(|g| g.origin)
+                    .or_else(|| self.selected_world_aabb().map(|a| (a.min + a.max) * 0.5))
+                    .unwrap_or(self.scene.camera.target);
                 let axis = self.drag_axis;
+                let factor = elysian_gpu::scale_drag_factor(
+                    &self.scene.camera,
+                    origin,
+                    axis,
+                    (lx, ly),
+                    (ndc_x, ndc_y),
+                    aspect,
+                );
                 let uniform = self.uniform_scale && axis.is_none();
                 if let Some(inst) = self.selected_instance_mut() {
                     match axis {
@@ -407,6 +773,7 @@ impl crate::App {
                     inst.scale = inst.scale.clamp(Vec3::splat(0.05), Vec3::splat(20.0));
                 }
                 self.drag_last_ndc = Some((ndc_x, ndc_y));
+                self.apply_live_solid_drag_transform();
                 self.fill_xform_edits();
                 self.sync_gizmo();
             }
@@ -432,6 +799,7 @@ impl crate::App {
             self.status = "no triangle under cursor".into();
             return;
         };
+        self.push_undo_snapshot("Lay on face");
         if let Some(inst) = self.model_mut().and_then(|m| m.selected_instance_mut(idx)) {
             lay_instance_on_normal(&mesh, inst, n);
             self.status = "laid on face".into();
@@ -441,6 +809,7 @@ impl crate::App {
 
     pub(crate) fn arrange_plate(&mut self) {
         self.ensure_model();
+        self.push_undo_snapshot("Arrange plate");
         let bed = self.scene.bed.clone();
         let plate = self.plate;
         if let Some(model) = self.model_mut() {
@@ -452,6 +821,7 @@ impl crate::App {
 
     pub(crate) fn auto_orient_selected(&mut self) {
         self.ensure_model();
+        self.push_undo_snapshot("Auto-orient");
         let idx = self.selected_object;
         let Some(model) = self.model_mut() else {
             return;
@@ -472,6 +842,7 @@ impl crate::App {
 
     pub(crate) fn mirror_selected(&mut self, axis: u8) {
         self.ensure_model();
+        self.push_undo_snapshot("Mirror");
         let idx = self.selected_object;
         let Some(model) = self.model_mut() else {
             return;
@@ -496,6 +867,7 @@ impl crate::App {
     }
 
     pub(crate) fn rotate_selected_90(&mut self) {
+        self.push_undo_snapshot("Rotate 90°");
         if let Some(inst) = self.selected_instance_mut() {
             inst.rotation_deg.z += 90.0;
             if inst.rotation_deg.z >= 360.0 {
@@ -506,6 +878,7 @@ impl crate::App {
     }
 
     pub(crate) fn drop_selected_to_bed(&mut self) {
+        self.push_undo_snapshot("Drop to bed");
         let idx = self.selected_object;
         let Some(model) = self.model_mut() else {
             return;
@@ -525,6 +898,7 @@ impl crate::App {
     }
 
     pub(crate) fn reset_selected_rotation(&mut self) {
+        self.push_undo_snapshot("Reset rotation");
         let rot = self.rotate_open_deg;
         if let Some(inst) = self.selected_instance_mut() {
             inst.rotation_deg = rot;
@@ -534,6 +908,7 @@ impl crate::App {
     }
 
     pub(crate) fn reset_selected_scale(&mut self) {
+        self.push_undo_snapshot("Reset scale");
         if let Some(inst) = self.selected_instance_mut() {
             inst.scale = Vec3::ONE;
         }
@@ -560,8 +935,12 @@ impl crate::App {
             self.fill_xform_edits();
             return;
         };
+        let units = self.prefs_state.prefs.units;
+        self.push_undo_snapshot("Transform edit");
         match field {
-            XformField::Pos(axis) => self.set_position_axis(axis as usize, value),
+            XformField::Pos(axis) => {
+                self.set_position_axis(axis as usize, from_display_length(value, units))
+            }
             XformField::RotRel(axis) => self.set_relative_rotation(axis as usize, value),
             XformField::RotAbs(axis) => {
                 if let Some(inst) = self.selected_instance_mut() {
@@ -569,7 +948,9 @@ impl crate::App {
                 }
             }
             XformField::ScalePct(axis) => self.set_scale_percent(axis as usize, value),
-            XformField::Size(axis) => self.set_size_mm(axis as usize, value),
+            XformField::Size(axis) => {
+                self.set_size_mm(axis as usize, from_display_length(value, units))
+            }
         }
         self.sync_scene_mesh();
     }
@@ -661,6 +1042,7 @@ impl crate::App {
     }
 
     pub(crate) fn fill_xform_edits(&mut self) {
+        let units = self.prefs_state.prefs.units;
         let inst = self
             .model
             .as_ref()
@@ -672,7 +1054,7 @@ impl crate::App {
             CoordSpace::World => aabb.map(|a| (a.min + a.max) * 0.5).unwrap_or(inst.offset),
             CoordSpace::Object | CoordSpace::Part => inst.offset,
         };
-        self.pos_edit = fmt3(pos);
+        self.pos_edit = fmt3_len(pos, units);
         self.rot_rel_edit = fmt3(inst.rotation_deg - self.rotate_open_deg);
         self.rot_abs_edit = fmt3(inst.rotation_deg);
         self.scale_pct_edit = [
@@ -680,7 +1062,7 @@ impl crate::App {
             format!("{:.2}", inst.scale.y.abs() * 100.0),
             format!("{:.2}", inst.scale.z.abs() * 100.0),
         ];
-        self.size_edit = fmt3(aabb.map(|a| a.size()).unwrap_or(Vec3::ZERO));
+        self.size_edit = fmt3_len(aabb.map(|a| a.size()).unwrap_or(Vec3::ZERO), units);
     }
 
     fn xform_draft(&self, field: XformField) -> String {
@@ -718,6 +1100,20 @@ impl crate::App {
     }
 }
 
+fn plater_tip<'a>(inner: Element<'a, Message>, tip: &'static str) -> Element<'a, Message> {
+    let tok = theme::tokens();
+    tooltip(
+        inner,
+        text(tip).size(11).color(tok.text),
+        tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .padding(5)
+    .delay(Duration::from_millis(220))
+    .style(|_| theme::tooltip_box())
+    .into()
+}
+
 fn fmt3(v: Vec3) -> [String; 3] {
     [
         format!("{:.2}", v.x),
@@ -726,21 +1122,80 @@ fn fmt3(v: Vec3) -> [String; 3] {
     ]
 }
 
+fn fmt3_len(v: Vec3, units: DisplayUnits) -> [String; 3] {
+    let d = |mm: f32| {
+        let val = to_display_length(mm, units);
+        match units {
+            DisplayUnits::Millimeters => format!("{val:.2}"),
+            DisplayUnits::Inches => format!("{val:.3}"),
+        }
+    };
+    [d(v.x), d(v.y), d(v.z)]
+}
+
 fn axis_input<'a>(
     label: &'static str,
     draft: &'a str,
     field: XformField,
     unit: &'static str,
 ) -> Element<'a, Message> {
+    let tok = theme::tokens();
     row![
-        text(label).size(12).width(18),
+        text(label).size(12).color(tok.text_muted).width(18),
         text_input(unit, draft)
             .on_input(move |text| Message::XformDraft { field, text })
             .on_submit(Message::XformCommit(field))
             .style(theme::field)
             .width(Fill),
-        text(unit).size(12).width(28),
+        text(unit).size(12).color(tok.text_muted).width(28),
     ]
     .spacing(4)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_drag_factor_projects_vertical_z_and_y_handles() {
+        let cam = elysian_gpu::OrbitCamera::looking_at_bed(256.0);
+        let origin = Vec3::new(128.0, 128.0, 10.0);
+        let f_z_up = elysian_gpu::scale_drag_factor(
+            &cam,
+            origin,
+            Some(GizmoAxis::Z),
+            (0.0, 0.0),
+            (0.0, 0.25),
+            1.6,
+        );
+        assert!(
+            f_z_up > 1.05,
+            "dragging up on Z handle should increase Z scale, got {f_z_up}"
+        );
+        let f_z_down = elysian_gpu::scale_drag_factor(
+            &cam,
+            origin,
+            Some(GizmoAxis::Z),
+            (0.0, 0.0),
+            (0.0, -0.25),
+            1.6,
+        );
+        assert!(
+            f_z_down < 0.95,
+            "dragging down on Z handle should decrease Z scale, got {f_z_down}"
+        );
+        let f_y = elysian_gpu::scale_drag_factor(
+            &cam,
+            origin,
+            Some(GizmoAxis::Y),
+            (0.0, 0.0),
+            (0.0, 0.25),
+            1.6,
+        );
+        assert!(
+            (f_y - 1.0).abs() > 0.05,
+            "Y axis drag should respond to vertical pointer motion"
+        );
+    }
 }

@@ -1,50 +1,190 @@
-//! Prepare / Preview right panes. `App` / `Message` stay in the crate root.
+//! Prepare / Preview left-docked compact Bambu Studio sidebar.
+//!
+//! Designed so Printer + Build Plate Type + 2-column Filaments + Process
+//! (Global | Objects) are ALL immediately visible above the 800px fold.
+
+use std::collections::BTreeMap;
 
 use elysian_config::{SeamPosition, TopOneWallType};
 use iced::widget::{
     button, checkbox, column, container, keyed_column, pick_list, row, scrollable, slider, text,
-    text_input,
+    text_input, tooltip, Space,
 };
-use iced::{Alignment, Element, Fill, Length};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Length};
 
+use crate::prefs::format_bed_dims;
+use crate::prepare_ext::{ExtPaintMode, PrepareExtMsg, PrepareToolPanel};
 use crate::theme;
 use crate::{format_eta, role_legend, Message, ProcessTab, SIDEBAR_WIDTH};
 
 const SEAM_LABELS: [&str; 4] = ["aligned", "rear", "nearest", "random"];
 
+/// Standard Bambu Studio build plate types matching `elysian_config::SliceSettings::plate_bed_temps`.
+pub const BED_TYPE_CHOICES: &[(&str, &str)] = &[
+    ("Cool Plate", "Cool Plate"),
+    ("Engineering Plate", "Engineering Plate"),
+    ("High Temp Plate", "Smooth PEI / High Temp"),
+    ("Textured PEI Plate", "Textured PEI Plate"),
+    ("Supertack Plate", "Cool Plate SuperTack"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BedTypeOption {
+    value: String,
+    label: String,
+}
+
+impl std::fmt::Display for BedTypeOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+fn bed_type_options() -> Vec<BedTypeOption> {
+    BED_TYPE_CHOICES
+        .iter()
+        .map(|(v, l)| BedTypeOption {
+            value: (*v).to_string(),
+            label: (*l).to_string(),
+        })
+        .collect()
+}
+
+fn with_tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: &'static str,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip).size(11).color(Color::WHITE))
+            .padding([4, 8])
+            .style(|_| theme::tooltip_box()),
+        tooltip::Position::Bottom,
+    )
+    .gap(4)
+    .into()
+}
+
 impl crate::App {
     pub(crate) fn prepare_sidebar(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
+
+        // Compact Printer header actions: Sync AMS (real action, replaces dead placeholder!)
+        let printer_actions: Element<'_, Message> = with_tip(
+            button(text("Sync").size(10).color(tok.text))
+                .padding([2, 6])
+                .style(|_, s| theme::quiet(s))
+                .on_press(Message::SyncAms),
+            "Sync filaments from connected printer AMS",
+        );
+
+        // Compact Filament header actions: + / - / Sync / Cloud
+        let cloud_label = if self.device_ext.presets.is_empty() {
+            "Cloud".to_string()
+        } else {
+            format!("Cloud ({})", self.device_ext.presets.len())
+        };
+        let filament_actions: Element<'_, Message> = row![
+            with_tip(
+                button(text("+").size(11).color(tok.text))
+                    .padding([1, 6])
+                    .style(|_, s| theme::quiet(s))
+                    .on_press(Message::AddFilamentSlot),
+                "Add filament slot",
+            ),
+            with_tip(
+                button(text("−").size(11).color(tok.text))
+                    .padding([1, 6])
+                    .style(|_, s| theme::quiet(s))
+                    .on_press(Message::RemoveFilamentSlot),
+                "Remove last filament slot",
+            ),
+            with_tip(
+                button(text("AMS").size(10).color(tok.text))
+                    .padding([2, 5])
+                    .style(|_, s| theme::quiet(s))
+                    .on_press(Message::SyncAms),
+                "Sync filament slots from AMS",
+            ),
+            with_tip(
+                button(text(cloud_label).size(10).color(tok.text))
+                    .padding([2, 5])
+                    .style(|_, s| theme::quiet(s))
+                    .on_press(Message::DeviceExt(
+                        crate::device_ext::DeviceExtMsg::RefreshPresets
+                    )),
+                "Sync cloud user presets",
+            ),
+        ]
+        .spacing(3)
+        .align_y(Alignment::Center)
+        .into();
+
+        // Compact Process header actions: inline Global | Objects pill toggle (Bambu Studio style)
+        let process_actions: Element<'_, Message> = row![
+            button(text("Global").size(10).color(if !self.process_objects {
+                Color::WHITE
+            } else {
+                tok.text_muted
+            }))
+            .padding([2, 7])
+            .style(move |_, status| theme::notebook_tab(
+                !self.process_objects,
+                tok.prepare,
+                status
+            ))
+            .on_press(Message::ProcessObjects(false)),
+            button(text("Objects").size(10).color(if self.process_objects {
+                Color::WHITE
+            } else {
+                tok.text_muted
+            }))
+            .padding([2, 7])
+            .style(move |_, status| theme::notebook_tab(
+                self.process_objects,
+                tok.prepare,
+                status
+            ))
+            .on_press(Message::ProcessObjects(true)),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into();
+
         scrollable(
             keyed_column([
                 (
                     0u8,
-                    self.section(
+                    self.section_with_actions(
                         "Printer",
                         self.printer_open,
                         Message::TogglePrinterSection,
+                        Some(printer_actions),
                         self.printer_body(true),
                     ),
                 ),
                 (
                     1u8,
-                    self.section(
+                    self.section_with_actions(
                         "Filament",
                         self.filament_open,
                         Message::ToggleFilamentSection,
+                        Some(filament_actions),
                         self.filament_library(),
                     ),
                 ),
                 (
                     2u8,
-                    self.section(
+                    self.section_with_actions(
                         "Process",
                         self.process_open,
                         Message::ToggleProcessSection,
+                        Some(process_actions),
                         self.process_pane(true),
                     ),
                 ),
             ])
-            .spacing(8)
+            .spacing(6)
             .padding(theme::SIDEBAR_PAD)
             .width(SIDEBAR_WIDTH),
         )
@@ -53,7 +193,9 @@ impl crate::App {
         .into()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn preview_sidebar(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
         let max_layer = self.scene.toolpaths.layer_zs.len().saturating_sub(1) as f64;
         let max_move = self.scene.toolpaths.vertices.len().saturating_sub(1) as f64;
         let preview_z = self.scene.preview_z();
@@ -76,40 +218,43 @@ impl crate::App {
                 keyed_column([
                     (
                         0u8,
-                        self.section(
+                        self.section_with_actions(
                             "Printer",
                             self.printer_open,
                             Message::TogglePrinterSection,
+                            None,
                             self.printer_body(false),
                         ),
                     ),
                     (
                         1u8,
-                        self.section(
+                        self.section_with_actions(
                             "Filament",
                             self.filament_open,
                             Message::ToggleFilamentSection,
+                            None,
                             self.preview_filament_chips(),
                         ),
                     ),
                     (
                         2u8,
-                        self.section(
+                        self.section_with_actions(
                             "Process",
                             self.process_open,
                             Message::ToggleProcessSection,
+                            None,
                             self.process_pane(false),
                         ),
                     ),
                 ])
-                .spacing(8),
+                .spacing(6),
                 text(format!(
                     "Layer {}  Z {:.2} mm  ~{eta}",
                     self.scene.preview_layer + 1,
                     preview_z
                 ))
                 .size(12)
-                .color(theme::TEXT_MUTED),
+                .color(tok.text_muted),
                 slider(
                     0.0..=max_layer.max(1.0),
                     f64::from(self.scene.preview_layer),
@@ -124,7 +269,7 @@ impl crate::App {
                 )
                 .step(1.0)
                 .style(theme::range),
-                text(role_legend()).size(11).color(theme::TEXT_MUTED),
+                text(role_legend()).size(11).color(tok.text_muted),
                 checkbox(self.scene.hide_infill)
                     .label("Hide infill")
                     .on_toggle(Message::HideInfill)
@@ -147,191 +292,314 @@ impl crate::App {
         .into()
     }
 
-    fn section<'a>(
+    fn section_with_actions<'a>(
         &self,
         title: &'static str,
         open: bool,
         toggle: Message,
+        trailing: Option<Element<'a, Message>>,
         body: Element<'a, Message>,
     ) -> Element<'a, Message> {
+        let tok = theme::tokens();
         let chevron = if open { "▾" } else { "▸" };
-        let header = button(
-            row![
-                text(chevron)
-                    .size(theme::BODY_SIZE)
-                    .color(theme::TEXT_MUTED),
-                text(title).size(theme::TITLE_SIZE).color(theme::TEXT),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 8])
-        .width(Fill)
-        .style(|_, status| theme::quiet(status))
-        .on_press(toggle);
+        let mut hdr = row![
+            button(
+                row![
+                    text(chevron).size(12).color(tok.text_muted),
+                    text(title).size(13).color(tok.text),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 4])
+            .style(|_, status| theme::dropdown_item(status))
+            .on_press(toggle),
+            Space::new().width(Fill),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(4);
+        if let Some(actions) = trailing {
+            hdr = hdr.push(actions);
+        }
+
         let body = container(body).width(Fill).clip(true);
         let body = if open {
             body
         } else {
             body.height(Length::Fixed(0.0))
         };
-        container(column![header, body].spacing(6))
-            .padding(8)
+        container(column![hdr, body].spacing(5))
+            .padding([6, 8])
             .width(Fill)
             .style(|_| theme::card())
             .into()
     }
 
+    fn inferred_machine_display(&self) -> Option<String> {
+        if let Some(name) = &self.machine_name {
+            if !name.trim().is_empty() {
+                return Some(name.clone());
+            }
+        }
+        if let Some(first) = self.machine_profiles.first() {
+            return Some(first.name.clone());
+        }
+        let noz = self
+            .settings
+            .nozzle_diameters_mm
+            .first()
+            .copied()
+            .unwrap_or(0.4);
+        Some(format!("Bambu Lab Printer ({noz:.1} nozzle)"))
+    }
+
     fn printer_body(&self, with_ams: bool) -> Element<'_, Message> {
+        let tok = theme::tokens();
+        let units = self.prefs_state.prefs.units;
         let machine_names: Vec<String> = self
             .machine_profiles
             .iter()
             .map(|p| p.name.clone())
             .collect();
+        let selected_machine = self.inferred_machine_display();
+
+        let bed_opts = bed_type_options();
+        let selected_bed = bed_opts
+            .iter()
+            .find(|o| o.value.eq_ignore_ascii_case(&self.settings.curr_bed_type))
+            .cloned()
+            .unwrap_or_else(|| BedTypeOption {
+                value: self.settings.curr_bed_type.clone(),
+                label: if self.settings.curr_bed_type.is_empty() {
+                    "Cool Plate".into()
+                } else {
+                    self.settings.curr_bed_type.clone()
+                },
+            });
+
+        let bed_dims = format_bed_dims(self.scene.bed.width(), self.scene.bed.height(), units);
+        let nozzle_tag = if self.settings.nozzle_count() > 1 {
+            "Dual"
+        } else {
+            "1×"
+        };
+
         let mut col = column![
-            pick_list(
-                machine_names,
-                self.machine_name.clone(),
-                Message::MachineProfile
-            )
-            .placeholder("machine JSON")
-            .padding([3, 8])
-            .text_size(theme::BODY_SIZE)
-            .style(theme::choice)
-            .menu_style(theme::menu),
-            text(format!(
-                "Bed {:.0}×{:.0} mm · {}",
-                self.scene.bed.width(),
-                self.scene.bed.height(),
-                self.settings.curr_bed_type
-            ))
-            .size(12)
-            .color(theme::TEXT_MUTED),
+            pick_list(machine_names, selected_machine, Message::MachineProfile)
+                .placeholder("Select printer preset")
+                .width(Fill)
+                .padding([3, 7])
+                .text_size(12)
+                .style(theme::choice)
+                .menu_style(theme::menu),
             row![
-                button(text("Bed texture").size(12))
-                    .padding([3, 8])
-                    .style(|_, status| theme::quiet(status))
-                    .on_press(Message::Toast(
-                        "Bed texture uses the printer profile".into()
-                    )),
-                button(text("Sync").size(12))
-                    .padding([3, 8])
-                    .style(|_, status| theme::quiet(status))
-                    .on_press(Message::Toast("Printer sync is a placeholder".into())),
+                pick_list(bed_opts, Some(selected_bed), |opt| {
+                    Message::PrepareExt(PrepareExtMsg::SetBedType(opt.value))
+                })
+                .width(Fill)
+                .padding([2, 6])
+                .text_size(11)
+                .style(theme::choice)
+                .menu_style(theme::menu),
+                container(
+                    text(format!("{bed_dims} · {nozzle_tag}"))
+                        .size(10)
+                        .color(tok.text_muted),
+                )
+                .padding([3, 5])
+                .style(|_| theme::chip()),
             ]
-            .spacing(6),
-            self.plate_buttons(),
+            .spacing(4)
+            .align_y(Alignment::Center),
+            row![
+                self.styled_plate_buttons(),
+                with_tip(
+                    button(text("+").size(11).color(tok.text))
+                        .padding([2, 6])
+                        .style(|_, status| theme::quiet(status))
+                        .on_press(Message::PrepareExt(PrepareExtMsg::AddPlate)),
+                    "Add new build plate",
+                ),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
         ]
-        .spacing(6);
+        .spacing(5);
+
         if with_ams {
-            col = col.push(self.ams_cards());
+            col = col.push(self.compact_ams_summary());
         }
         col.into()
     }
 
-    fn ams_cards(&self) -> Element<'_, Message> {
-        row![self.ams_card(1), self.ams_card(2)].spacing(8).into()
+    fn styled_plate_buttons(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
+        let n = self.plate_count();
+        let mut r = row![].spacing(3).align_y(Alignment::Center);
+        for i in 0..n {
+            let active = i == self.plate;
+            let name = self
+                .model
+                .as_ref()
+                .and_then(|m| m.plates.get(i))
+                .map(|p| p.name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("P{}", i + 1));
+            let label_color = if active { Color::WHITE } else { tok.text_muted };
+            r = r.push(
+                button(text(name).size(10).color(label_color))
+                    .padding([2, 7])
+                    .style(move |_, status| {
+                        if active {
+                            theme::process_tab(true, status)
+                        } else {
+                            theme::quiet(status)
+                        }
+                    })
+                    .on_press(Message::Plate(i)),
+            );
+        }
+        r.into()
     }
 
-    fn ams_card(&self, n: u8) -> Element<'_, Message> {
-        let ams_id = n.saturating_sub(1);
-        let trays: Vec<_> = self
-            .ams
-            .trays
-            .iter()
-            .filter(|t| t.ams_id == ams_id)
-            .collect();
-        let body: Element<'_, Message> = if trays.is_empty() {
-            text("Not installed")
-                .size(theme::BODY_SIZE)
-                .color(theme::TEXT_MUTED)
-                .into()
-        } else {
-            let mut slots = row![].spacing(4);
-            for tray in trays {
-                let color = crate::monitor::parse_tray_color(&tray.color);
-                let kind = if tray.filament_type.is_empty() {
-                    "—"
+    /// Dynamic multi-AMS compact summary strip supporting AMS 1..4, AMS HT (`>=128`),
+    /// and External Spool (`vt_tray`) without wasting vertical space.
+    fn compact_ams_summary(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
+        let mut by_unit: BTreeMap<u8, Vec<&elysian_device::AmsTray>> = BTreeMap::new();
+        for tray in &self.ams.trays {
+            by_unit.entry(tray.ams_id).or_default().push(tray);
+        }
+
+        if by_unit.is_empty() && self.ams.vt_tray.is_none() {
+            return container(
+                row![
+                    text("AMS: Idle").size(10).color(tok.text_muted),
+                    Space::new().width(Fill),
+                    text(format!(
+                        "Ø {:.2} · flow {:.2}",
+                        self.settings.filament_diameter_mm, self.settings.flow_ratio
+                    ))
+                    .size(10)
+                    .color(tok.text_muted),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 6])
+            .width(Fill)
+            .style(|_| theme::chip())
+            .into();
+        }
+
+        let mut units_row = row![].spacing(4).align_y(Alignment::Center);
+        for (ams_id, trays) in by_unit {
+            let label = if ams_id >= 128 {
+                format!("HT{}", ams_id - 127)
+            } else {
+                format!("AMS{}", ams_id + 1)
+            };
+            let mut dots = row![text(label).size(9).color(tok.text_muted)]
+                .spacing(3)
+                .align_y(Alignment::Center);
+            for tray in trays.into_iter().take(4) {
+                let color = if tray.color.is_empty() && tray.filament_type.is_empty() {
+                    tok.inactive_hover
                 } else {
-                    tray.filament_type.as_str()
+                    crate::monitor::parse_tray_color(&tray.color)
                 };
-                slots = slots.push(
-                    column![
-                        container(text(" ").size(6))
-                            .width(18)
-                            .height(10)
-                            .style(move |_| container::Style {
-                                background: Some(iced::Background::Color(color)),
-                                border: iced::Border {
-                                    color: theme::CARD_BORDER,
-                                    width: 1.0,
-                                    radius: 2.0.into(),
-                                },
-                                ..container::Style::default()
-                            }),
-                        text(kind).size(10).color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(2),
+                let border_c = tok.card_border;
+                dots = dots.push(
+                    container(Space::new())
+                        .width(9)
+                        .height(9)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(color)),
+                            border: Border {
+                                color: border_c,
+                                width: 1.0,
+                                radius: 2.0.into(),
+                            },
+                            ..container::Style::default()
+                        }),
                 );
             }
-            slots.into()
-        };
-        container(
-            column![
-                text(format!("AMS-{n}")).size(12).color(theme::TEXT),
-                body,
-                text(format!(
-                    "Ø {:.2} mm · flow {:.2}",
-                    self.settings.filament_diameter_mm, self.settings.flow_ratio
-                ))
-                .size(11)
-                .color(theme::TEXT_MUTED),
-            ]
-            .spacing(4),
-        )
-        .padding(10)
-        .width(Fill)
-        .style(|_| theme::card())
-        .into()
+            units_row = units_row.push(
+                container(dots)
+                    .padding([3, 5])
+                    .style(|_| theme::chip()),
+            );
+        }
+
+        if let Some(vt) = &self.ams.vt_tray {
+            if !vt.filament_type.is_empty() || !vt.color.is_empty() {
+                let color = crate::monitor::parse_tray_color(&vt.color);
+                let border_c = tok.card_border;
+                units_row = units_row.push(
+                    container(
+                        row![
+                            text("Ext").size(9).color(tok.text_muted),
+                            container(Space::new())
+                                .width(9)
+                                .height(9)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(color)),
+                                    border: Border {
+                                        color: border_c,
+                                        width: 1.0,
+                                        radius: 2.0.into(),
+                                    },
+                                    ..container::Style::default()
+                                }),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([3, 5])
+                    .style(|_| theme::chip()),
+                );
+            }
+        }
+
+        units_row.into()
     }
 
+    #[allow(dead_code)]
     fn preview_filament_chips(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
         let mut chips = row![].spacing(6);
-        for i in 0..4 {
-            let (label, colour) = self
+        for i in 0..self.filament_slots.len().clamp(1, 4) {
+            let colour = self
                 .filament_slots
                 .get(i)
-                .map(|s| (s.name.as_str(), s.colour.as_str()))
-                .unwrap_or(("—", "#2A2A2AFF"));
+                .map(|s| s.colour.as_str())
+                .unwrap_or("#2A2A2AFF");
             let parsed = crate::slot_colour_hex(colour);
             let r = u8::from_str_radix(parsed.get(1..3).unwrap_or("40"), 16).unwrap_or(40);
             let g = u8::from_str_radix(parsed.get(3..5).unwrap_or("40"), 16).unwrap_or(40);
             let b = u8::from_str_radix(parsed.get(5..7).unwrap_or("40"), 16).unwrap_or(40);
+            let border_c = tok.card_border;
             chips = chips.push(
                 container(
                     column![
                         container(text(" ").size(8))
-                            .width(28)
-                            .height(18)
+                            .width(26)
+                            .height(14)
                             .style(move |_| container::Style {
-                                background: Some(iced::Background::Color(iced::Color::from_rgb8(
-                                    r, g, b,
-                                ))),
-                                border: iced::Border {
-                                    color: theme::CARD_BORDER,
+                                background: Some(Background::Color(Color::from_rgb8(r, g, b))),
+                                border: Border {
+                                    color: border_c,
                                     width: 1.0,
                                     radius: 3.0.into(),
                                 },
                                 ..container::Style::default()
                             }),
-                        text(format!("{}", i + 1)).size(10).color(theme::TEXT_MUTED),
+                        text(format!("{}", i + 1)).size(10).color(tok.text_muted),
                     ]
                     .spacing(2),
                 )
-                .padding(4)
+                .padding(3)
                 .style(|_| theme::chip()),
             );
-            let _ = label;
         }
         chips.into()
     }
@@ -348,49 +616,37 @@ impl crate::App {
             })
             .map(|p| p.name.clone())
             .collect();
+        let selected_process = self
+            .process_name
+            .clone()
+            .or_else(|| process_names.first().cloned());
+
         let mut col = column![
-            row![
-                button(text("Global").size(12))
-                    .padding([3, 8])
-                    .style(move |_, status| theme::notebook_tab(
-                        !self.process_objects,
-                        theme::PREPARE,
-                        status
-                    ))
-                    .on_press(Message::ProcessObjects(false)),
-                button(text("Objects").size(12))
-                    .padding([3, 8])
-                    .style(move |_, status| theme::notebook_tab(
-                        self.process_objects,
-                        theme::PREPARE,
-                        status
-                    ))
-                    .on_press(Message::ProcessObjects(true)),
-            ]
-            .spacing(4),
-            text_input("search process", &self.process_search)
+            pick_list(process_names, selected_process, Message::ProcessProfile)
+                .placeholder("Select process preset")
+                .width(Fill)
+                .padding([3, 7])
+                .text_size(12)
+                .style(theme::choice)
+                .menu_style(theme::menu),
+            text_input("Search settings or preset…", &self.process_search)
                 .on_input(Message::ProcessSearch)
+                .padding([3, 7])
+                .size(11)
                 .style(theme::field),
-            pick_list(
-                process_names,
-                self.process_name.clone(),
-                Message::ProcessProfile
-            )
-            .placeholder("process JSON")
-            .padding([3, 8])
-            .text_size(theme::BODY_SIZE)
-            .style(theme::choice)
-            .menu_style(theme::menu),
         ]
-        .spacing(6);
+        .spacing(5);
+
         if full_notebook {
             if self.process_objects {
-                col = col.push(self.object_panel());
+                col = col.push(self.objects_tree_and_overrides());
                 col = col.push(self.transform_panel());
                 col = col.push(self.paint_panel());
             } else {
-                col = col.push(self.process_tabs());
-                col = col.push(self.process_page());
+                if self.process_search.trim().is_empty() {
+                    col = col.push(self.compact_process_tabs());
+                }
+                col = col.push(self.process_global_body());
             }
         } else {
             col = col.push(self.preview_quality());
@@ -398,36 +654,79 @@ impl crate::App {
         col.into()
     }
 
+    fn compact_process_tabs(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
+        let tab = |label: &'static str, t: ProcessTab| -> Element<'_, Message> {
+            let active = self.quality_tab == t;
+            let color = if active { Color::WHITE } else { tok.text_muted };
+            button(
+                text(label)
+                    .size(10)
+                    .color(color)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .width(Fill),
+            )
+            .width(Fill)
+            .padding([3, 2])
+            .style(move |_, status| theme::process_tab(active, status))
+            .on_press(Message::ProcessTab(t))
+            .into()
+        };
+        row![
+            tab("Quality", ProcessTab::Quality),
+            tab("Strength", ProcessTab::Strength),
+            tab("Speed", ProcessTab::Speed),
+            tab("Support", ProcessTab::Support),
+            tab("Others", ProcessTab::Others),
+        ]
+        .spacing(2)
+        .width(Fill)
+        .into()
+    }
+
     fn paint_panel(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
         column![
-            text("Paint").size(theme::TITLE_SIZE).color(theme::TEXT),
-            checkbox(self.paint_blocker)
-                .label("Blocker (else Enforcer)")
-                .on_toggle(Message::PaintBlocker)
+            text("Paint").size(13).color(tok.text),
+            pick_list(
+                ExtPaintMode::ALL.to_vec(),
+                Some(self.prepare_ext.paint_mode),
+                |m| Message::PrepareExt(PrepareExtMsg::SetExtPaintMode(m))
+            )
+            .width(Fill)
+            .padding([3, 6])
+            .text_size(11)
+            .style(theme::choice)
+            .menu_style(theme::menu),
+            checkbox(self.prepare_ext.paint_smart_fill)
+                .label("Smart fill (angle)")
+                .on_toggle(|v| Message::PrepareExt(PrepareExtMsg::SetSmartFill(v)))
                 .style(theme::tick),
             text(format!("Brush {:.1} mm", self.brush_mm))
-                .size(12)
-                .color(theme::TEXT_MUTED),
+                .size(11)
+                .color(tok.text_muted),
             slider(0.5..=12.0, f64::from(self.brush_mm), |v| {
                 Message::BrushRadius(v as f32)
             })
             .step(0.5)
             .style(theme::range),
             row![
-                button(text("Support").size(12))
-                    .padding([3, 8])
+                button(text("Support").size(11))
+                    .padding([3, 6])
                     .style(|_, status| theme::quiet(status))
                     .on_press(Message::PaintSupport),
-                button(text("Seam").size(12))
-                    .padding([3, 8])
+                button(text("Seam").size(11))
+                    .padding([3, 6])
                     .style(|_, status| theme::quiet(status))
                     .on_press(Message::PaintSeam),
-                button(text("Fuzzy").size(12))
-                    .padding([3, 8])
+                button(text("Color").size(11))
+                    .padding([3, 6])
                     .style(|_, status| theme::quiet(status))
-                    .on_press(Message::PaintFuzzy),
-                button(text("Off").size(12))
-                    .padding([3, 8])
+                    .on_press(Message::PrepareExt(PrepareExtMsg::ToggleToolPanel(
+                        PrepareToolPanel::ColorPaint
+                    ))),
+                button(text("Off").size(11))
+                    .padding([3, 6])
                     .style(|_, status| theme::quiet(status))
                     .on_press(Message::PaintClear),
             ]
@@ -437,114 +736,13 @@ impl crate::App {
         .into()
     }
 
-    fn process_page(&self) -> Element<'_, Message> {
-        match self.quality_tab {
-            ProcessTab::Quality => self.quality_page(),
-            ProcessTab::Strength => column![
-                text(format!("Walls {}", self.settings.wall_loops)).size(theme::BODY_SIZE),
-                row![
-                    button("-")
-                        .padding([3, 8])
-                        .style(|_, status| theme::quiet(status))
-                        .on_press(Message::WallLoops(
-                            self.settings.wall_loops.saturating_sub(1).max(1)
-                        )),
-                    button("+")
-                        .padding([3, 8])
-                        .style(|_, status| theme::quiet(status))
-                        .on_press(Message::WallLoops((self.settings.wall_loops + 1).min(10))),
-                ]
-                .spacing(6),
-                text(format!(
-                    "Sparse infill {:.0}%",
-                    self.settings.infill_density * 100.0
-                ))
-                .size(theme::BODY_SIZE),
-                slider(0.0..=1.0, self.settings.infill_density, Message::Infill)
-                    .step(0.01)
-                    .style(theme::range),
-            ]
-            .spacing(6)
-            .into(),
-            ProcessTab::Speed => column![
-                text(format!("Layer {:.2} mm", self.settings.layer_height_mm))
-                    .size(theme::BODY_SIZE),
-                slider(
-                    0.08..=0.32,
-                    self.settings.layer_height_mm,
-                    Message::LayerHeight
-                )
-                .step(0.01)
-                .style(theme::range),
-                text(format!("Nozzle {}°C", self.settings.temperature_c)).size(theme::BODY_SIZE),
-                slider(
-                    180.0..=280.0,
-                    f64::from(self.settings.temperature_c),
-                    Message::NozzleTemp,
-                )
-                .step(1.0)
-                .style(theme::range),
-            ]
-            .spacing(6)
-            .into(),
-            ProcessTab::Support => column![
-                checkbox(self.settings.enable_support)
-                    .label("Supports")
-                    .on_toggle(Message::EnableSupport)
-                    .style(theme::tick),
-                checkbox(self.by_object)
-                    .label("By-object sequence")
-                    .on_toggle(Message::ByObject)
-                    .style(theme::tick),
-            ]
-            .spacing(6)
-            .into(),
-            ProcessTab::Others => column![
-                checkbox(self.scene.realistic)
-                    .label("Realistic preview")
-                    .on_toggle(Message::Realistic)
-                    .style(theme::tick),
-                button(text("Reset camera").size(12))
-                    .padding([3, 8])
-                    .style(|_, status| theme::quiet(status))
-                    .on_press(Message::ResetCamera),
-            ]
-            .spacing(6)
-            .into(),
-        }
-    }
-
-    fn quality_page(&self) -> Element<'_, Message> {
-        column![
-            text(format!(
-                "Sparse infill {:.0}% {}",
-                self.settings.infill_density * 100.0,
-                self.settings.infill_pattern.as_str()
-            ))
-            .size(theme::BODY_SIZE)
-            .color(theme::TEXT),
-            slider(0.0..=1.0, self.settings.infill_density, Message::Infill)
-                .step(0.01)
-                .style(theme::range),
-            text(format!(
-                "Line width {:.2} · outer {:.2} · inner {:.2} · sparse {:.2}",
-                self.settings.line_width_mm,
-                self.settings.outer_wall_line_width_mm,
-                self.settings.inner_wall_line_width_mm,
-                self.settings.sparse_infill_line_width_mm
-            ))
-            .size(12)
-            .color(theme::TEXT_MUTED),
-            self.seam_group(),
-        ]
-        .spacing(6)
-        .into()
-    }
-
     fn preview_quality(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
         column![
-            text("Quality").size(theme::TITLE_SIZE).color(theme::TEXT),
-            text(format!("Layer {:.2} mm", self.settings.layer_height_mm)).size(theme::BODY_SIZE),
+            text("Quality").size(13).color(tok.text),
+            text(format!("Layer {:.2} mm", self.settings.layer_height_mm))
+                .size(12)
+                .color(tok.text),
             slider(
                 0.08..=0.32,
                 self.settings.layer_height_mm,
@@ -556,7 +754,8 @@ impl crate::App {
                 "First layer {:.2} mm",
                 self.settings.first_layer_height_mm
             ))
-            .size(theme::BODY_SIZE),
+            .size(12)
+            .color(tok.text),
             slider(
                 0.08..=0.4,
                 self.settings.first_layer_height_mm,
@@ -582,47 +781,10 @@ impl crate::App {
         .into()
     }
 
-    fn seam_group(&self) -> Element<'_, Message> {
-        column![
-            text("Seam").size(theme::TITLE_SIZE).color(theme::TEXT),
-            self.seam_pick(),
-            checkbox(self.settings.seam_placement_away_from_overhangs)
-                .label("Staggered inner seams")
-                .on_toggle(Message::SeamAway)
-                .style(theme::tick),
-            checkbox(self.settings.seam_slope_conditional)
-                .label("Apply scarf around sharp corners")
-                .on_toggle(Message::ScarfConditional)
-                .style(theme::tick),
-            text(format!(
-                "Scarf angle ≥ {}°",
-                self.settings.scarf_angle_threshold_deg
-            ))
-            .size(12)
-            .color(theme::TEXT_MUTED),
-            checkbox(self.settings.seam_slope_entire_loop)
-                .label("Scarf around entire wall")
-                .on_toggle(Message::ScarfEntireLoop)
-                .style(theme::tick),
-            text(format!("Scarf steps {}", self.settings.seam_slope_steps))
-                .size(12)
-                .color(theme::TEXT_MUTED),
-            checkbox(self.settings.seam_slope_inner_walls)
-                .label("Scarf on inner walls")
-                .on_toggle(Message::ScarfInnerWalls)
-                .style(theme::tick),
-            checkbox(self.settings.override_filament_scarf_seam_setting)
-                .label("Override filament scarf settings")
-                .on_toggle(Message::OverrideScarf)
-                .style(theme::tick),
-        ]
-        .spacing(4)
-        .into()
-    }
-
     fn seam_pick(&self) -> Element<'_, Message> {
+        let tok = theme::tokens();
         column![
-            text("Seam position").size(12).color(theme::TEXT_MUTED),
+            text("Seam position").size(11).color(tok.text_muted),
             pick_list(
                 SEAM_LABELS
                     .iter()
@@ -634,7 +796,7 @@ impl crate::App {
                 }
             )
             .padding([3, 8])
-            .text_size(theme::BODY_SIZE)
+            .text_size(12)
             .style(theme::choice)
             .menu_style(theme::menu),
         ]
