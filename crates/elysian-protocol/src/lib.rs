@@ -2,9 +2,11 @@
 
 mod agora;
 mod agora_ap;
+pub mod bind;
 mod camera;
 mod cloud;
 mod cloud_api;
+pub mod cloud_print;
 mod credentials;
 mod extract;
 mod extract_appcert;
@@ -20,6 +22,7 @@ mod lan_mqtt;
 pub mod mqtt;
 mod oauth;
 mod pack;
+pub mod presets_sync;
 mod rtsps;
 mod session;
 mod signing;
@@ -27,6 +30,7 @@ mod spools;
 mod ssdp;
 mod studio_import;
 mod tls;
+pub mod tunnel6000;
 mod tutk;
 
 use std::time::Duration;
@@ -99,7 +103,11 @@ pub use oauth::{
     login_with_ticket, oauth_callback_url, oauth_login, open_default_browser, persist_login,
     sign_in_url, wait_for_oauth_callback, web_host, OAuthCallback, OAUTH_CALLBACK_PORT,
 };
-pub use pack::{pack_gcode_3mf, sanitize_remote_name};
+pub use pack::{
+    build_model_settings_xml, build_slice_info_xml, generate_fallback_plate_png, pack_config_3mf,
+    pack_gcode_3mf, pack_sliced_3mf, sanitize_remote_name, LayerFilamentList, PackError,
+    PlatePackInput, SliceFilamentInfo, SliceNozzleInfo, SliceObjectInfo, Sliced3mfInput,
+};
 pub use session::{
     FailbackAction, LanPriorityFsm, MqttSession, SessionConfig, SessionEvent, SessionSnapshot,
     TransportMode, DEFAULT_LAN_SILENCE_FAILBACK, DEFAULT_LAN_WATCHDOG_TICK,
@@ -110,9 +118,12 @@ pub use signing::{
     would_sign, SigningError,
 };
 pub use spools::{
-    batch_delete_body, filament_v2_ams_sync_path, filament_v2_batch_path, filament_v2_path,
-    load_spools, parse_cloud_filaments, save_spools, spool_from_cloud_json, spool_to_cloud_json,
-    spools_path, FilamentSpool,
+    batch_delete_body, batch_delete_params_body, filament_v2_ams_sync_path, filament_v2_batch_path,
+    filament_v2_path, filament_v2_slot_mappings_sync_path, filament_v2_soft_match_pending_path,
+    is_valid_tag_uid, load_spools, match_tray_to_spool, parse_cloud_filaments, save_spools,
+    slot_mappings_sync_body, slot_mappings_valid, spool_from_cloud_json, spool_to_cloud_json,
+    spools_path, FilamentQueryParams, FilamentSpool, SlotMappingItem, SlotMappingsSyncParams,
+    SoftMatchPendingResponse,
 };
 pub use ssdp::{
     discover, lan_ip_from_push_status, parse_ssdp, printer_from_headers, DiscoveredPrinter,
@@ -127,10 +138,12 @@ pub use tls::{
     cloud_client_config, discover_printer_ca_pem, lan_client_config, lan_pinned_client_config,
     lan_pinned_client_config_with_ca, parse_pem_certs, peek_peer_cn, peek_peer_leaf, TlsError,
 };
+pub use tunnel6000::{filter_entries_by_storage, infer_storage_from_path};
 pub use tutk::{
     for_each_jpeg as for_each_tutk_jpeg, iotc_masters, is_avc_sample, jpeg_from_av_sample,
-    stream_ttcode_frames, stream_ttcode_jpegs, tutk_region, AvFrameInfo, IotcPeer, TutkRegion,
-    CODEC_H264, CODEC_HEVC, CODEC_MJPEG,
+    stream_ttcode_frames, stream_ttcode_frames_with_readiness, stream_ttcode_jpegs,
+    tutk_download_file, tutk_list_files, tutk_region, tutk_request_media_ability, AvFrameInfo,
+    IotcPeer, TutkReadiness, TutkRegion, CODEC_H264, CODEC_HEVC, CODEC_MJPEG,
 };
 
 #[derive(Debug, Error)]

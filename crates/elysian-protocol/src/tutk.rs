@@ -1,16 +1,50 @@
-//! Cloud liveview after `POST /v1/iot-service/api/user/ttcode`.
+//! Cloud liveview and remote file-browser transport after
+//! `POST /v1/iot-service/api/user/ttcode`.
 //!
-//! TUTK JPEG and Agora minting live here. Agora frames go through `agora` /
-//! `agora_ap` (no `libBambuSource` / `libbambu_networking`).
+//! Includes a clean-room native Rust implementation of ThroughTek's TUTK
+//! IOTC / DTLS 1.2 PSK / framed AV + RS-FEC protocol (no proprietary
+//! `libBambuSource` or `libbambu_networking` dlopen).
+
+pub mod crypto;
+pub mod dtls;
+pub mod fec;
+pub mod iotc;
+pub mod scramble;
+pub mod session;
 
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use elysian_device::Frame;
+use serde_json::Value;
 
-use crate::camera::{jpeg_to_frame, CameraError, JpegStream};
-use crate::cloud_api::{CameraCreds, CameraProto, CloudApi};
+use crate::camera::{CameraError, JpegStream};
+use crate::cloud_api::{md5_hex, CameraCreds, CameraProto, CloudApi};
 use crate::oauth::percent_encode_query;
+use crate::tunnel6000::{
+    build_file_download_req, build_list_info_req, build_media_ability_req,
+    build_mem_download_param, filter_entries_by_storage, parse_list_info_reply,
+    parse_media_ability_reply, reply_has_mem_dl_param, wire_cmdtype, wire_result, wire_sequence,
+    wrap_ctrl_json, wrap_ctrl_json_with_binary, DownloadOutcome, FileEntry, MediaAbility,
+    CMD_FILE_DOWNLOAD, CMD_LIST_INFO, CMD_REQUEST_MEDIA_ABILITY, PRINTER_PREVIEW_MEM_PATH,
+    RESULT_CONTINUE, RESULT_OK,
+};
+
+#[allow(unused_imports)]
+pub use crypto::derive_psk;
+#[allow(unused_imports)]
+pub use iotc::{IotcConn, IotcPath};
+#[allow(unused_imports)]
+pub use scramble::{descramble_rx, reverse_trans_code_partial, trans_code_partial};
+#[allow(unused_imports)]
+pub use session::{
+    build_av_login, build_ioctrl_body, build_ioctrl_packets, parse_tutk_server_ready,
+    stream_tutk_frames, stream_tutk_jpegs, wait_for_tutk_ready, FecReceiver, FrameQueue,
+    SliceHeader, TutkCtrlReply, TutkFrame, TutkMode, TutkReadiness, TutkSession, TutkSessionParams,
+    TutkVideoDecoder, IO_TYPE_CTRL, IO_TYPE_IPCAM_START, IO_TYPE_IPCAM_STOP,
+};
 
 /// TUTK `MEDIA_CODEC_VIDEO_H264` (`0x4E`).
 pub const CODEC_H264: u16 = 0x4E;
@@ -137,9 +171,8 @@ fn ttcode_error_with_firmware(err: &impl std::fmt::Display, _firmware: Option<&s
     }
 }
 
-/// `POST .../ttcode` then TUTK MJPEG (or Agora error). Token refresh on 401.
-/// When IOTC reports a reachable IPv4 and `lan_code` is set, frames come from
-/// the existing JPEG :6000 client (same as LAN Play).
+/// `POST .../ttcode` then native TUTK JPEG stream (or LAN `:6000` fallback if
+/// `lan_code` is provided and native TUTK fails on a legacy MJPEG printer).
 pub fn stream_ttcode_jpegs(
     api: &mut CloudApi,
     serial: &str,
@@ -157,13 +190,28 @@ pub fn stream_ttcode_jpegs(
     for_each_jpeg(&creds, lan_code, on_jpeg)
 }
 
-/// Mint `get_camera_url` then yield RGBA frames (Agora encoded observer or TUTK JPEG).
+/// Mint `get_camera_url` then yield RGBA frames via native TUTK (H.264 via
+/// `openh264` or MJPEG) or Agora.
 pub fn stream_ttcode_frames(
     api: &mut CloudApi,
     serial: &str,
     lan_code: &str,
     firmware: Option<&str>,
-    mut on_frame: impl FnMut(Frame) -> bool,
+    on_frame: impl FnMut(Frame) -> bool,
+) -> Result<(), CameraError> {
+    stream_ttcode_frames_with_readiness(api, serial, lan_code, firmware, None, None, on_frame)
+}
+
+/// Mint `get_camera_url`, optionally wait for `liveview.prepare` / `tutk_server`
+/// readiness via `readiness_hook`, then yield decoded RGBA frames.
+pub fn stream_ttcode_frames_with_readiness(
+    api: &mut CloudApi,
+    serial: &str,
+    _lan_code: &str,
+    firmware: Option<&str>,
+    lan_hint: Option<Ipv4Addr>,
+    readiness_hook: Option<&mut dyn FnMut() -> TutkReadiness>,
+    on_frame: impl FnMut(Frame) -> bool,
 ) -> Result<(), CameraError> {
     if serial.is_empty() {
         return Err(CameraError::Message(
@@ -187,10 +235,19 @@ pub fn stream_ttcode_frames(
     match creds.proto {
         CameraProto::Agora => crate::agora::stream_agora_frames(&creds, on_frame),
         CameraProto::Tutk => {
-            tutk_recv_jpegs(&creds, lan_code, &mut |jpeg| match jpeg_to_frame(jpeg) {
-                Ok(frame) => on_frame(frame),
-                Err(_) => true,
-            })
+            if let Some(hook) = readiness_hook {
+                let status = wait_for_tutk_ready(
+                    Duration::from_secs(5),
+                    Duration::from_millis(100),
+                    hook,
+                );
+                tracing::debug!(
+                    target: "elysian_protocol::tutk",
+                    readiness = ?status,
+                    "TUTK readiness wait complete"
+                );
+            }
+            stream_tutk_frames(&creds, lan_hint, on_frame)
         }
     }
 }
@@ -220,22 +277,24 @@ fn tutk_recv_jpegs(
             "TUTK authkey/passwd missing from ttcode".into(),
         ));
     }
-    let peer = iotc_locate(&creds.uid, &creds.authkey, &creds.region)?;
-    if !lan_code.is_empty() {
-        match JpegStream::connect(&peer.ip.to_string(), lan_code) {
-            Ok(mut stream) => loop {
-                let jpeg = stream.next_jpeg()?;
-                if !on_jpeg(&jpeg) {
-                    return Ok(());
+    match stream_tutk_jpegs(creds, None, on_jpeg) {
+        Ok(()) => Ok(()),
+        Err(tutk_err) => {
+            if !lan_code.is_empty() && !tutk_err.to_string().contains("H.264") {
+                if let Ok(peer) = iotc_locate(&creds.uid, &creds.authkey, &creds.region) {
+                    if let Ok(mut stream) = JpegStream::connect(&peer.ip.to_string(), lan_code) {
+                        loop {
+                            let jpeg = stream.next_jpeg()?;
+                            if !on_jpeg(&jpeg) {
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
-            },
-            Err(_) => {}
+            }
+            Err(tutk_err)
         }
     }
-    Err(CameraError::Message(format!(
-        "TUTK IOTC peer {} (uid {}, region {}). JPEG :6000 needs a LAN access code; AV recv (avClientStartEx) is not on this datagram yet",
-        peer, creds.uid, creds.region
-    )))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +420,232 @@ pub fn append_device_query(mut url: String, serial: &str) -> String {
     url
 }
 
+// ============================================================================
+// Off-LAN Remote File Browser over TUTK IOCtrl 0x3001 (reusing :6000 CTRL JSON)
+// ============================================================================
+
+fn connect_tutk_ctrl_ready(
+    creds: &CameraCreds,
+    lan_hint: Option<Ipv4Addr>,
+    deadline: Instant,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<TutkSession, CameraError> {
+    if creds.proto != CameraProto::Tutk {
+        return Err(CameraError::Message(
+            "remote file browser over TUTK requires TUTK camera credentials".into(),
+        ));
+    }
+    let params = TutkSessionParams::from_creds(creds, lan_hint)?;
+    let mut sess = TutkSession::connect(params, TutkMode::Ctrl, cancelled)?;
+    while !sess.is_ready()
+        && Instant::now() < deadline
+        && !cancelled.load(Ordering::Relaxed)
+    {
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        if step.is_zero() {
+            break;
+        }
+        let _ = sess.next_frame(step, cancelled)?;
+    }
+    if !sess.is_ready() {
+        return Err(CameraError::Message(
+            "TUTK ctrl session did not become ready before timeout".into(),
+        ));
+    }
+    Ok(sess)
+}
+
+fn parse_tutk_ctrl_json(reply: &TutkCtrlReply) -> Option<Value> {
+    if reply.json.contains("4294967295") {
+        return None;
+    }
+    serde_json::from_str::<Value>(&reply.json).ok()
+}
+
+fn recv_tutk_ctrl_matching(
+    sess: &mut TutkSession,
+    want_cmdtype: u32,
+    want_seq: u32,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(Value, Vec<u8>), CameraError> {
+    while Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        let Some(frame) = sess.next_frame(remain, cancelled)? else {
+            continue;
+        };
+        let reply = match TutkCtrlReply::parse(&frame.data) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let Some(v) = parse_tutk_ctrl_json(&reply) else {
+            continue;
+        };
+        if wire_cmdtype(&v) == Some(want_cmdtype)
+            && (want_seq == 0 || wire_sequence(&v) == Some(want_seq))
+        {
+            return Ok((v, reply.binary));
+        }
+    }
+    Err(CameraError::Message(format!(
+        "TUTK ctrl reply timed out waiting for cmdtype={want_cmdtype} seq={want_seq}"
+    )))
+}
+
+#[derive(Default)]
+struct TutkDownloadAccum {
+    data: Vec<u8>,
+}
+
+enum DownloadStep {
+    Continue,
+    Complete(DownloadOutcome),
+}
+
+impl TutkDownloadAccum {
+    fn feed(&mut self, reply: &Value, chunk: &[u8]) -> Result<DownloadStep, CameraError> {
+        let rc = wire_result(reply);
+        if reply_has_mem_dl_param(reply) {
+            if let Ok(param_v) = serde_json::from_slice::<Value>(chunk) {
+                let param_rc = param_v.get("result").and_then(Value::as_i64).unwrap_or(0);
+                if param_rc != 0 {
+                    return Err(CameraError::Message(format!(
+                        "TUTK FILE_DOWNLOAD mem_dl_param rejected (result={param_rc})"
+                    )));
+                }
+            }
+        } else if !chunk.is_empty() {
+            self.data.extend_from_slice(chunk);
+        }
+
+        if rc == RESULT_CONTINUE {
+            return Ok(DownloadStep::Continue);
+        }
+        if rc == RESULT_OK {
+            if let Some(expect_total) = reply.pointer("/reply/total").and_then(Value::as_u64) {
+                if self.data.len() as u64 != expect_total {
+                    return Err(CameraError::Message(format!(
+                        "TUTK download size mismatch: got {} want {}",
+                        self.data.len(),
+                        expect_total
+                    )));
+                }
+            }
+            let got_md5 = md5_hex(&self.data);
+            if let Some(expect_md5) = reply
+                .pointer("/reply/file_md5")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if !got_md5.eq_ignore_ascii_case(expect_md5) {
+                    return Err(CameraError::Message(format!(
+                        "TUTK download md5 mismatch: got {got_md5} want {expect_md5}"
+                    )));
+                }
+            }
+            let reply_json = reply.get("reply").cloned().unwrap_or_else(|| reply.clone());
+            return Ok(DownloadStep::Complete(DownloadOutcome {
+                data: std::mem::take(&mut self.data),
+                md5_lower: got_md5,
+                wire_result: rc,
+                reply_json,
+            }));
+        }
+        Err(CameraError::Message(format!(
+            "TUTK FILE_DOWNLOAD refused by printer (result={rc})"
+        )))
+    }
+}
+
+/// Query printer storage capabilities (`REQUEST_MEDIA_ABILITY`, `cmdtype=7`)
+/// over an off-LAN TUTK `IO_TYPE_CTRL` (`0x3001`) session.
+pub fn tutk_request_media_ability(
+    creds: &CameraCreds,
+    lan_hint: Option<Ipv4Addr>,
+    timeout: Duration,
+) -> Result<MediaAbility, CameraError> {
+    let deadline = Instant::now() + timeout;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut sess = connect_tutk_ctrl_ready(creds, lan_hint, deadline, &cancelled)?;
+    let seq = 1u32;
+    let payload = wrap_ctrl_json(&build_media_ability_req(seq, 3));
+    sess.send_ctrl(&payload)?;
+    let (reply, _) =
+        recv_tutk_ctrl_matching(&mut sess, CMD_REQUEST_MEDIA_ABILITY, seq, deadline, &cancelled)?;
+    parse_media_ability_reply(&reply).map_err(|e| CameraError::Message(e.to_string()))
+}
+
+/// List printer models / timelapses / videos (`LIST_INFO`, `cmdtype=1`) over
+/// an off-LAN TUTK `IO_TYPE_CTRL` (`0x3001`) session.
+pub fn tutk_list_files(
+    creds: &CameraCreds,
+    lan_hint: Option<Ipv4Addr>,
+    file_type: &str,
+    storage: &str,
+    timeout: Duration,
+) -> Result<Vec<FileEntry>, CameraError> {
+    let deadline = Instant::now() + timeout;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut sess = connect_tutk_ctrl_ready(creds, lan_hint, deadline, &cancelled)?;
+    let seq = 1u32;
+    let payload = wrap_ctrl_json(&build_list_info_req(seq, file_type, storage));
+    sess.send_ctrl(&payload)?;
+    let (reply, _) =
+        recv_tutk_ctrl_matching(&mut sess, CMD_LIST_INFO, seq, deadline, &cancelled)?;
+    let entries =
+        parse_list_info_reply(&reply, storage).map_err(|e| CameraError::Message(e.to_string()))?;
+    Ok(filter_entries_by_storage(entries, storage))
+}
+
+/// Download a printer file or `mem:/26` bed preview JPEG (`FILE_DOWNLOAD`, `cmdtype=4`)
+/// over an off-LAN TUTK `IO_TYPE_CTRL` (`0x3001`) session.
+pub fn tutk_download_file(
+    creds: &CameraCreds,
+    lan_hint: Option<Ipv4Addr>,
+    path_or_name: &str,
+    timeout: Duration,
+) -> Result<DownloadOutcome, CameraError> {
+    if path_or_name.is_empty() {
+        return Err(CameraError::Message("TUTK download: empty path".into()));
+    }
+    let deadline = Instant::now() + timeout;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut sess = connect_tutk_ctrl_ready(creds, lan_hint, deadline, &cancelled)?;
+    let seq = 1u32;
+    let mem_param = if path_or_name == PRINTER_PREVIEW_MEM_PATH {
+        Some(build_mem_download_param(seq, ""))
+    } else {
+        None
+    };
+    let req = build_file_download_req(
+        seq,
+        path_or_name,
+        0,
+        None,
+        mem_param.as_ref().map(Vec::len),
+    );
+    let payload = match mem_param.as_deref() {
+        Some(p) => wrap_ctrl_json_with_binary(&req, p),
+        None => wrap_ctrl_json(&req),
+    };
+    sess.send_ctrl(&payload)?;
+
+    let mut acc = TutkDownloadAccum::default();
+    loop {
+        let (reply, chunk) =
+            recv_tutk_ctrl_matching(&mut sess, CMD_FILE_DOWNLOAD, seq, deadline, &cancelled)?;
+        match acc.feed(&reply, &chunk)? {
+            DownloadStep::Continue => continue,
+            DownloadStep::Complete(outcome) => return Ok(outcome),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +764,58 @@ mod tests {
         let peer = parse_iotc_locate_reply(&buf).unwrap();
         assert_eq!(peer.ip, Ipv4Addr::new(192, 168, 1, 9));
         assert_eq!(peer.port, 32761);
+    }
+
+    #[test]
+    fn session_params_normalize_uid_and_region() {
+        let creds = CameraCreds {
+            proto: CameraProto::Tutk,
+            uid: "01234567890abcdef012".into(),
+            authkey: "abcd1234".into(),
+            passwd: "pw".into(),
+            region: "North America".into(),
+            ..CameraCreds::default()
+        };
+        let p = TutkSessionParams::from_creds(&creds, None).unwrap();
+        assert_eq!(p.uid, "01234567890ABCDEF012");
+        assert_eq!(p.region, "us");
+        assert_eq!(p.relay_id, "01234567890ABCDEF012");
+    }
+
+    #[test]
+    fn tutk_download_accum_handles_mem_param_and_continue_chunks() {
+        let body = b"\xff\xd8\xff\xe0HELLO_TUTK_JPEG\xff\xd9";
+        let md5 = md5_hex(body);
+        let mut acc = TutkDownloadAccum::default();
+
+        let f1 = serde_json::json!({
+            "cmdtype": CMD_FILE_DOWNLOAD,
+            "sequence": 1,
+            "result": RESULT_CONTINUE,
+            "reply": {"mem_dl_param_size": 12, "total": body.len(), "size": 0}
+        });
+        assert!(matches!(acc.feed(&f1, br#"{"result":0}"#).unwrap(), DownloadStep::Continue));
+
+        let f2 = serde_json::json!({
+            "cmdtype": CMD_FILE_DOWNLOAD,
+            "sequence": 1,
+            "result": RESULT_CONTINUE,
+            "reply": {"offset": 0, "size": 10, "total": body.len()}
+        });
+        assert!(matches!(acc.feed(&f2, &body[..10]).unwrap(), DownloadStep::Continue));
+
+        let f3 = serde_json::json!({
+            "cmdtype": CMD_FILE_DOWNLOAD,
+            "sequence": 1,
+            "result": RESULT_OK,
+            "reply": {"offset": 10, "size": body.len() - 10, "total": body.len(), "file_md5": md5}
+        });
+        match acc.feed(&f3, &body[10..]).unwrap() {
+            DownloadStep::Complete(out) => {
+                assert_eq!(out.data, body);
+                assert_eq!(out.md5_lower, md5);
+            }
+            DownloadStep::Continue => panic!("expected complete"),
+        }
     }
 }

@@ -45,9 +45,17 @@ pub fn auth_packet(access_code: &str) -> [u8; 80] {
 /// Little-endian payload length in the 16-byte JPEG stream header.
 pub fn jpeg_payload_len(header: &[u8; 16]) -> Result<u32, CameraError> {
     let jpeg_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let word1 = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    // H2/X1/P2S printers run the :6000 file-browser tunnel (not MJPEG) and answer
+    // the 0x3000 JPEG auth packet with a tunnel error code such as 0x0003013f.
+    if jpeg_len == 0x0003_013f || word1 == 0x0003_013f {
+        return Err(CameraError::Message(
+            "port :6000 rejected MJPEG auth with tunnel code 0x0003013f (H2/X1/P2S use RTSPS :322)".into(),
+        ));
+    }
     if !(JPEG_MIN..=JPEG_MAX).contains(&jpeg_len) {
         return Err(CameraError::Message(format!(
-            "implausible JPEG size {jpeg_len} (X1/H2 use RTSPS :322, not this JPEG port)"
+            "implausible JPEG size {jpeg_len} (X1/H2/P2S use RTSPS :322, not this JPEG port)"
         )));
     }
     Ok(jpeg_len)
@@ -150,8 +158,16 @@ pub fn jpeg_to_frame(jpeg: &[u8]) -> Result<Frame, CameraError> {
     })
 }
 
+/// Grab a single decoded chamber RGBA frame, preferring RTSPS `:322` (H2/X1/P2S)
+/// and falling back to A1/P1 JPEG `:6000`.
 pub fn snapshot_frame(host: &str, access_code: &str) -> Result<Frame, CameraError> {
-    jpeg_to_frame(&snapshot_jpeg(host, access_code)?)
+    match capture_chamber(host, access_code)? {
+        ChamberCapture::Frame(frame) => Ok(frame),
+        ChamberCapture::Jpeg(jpeg) => jpeg_to_frame(&jpeg),
+        ChamberCapture::Rtsps { url, options } => Err(CameraError::Message(format!(
+            "RTSPS stream at {url} did not decode to RGBA ({options})"
+        ))),
+    }
 }
 
 /// C++ `rtsps://bblp:<code>@<ip>:322/streaming/live/1`.
@@ -234,22 +250,90 @@ pub enum ChamberCapture {
     Rtsps { url: String, options: String },
 }
 
-/// P1/A1 JPEG :6000, then X1/H2 RTSPS :322 H.264.
+/// Returns `true` when the given printer model name, product code, or serial
+/// prefix uses LAN RTSPS `:322` instead of the A1/P1 MJPEG `:6000` stream.
+///
+/// Defaults to `true` (RTSPS first) for H2/X1/P2S and unknown models so H2C
+/// printers never hit `:6000` (which serves the file-browser tunnel and rejects
+/// MJPEG auth with `0x0003013f`).
+pub fn prefers_rtsps(model_or_serial: &str) -> bool {
+    let s = model_or_serial.trim().to_ascii_uppercase();
+    if s.is_empty() {
+        return true;
+    }
+    // Explicit A1 / P1 models and serial prefixes use MJPEG :6000.
+    let is_mjpeg_model = matches!(
+        s.as_str(),
+        "A1" | "A1 MINI" | "A1M" | "P1P" | "P1S" | "N1" | "N2S" | "C11" | "C12"
+    ) || s.starts_with("BAMBU LAB A1")
+        || s.starts_with("BAMBU LAB P1")
+        || s.starts_with("01S")
+        || s.starts_with("030")
+        || s.starts_with("039");
+    !is_mjpeg_model
+}
+
+/// Capture one chamber image, preferring RTSPS `:322` before A1/P1 JPEG `:6000`
+/// so H2/X1/P2S printers never hit the `:6000` file-browser tunnel.
 pub fn capture_chamber(host: &str, access_code: &str) -> Result<ChamberCapture, CameraError> {
-    match snapshot_jpeg(host, access_code) {
-        Ok(jpeg) => Ok(ChamberCapture::Jpeg(jpeg)),
-        Err(jpeg_err) => match snapshot_rtsps_frame(host, access_code) {
+    capture_chamber_for_model(host, access_code, None)
+}
+
+/// Model-aware chamber capture. Tries RTSPS `:322` first for H2/X1/P2S and
+/// unknown models; tries JPEG `:6000` first only when `model_hint` explicitly
+/// identifies an A1/P1 MJPEG printer.
+pub fn capture_chamber_for_model(
+    host: &str,
+    access_code: &str,
+    model_hint: Option<&str>,
+) -> Result<ChamberCapture, CameraError> {
+    let rtsps_first = model_hint.map_or(true, prefers_rtsps);
+    if rtsps_first {
+        match snapshot_rtsps_frame(host, access_code) {
             Ok(frame) => Ok(ChamberCapture::Frame(frame)),
-            Err(rtsps_err) => match describe_rtsps(host, access_code) {
-                Ok(live) => Ok(ChamberCapture::Rtsps {
-                    url: format!("RTSPS :{LAN_RTSPS_PORT} on {host}"),
-                    options: format!("{rtsps_err}; {}", live.sdp.lines().next().unwrap_or("sdp")),
-                }),
-                Err(_) => Err(CameraError::Message(format!(
-                    "JPEG :{LAN_CAMERA_PORT}: {jpeg_err}; RTSPS :{LAN_RTSPS_PORT}: {rtsps_err}"
-                ))),
+            Err(rtsps_err) => {
+                // If :322 answered RTSP (e.g. HEVC stream), do NOT touch :6000
+                // because H2/X1/P2S run the file-browser tunnel on :6000.
+                let is_rtsps_codec = rtsps_err.to_string().contains("HEVC")
+                    || rtsps_err.to_string().contains("not H.264");
+                if !is_rtsps_codec {
+                    if let Ok(jpeg) = snapshot_jpeg(host, access_code) {
+                        return Ok(ChamberCapture::Jpeg(jpeg));
+                    }
+                }
+                match describe_rtsps(host, access_code) {
+                    Ok(live) => Ok(ChamberCapture::Rtsps {
+                        url: format!("RTSPS :{LAN_RTSPS_PORT} on {host}"),
+                        options: format!(
+                            "{rtsps_err}; {}",
+                            live.sdp.lines().next().unwrap_or("sdp")
+                        ),
+                    }),
+                    Err(_) => Err(CameraError::Message(format!(
+                        "RTSPS :{LAN_RTSPS_PORT}: {rtsps_err}"
+                    ))),
+                }
+            }
+        }
+    } else {
+        match snapshot_jpeg(host, access_code) {
+            Ok(jpeg) => Ok(ChamberCapture::Jpeg(jpeg)),
+            Err(jpeg_err) => match snapshot_rtsps_frame(host, access_code) {
+                Ok(frame) => Ok(ChamberCapture::Frame(frame)),
+                Err(rtsps_err) => match describe_rtsps(host, access_code) {
+                    Ok(live) => Ok(ChamberCapture::Rtsps {
+                        url: format!("RTSPS :{LAN_RTSPS_PORT} on {host}"),
+                        options: format!(
+                            "{rtsps_err}; {}",
+                            live.sdp.lines().next().unwrap_or("sdp")
+                        ),
+                    }),
+                    Err(_) => Err(CameraError::Message(format!(
+                        "JPEG :{LAN_CAMERA_PORT}: {jpeg_err}; RTSPS :{LAN_RTSPS_PORT}: {rtsps_err}"
+                    ))),
+                },
             },
-        },
+        }
     }
 }
 
@@ -325,6 +409,32 @@ mod tests {
         let mut header = [0u8; 16];
         header[0..4].copy_from_slice(&40u32.to_le_bytes());
         assert!(jpeg_payload_len(&header).is_err());
+    }
+
+    #[test]
+    fn jpeg_payload_len_identifies_tunnel_reject_code() {
+        let mut header = [0u8; 16];
+        header[0..4].copy_from_slice(&0x0003_013fu32.to_le_bytes());
+        let err = jpeg_payload_len(&header).unwrap_err().to_string();
+        assert!(err.contains("0x0003013f"));
+        assert!(err.contains("RTSPS :322"));
+    }
+
+    #[test]
+    fn prefers_rtsps_distinguishes_h2_x1_p2s_from_a1_p1() {
+        assert!(prefers_rtsps(""));
+        assert!(prefers_rtsps("H2C"));
+        assert!(prefers_rtsps("O1C2"));
+        assert!(prefers_rtsps("31B00A000000001"));
+        assert!(prefers_rtsps("Bambu Lab H2C 0.4 nozzle"));
+        assert!(prefers_rtsps("X1C"));
+        assert!(prefers_rtsps("P2S"));
+        assert!(!prefers_rtsps("A1"));
+        assert!(!prefers_rtsps("A1 Mini"));
+        assert!(!prefers_rtsps("P1S"));
+        assert!(!prefers_rtsps("P1P"));
+        assert!(!prefers_rtsps("01S00A000000001"));
+        assert!(!prefers_rtsps("03900A000000001"));
     }
 
     #[test]
