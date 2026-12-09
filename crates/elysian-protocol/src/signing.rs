@@ -1,7 +1,12 @@
-//! MQTT print-command signing matching ClusterM/open-bamboo-networking `signing.cpp`.
+//! MQTT command signing & HTTP PoP matching ClusterM/open-bamboo-networking `signing.cpp`.
 //!
-//! Envelope:
-//! `{"header":{"cert_id","payload_len","sign_alg":"RSA_SHA256","sign_string","sign_ver":"v1.0"},"print":{...sorted keys...}}`
+//! MQTT envelope:
+//! `{"header":{"cert_id","payload_len","sign_alg":"RSA_SHA256","sign_string","sign_ver":"v1.0"},"<family>":{...}[,<siblings>]}`
+//! where `<family>` is `"print"`, `"upgrade"`, or `"liveview"` (`"command":"prepare"` only).
+//!
+//! HTTP PoP (`x-bbl-device-security-sign`):
+//! Raw RSA PKCS#1 v1.5 private-key signature (no hash / no DigestInfo) over the
+//! 13-digit Unix millisecond timestamp string.
 
 use base64::Engine;
 use rsa::pkcs1::DecodeRsaPrivateKey;
@@ -34,15 +39,26 @@ pub fn load_private_key(pem: &str) -> Result<RsaPrivateKey, SigningError> {
         .map_err(|err| SigningError::Rsa(err.to_string()))
 }
 
+/// Format an X.509 ASN.1 serial integer matching OpenSSL `BN_bn2hex` (lowercase,
+/// even length, stripping any ASN.1 positive-integer leading `0x00` sign byte).
+pub(crate) fn format_serial_hex_lower(raw_serial: &[u8]) -> String {
+    let trimmed = match raw_serial.iter().position(|&b| b != 0) {
+        Some(idx) => &raw_serial[idx..],
+        None => &[0u8][..],
+    };
+    let mut out = String::with_capacity(trimmed.len() * 2);
+    for b in trimmed {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 fn cert_serial_and_issuer(cert_pem: &str) -> Result<(String, String), SigningError> {
     let (_, pem) = parse_x509_pem(cert_pem.as_bytes())
         .map_err(|err| SigningError::Message(format!("cert pem: {err}")))?;
     let (_, cert) = parse_x509_certificate(&pem.contents)
         .map_err(|err| SigningError::Message(format!("x509: {err}")))?;
-    let serial = cert.raw_serial().iter().fold(String::new(), |mut acc, b| {
-        acc.push_str(&format!("{b:02x}"));
-        acc
-    });
+    let serial = format_serial_hex_lower(cert.raw_serial());
     Ok((serial, rfc2253_name(cert.issuer())))
 }
 
@@ -58,10 +74,21 @@ pub fn http_app_certification_id(cert_pem: &str) -> Result<String, SigningError>
     Ok(format!("{issuer}:{serial}"))
 }
 
-/// `x-bbl-device-security-sign` = Base64 RSA-SHA256 PKCS#1 v1.5 of utf-8 unix millis.
+/// Raw RSA PKCS#1 v1.5 private-key signature over `data` (NO hash, NO DigestInfo):
+/// block format `00 01 FF..FF 00 || data`, Base64-encoded.
+/// Matches OBN `rsa_pkcs1_sign_raw_b64` (`EVP_PKEY_sign` + `RSA_PKCS1_PADDING`).
+pub fn rsa_pkcs1_sign_raw_b64(key: &RsaPrivateKey, data: &[u8]) -> Result<String, SigningError> {
+    let sig = key
+        .sign(rsa::Pkcs1v15Sign::new_unprefixed(), data)
+        .map_err(|err| SigningError::Rsa(err.to_string()))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(sig))
+}
+
+/// `x-bbl-device-security-sign` = Base64 raw RSA PKCS#1 v1.5 signature (no hash)
+/// of the 13-digit UTF-8 Unix millisecond timestamp string.
 pub fn http_device_security_sign(key_pem: &str, unix_ms: u64) -> Result<String, SigningError> {
     let key = load_private_key(key_pem)?;
-    rsa_sha256_sign_b64(&key, unix_ms.to_string().as_bytes())
+    rsa_pkcs1_sign_raw_b64(&key, unix_ms.to_string().as_bytes())
 }
 
 /// Plugin HTTP command-security headers when slicer cert/key are present.
@@ -86,25 +113,31 @@ pub fn http_security_headers(
     ])
 }
 
+/// RFC 2253 / OpenSSL `XN_FLAG_RFC2253` Distinguished Name serialization:
+/// reverses the DER RDN sequence and escapes RFC 2253 special characters.
 fn rfc2253_name(name: &x509_parser::x509::X509Name<'_>) -> String {
-    // OpenSSL XN_FLAG_RFC2253: most-significant RDN last (C=..,O=..,CN=..).
-    name.iter_rdn()
+    let rdns: Vec<_> = name.iter_rdn().collect();
+    rdns.into_iter()
+        .rev()
         .map(|rdn| {
             rdn.iter()
                 .map(|attr| {
-                    let oid = attr.attr_type();
-                    let tag = match oid.to_id_string().as_str() {
+                    let oid = attr.attr_type().to_id_string();
+                    let tag = match oid.as_str() {
                         "2.5.4.3" => "CN",
                         "2.5.4.6" => "C",
                         "2.5.4.10" => "O",
                         "2.5.4.11" => "OU",
                         "2.5.4.7" => "L",
                         "2.5.4.8" => "ST",
-                        _ => "OID",
+                        "2.5.4.9" => "STREET",
+                        "0.9.2342.19200300.100.1.25" => "DC",
+                        "0.9.2342.19200300.100.1.1" => "UID",
+                        _ => oid.as_str(),
                     };
                     let val = attr
                         .as_str()
-                        .map(ToString::to_string)
+                        .map(rfc2253_escape)
                         .unwrap_or_else(|_| String::new());
                     format!("{tag}={val}")
                 })
@@ -113,6 +146,21 @@ fn rfc2253_name(name: &x509_parser::x509::X509Name<'_>) -> String {
         })
         .collect::<Vec<_>>()
         .join(",")
+}
+
+fn rfc2253_escape(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    let chars: Vec<char> = val.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let is_leading_special = i == 0 && (c == ' ' || c == '#');
+        let is_trailing_space = i + 1 == chars.len() && c == ' ';
+        let is_special = matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';');
+        if is_leading_special || is_trailing_space || is_special {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub fn rsa_sha256_sign_b64(key: &RsaPrivateKey, data: &[u8]) -> Result<String, SigningError> {
@@ -172,34 +220,92 @@ pub fn encrypt_field(pub_key: &RsaPublicKey, plaintext: &[u8]) -> Result<String,
     Ok(base64::engine::general_purpose::STANDARD.encode(out))
 }
 
-/// Sign a `{"print":...}` payload. Other JSON is returned unchanged.
+/// Returns the privileged family key to sign under (`"print"`, `"upgrade"`, or
+/// `"liveview"` for `"command":"prepare"` only). Matches OBN `signable_root_key`.
+fn signable_root_key_from_value(root: &Map<String, Value>) -> Option<&'static str> {
+    if root.get("print").is_some_and(Value::is_object) {
+        return Some("print");
+    }
+    if root.get("upgrade").is_some_and(Value::is_object) {
+        return Some("upgrade");
+    }
+    if let Some(lv) = root.get("liveview").and_then(Value::as_object) {
+        if lv.get("command").and_then(Value::as_str) == Some("prepare") {
+            return Some("liveview");
+        }
+    }
+    None
+}
+
+/// True when `payload_json` belongs to a privileged MQTT family (`print`, `upgrade`,
+/// or `liveview.prepare`) that requires signing on secured firmware.
+pub fn is_signable_payload(payload_json: &str) -> bool {
+    serde_json::from_str::<Value>(payload_json)
+        .ok()
+        .and_then(|v| v.as_object().and_then(signable_root_key_from_value))
+        .is_some()
+}
+
+/// True when `payload_json` is signable and `creds` holds a signing key.
+pub fn would_sign(payload_json: &str, creds: &SlicerCredentials) -> bool {
+    creds.can_sign() && is_signable_payload(payload_json)
+}
+
+/// Sign a privileged MQTT payload (`print`, `upgrade`, `liveview.prepare`).
+/// Unprivileged payloads (`info`, `pushing`, `system`, `security`, `liveview.stop`) pass through unchanged.
 pub fn maybe_sign(payload_json: &str, creds: &SlicerCredentials) -> Result<String, SigningError> {
     maybe_sign_ex(payload_json, creds, None, false)
 }
 
-/// `secured` is `fun` bit 29 set (Developer Mode **off**). Then `url`/`param` become `*_enc`.
+/// Sign a privileged MQTT payload (`print`, `upgrade`, `liveview.prepare`), encrypting
+/// sensitive fields (`url`→`url_enc`, `param`→`param_enc`, `ttcode`→`ttcode_enc`)
+/// when `secured` (`fun` bit 29 set, Developer Mode **off**) and `device_cert_pem` is available.
+///
+/// Preserves trailing top-level siblings (e.g. `user_id`) in both the signed pre-image
+/// and the emitted wire envelope so `payload_len == signed_bytes == wire_bytes`.
 pub fn maybe_sign_ex(
     payload_json: &str,
     creds: &SlicerCredentials,
     device_cert_pem: Option<&str>,
     secured: bool,
 ) -> Result<String, SigningError> {
-    if !is_print_payload(payload_json) {
+    let Ok(mut root_val) = serde_json::from_str::<Value>(payload_json) else {
         return Ok(payload_json.to_string());
-    }
+    };
+    let Some(root_map) = root_val.as_object_mut() else {
+        return Ok(payload_json.to_string());
+    };
+    let Some(root_key) = signable_root_key_from_value(root_map) else {
+        return Ok(payload_json.to_string());
+    };
     let Some(key_pem) = creds.key_pem.as_deref() else {
         return Ok(payload_json.to_string());
     };
     let key = load_private_key(key_pem)?;
-    let mut root: Value = serde_json::from_str(payload_json)?;
-    let Some(print) = root.get_mut("print") else {
-        return Ok(payload_json.to_string());
-    };
-    if let Some(obj) = print.as_object_mut() {
-        encrypt_print_fields(obj, device_cert_pem, secured)?;
+
+    // Drop any caller-supplied "header" (ours is emitted fresh and excluded from pre-image).
+    root_map.remove("header");
+
+    let mut cmd_val = root_map
+        .remove(root_key)
+        .ok_or_else(|| SigningError::Message("missing signable root object".into()))?;
+    if let Some(obj) = cmd_val.as_object_mut() {
+        encrypt_command_fields(obj, device_cert_pem, secured)?;
     }
-    let print_dump = serde_json::to_string(print)?;
-    let to_sign = format!("{{\"print\":{print_dump}}}");
+
+    let cmd_dump = serde_json::to_string(&cmd_val)?;
+
+    // Preserve any trailing top-level siblings (e.g. "user_id") after the family key.
+    let mut siblings = String::new();
+    for (k, v) in root_map.iter() {
+        siblings.push(',');
+        siblings.push_str(&serde_json::to_string(k)?);
+        siblings.push(':');
+        siblings.push_str(&serde_json::to_string(v)?);
+    }
+
+    let body = format!("{cmd_dump}{siblings}");
+    let to_sign = format!("{{\"{root_key}\":{body}}}");
     let cert_id = creds
         .cert_pem
         .as_deref()
@@ -208,14 +314,23 @@ pub fn maybe_sign_ex(
         .unwrap_or_default();
     let sig = rsa_sha256_sign_b64(&key, to_sign.as_bytes())?;
     Ok(format!(
-        "{{\"header\":{{\"cert_id\":\"{}\",\"payload_len\":{},\"sign_alg\":\"RSA_SHA256\",\"sign_string\":\"{}\",\"sign_ver\":\"v1.0\"}},\"print\":{print_dump}}}",
+        "{{\"header\":{{\"cert_id\":\"{}\",\"payload_len\":{},\"sign_alg\":\"RSA_SHA256\",\"sign_string\":\"{}\",\"sign_ver\":\"v1.0\"}},\"{root_key}\":{body}}}",
         json_escape(&cert_id),
         to_sign.len(),
         json_escape(&sig)
     ))
 }
 
-fn encrypt_print_fields(
+fn encrypted_field_for(command: &str) -> Option<&'static str> {
+    match command {
+        "project_file" => Some("url"),
+        "gcode_line" => Some("param"),
+        "prepare" => Some("ttcode"),
+        _ => None,
+    }
+}
+
+fn encrypt_command_fields(
     obj: &mut Map<String, Value>,
     device_cert_pem: Option<&str>,
     secured: bool,
@@ -223,33 +338,27 @@ fn encrypt_print_fields(
     if !secured {
         return Ok(());
     }
+    let command = obj.get("command").and_then(Value::as_str).unwrap_or("");
+    let Some(field) = encrypted_field_for(command) else {
+        return Ok(());
+    };
+    let enc_key = format!("{field}_enc");
+    if obj.contains_key(&enc_key) {
+        // Idempotent: already encrypted. Ensure cleartext is absent in secured mode.
+        obj.remove(field);
+        return Ok(());
+    }
     let Some(pem) = device_cert_pem else {
         return Ok(());
     };
+    let Some(plain) = obj.get(field).and_then(Value::as_str).map(str::to_string) else {
+        return Ok(());
+    };
     let pub_key = public_key_from_cert_pem(pem)?;
-    let command = obj.get("command").and_then(Value::as_str).unwrap_or("");
-    match command {
-        "gcode_line" => {
-            if let Some(Value::String(param)) = obj.remove("param") {
-                let enc = encrypt_field(&pub_key, param.as_bytes())?;
-                obj.insert("param_enc".into(), Value::String(enc));
-            }
-        }
-        "project_file" => {
-            if let Some(Value::String(url)) = obj.remove("url") {
-                let enc = encrypt_field(&pub_key, url.as_bytes())?;
-                obj.insert("url_enc".into(), Value::String(enc));
-            }
-        }
-        _ => {}
-    }
+    let enc = encrypt_field(&pub_key, plain.as_bytes())?;
+    obj.remove(field);
+    obj.insert(enc_key, Value::String(enc));
     Ok(())
-}
-
-fn is_print_payload(payload: &str) -> bool {
-    let trimmed = payload.trim_start();
-    let rest = trimmed.strip_prefix('{').unwrap_or(trimmed).trim_start();
-    rest.starts_with("\"print\"")
 }
 
 fn json_escape(s: &str) -> String {
@@ -273,13 +382,21 @@ mod tests {
     fn cert_id_matches_openssl_serial_and_issuer() {
         let pem = include_str!("../tests/fixtures/test_slicer_cert.pem");
         let id = slicer_cert_id(pem).unwrap();
-        assert!(
-            id.starts_with("13f91456aea791109e924ace8665c02bdad93045"),
-            "{id}"
+        assert_eq!(
+            id,
+            "13f91456aea791109e924ace8665c02bdad93045C=US,O=Test,CN=bambu-studio-rs-test"
         );
-        assert!(id.contains("CN=bambu-studio-rs-test"), "{id}");
-        assert!(id.contains("O=Test"), "{id}");
-        assert!(id.contains("C=US"), "{id}");
+    }
+
+    #[test]
+    fn serial_hex_strips_asn1_sign_padding() {
+        // High bit set in DER INTEGER: ASN.1 prepends 0x00, OpenSSL BN_bn2hex strips it.
+        assert_eq!(
+            format_serial_hex_lower(&[0x00, 0xa4, 0xe8, 0xfa, 0xaa]),
+            "a4e8faaa"
+        );
+        assert_eq!(format_serial_hex_lower(&[0x00]), "00");
+        assert_eq!(format_serial_hex_lower(&[0x00, 0x01, 0x02]), "0102");
     }
 
     #[test]
@@ -287,10 +404,8 @@ mod tests {
         let pem = include_str!("../tests/fixtures/test_slicer_cert.pem");
         let mqtt = slicer_cert_id(pem).unwrap();
         let http = http_app_certification_id(pem).unwrap();
-        assert!(http.contains(':'), "{http}");
         let serial = "13f91456aea791109e924ace8665c02bdad93045";
-        assert!(http.ends_with(serial), "{http}");
-        assert!(http.contains("CN=bambu-studio-rs-test"), "{http}");
+        assert_eq!(http, format!("C=US,O=Test,CN=bambu-studio-rs-test:{serial}"));
         assert!(!mqtt.contains(':'), "{mqtt}");
         assert!(mqtt.starts_with(serial), "{mqtt}");
         let headers = http_security_headers(&test_creds(), 1_700_000_000_123).unwrap();
@@ -298,6 +413,38 @@ mod tests {
         assert_eq!(headers[0].1, http);
         assert_eq!(headers[1].0, "x-bbl-device-security-sign");
         assert!(headers[1].1.len() > 80);
+    }
+
+    #[test]
+    fn http_device_security_sign_is_raw_pkcs1v15_no_hash() {
+        let key_pem = test_creds().key_pem.unwrap();
+        let key = load_private_key(&key_pem).unwrap();
+        let unix_ms = 1_700_000_000_123u64;
+        let ts = unix_ms.to_string();
+        let b64 = http_device_security_sign(&key_pem, unix_ms).unwrap();
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .unwrap();
+        assert_eq!(sig_bytes.len(), key.size());
+
+        // Recover EM = sig^e mod n and verify exact PKCS#1 v1.5 type-1 raw padding:
+        // 00 01 FF..FF 00 <raw_ts_bytes> (NO SHA-256 DigestInfo!).
+        let m = BigUint::from_bytes_be(&sig_bytes).modpow(key.e(), key.n());
+        let raw_em = m.to_bytes_be();
+        let mut em = vec![0u8; key.size()];
+        let offset = key.size() - raw_em.len();
+        em[offset..].copy_from_slice(&raw_em);
+
+        assert_eq!(em[0], 0x00);
+        assert_eq!(em[1], 0x01);
+        let sep = em[2..].iter().position(|&b| b == 0x00).expect("0x00 sep") + 2;
+        assert!(sep >= 10, "at least 8 bytes of 0xFF padding");
+        assert!(em[2..sep].iter().all(|&b| b == 0xFF));
+        assert_eq!(&em[sep + 1..], ts.as_bytes());
+
+        // Must NOT equal RSA-SHA256 signature of the timestamp.
+        let sha_b64 = rsa_sha256_sign_b64(&key, ts.as_bytes()).unwrap();
+        assert_ne!(b64, sha_b64);
     }
 
     #[test]
@@ -323,6 +470,61 @@ mod tests {
     }
 
     #[test]
+    fn signs_upgrade_and_liveview_prepare_but_not_liveview_stop() {
+        let creds = test_creds();
+        let upg = r#"{"upgrade":{"command":"upgrade_confirm","sequence_id":"20013","src_id":1}}"#;
+        assert!(would_sign(upg, &creds));
+        let signed_upg = maybe_sign(upg, &creds).unwrap();
+        let v: Value = serde_json::from_str(&signed_upg).unwrap();
+        assert_eq!(v["header"]["sign_alg"], "RSA_SHA256");
+        assert_eq!(v["upgrade"]["command"], "upgrade_confirm");
+        let after_hdr = signed_upg.find(",\"upgrade\":").unwrap();
+        let expected_preimage = format!("{{{}", &signed_upg[after_hdr + 1..]);
+        assert_eq!(
+            v["header"]["payload_len"].as_u64().unwrap() as usize,
+            expected_preimage.len()
+        );
+
+        let cert = include_str!("../tests/fixtures/test_slicer_cert.pem");
+        let lv_prep = r#"{"liveview":{"authkey":"abc","command":"prepare","passwd":"123","region":"us","sequence_id":"21143","ttcode":"TOKEN123"}}"#;
+        assert!(would_sign(lv_prep, &creds));
+        let signed_lv = maybe_sign_ex(lv_prep, &creds, Some(cert), true).unwrap();
+        let v: Value = serde_json::from_str(&signed_lv).unwrap();
+        assert_eq!(v["header"]["sign_alg"], "RSA_SHA256");
+        assert!(v["liveview"].get("ttcode").is_none());
+        assert!(v["liveview"]["ttcode_enc"].as_str().unwrap().len() > 80);
+
+        let lv_stop = r#"{"liveview":{"command":"stop","sequence_id":"21144"}}"#;
+        assert!(!would_sign(lv_stop, &creds));
+        assert_eq!(maybe_sign(lv_stop, &creds).unwrap(), lv_stop);
+    }
+
+    #[test]
+    fn trailing_sibling_reconstruction_matches_wire() {
+        let creds = test_creds();
+        let payload =
+            r#"{"user_id":"4242","print":{"command":"pause","param":"","sequence_id":"20001"}}"#;
+        let signed = maybe_sign(payload, &creds).unwrap();
+        let v: Value = serde_json::from_str(&signed).unwrap();
+        assert_eq!(v["user_id"], "4242");
+        assert_eq!(v["print"]["command"], "pause");
+
+        // Reconstruct firmware's pre-image: "{" + everything from `"print"` to the final `}`.
+        let idx = signed.find(",\"print\":").expect("print key after header");
+        let reconstructed = format!("{{{}", &signed[idx + 1..]);
+        assert!(reconstructed.contains("\"user_id\":\"4242\""));
+        assert_eq!(
+            v["header"]["payload_len"].as_u64().unwrap() as usize,
+            reconstructed.len()
+        );
+
+        // Verify RSA-SHA256 signature over the exact reconstructed wire pre-image.
+        let key = load_private_key(creds.key_pem.as_deref().unwrap()).unwrap();
+        let expected_sig = rsa_sha256_sign_b64(&key, reconstructed.as_bytes()).unwrap();
+        assert_eq!(v["header"]["sign_string"].as_str().unwrap(), expected_sig);
+    }
+
+    #[test]
     fn passthrough_without_key() {
         let json = r#"{"print":{"command":"gcode_line","param":"G28"}}"#;
         let out = maybe_sign(json, &SlicerCredentials::default()).unwrap();
@@ -330,10 +532,17 @@ mod tests {
     }
 
     #[test]
-    fn ignores_non_print() {
-        let json = r#"{"info":{"command":"get_version"}}"#;
-        let out = maybe_sign(json, &test_creds()).unwrap();
-        assert_eq!(out, json);
+    fn ignores_unprivileged_families() {
+        for json in [
+            r#"{"info":{"command":"get_version"}}"#,
+            r#"{"pushing":{"command":"pushall","sequence_id":"20001"}}"#,
+            r#"{"system":{"command":"ledctrl","led_node":"chamber_light","led_mode":"on"}}"#,
+            r#"{"security":{"command":"app_cert_install","sequence_id":"20001"}}"#,
+        ] {
+            assert!(!is_signable_payload(json), "{json}");
+            let out = maybe_sign(json, &test_creds()).unwrap();
+            assert_eq!(out, json);
+        }
     }
 
     #[test]

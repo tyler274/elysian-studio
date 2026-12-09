@@ -13,14 +13,15 @@ mod extract_elf;
 mod extract_live;
 mod extract_unpack;
 mod ftps;
-mod hms;
+pub mod hms;
 mod https;
 mod inventory;
 mod lan_mqtt;
-mod mqtt;
+pub mod mqtt;
 mod oauth;
 mod pack;
 mod rtsps;
+mod session;
 mod signing;
 mod spools;
 mod ssdp;
@@ -79,6 +80,11 @@ pub use inventory::{
     save_inventory, spool_tare, weight_from_length, Inventory, InventoryFilament, InventorySpool,
     InventoryVendor,
 };
+pub use lan_mqtt::{
+    is_cloud_broker_host, merge_push_status_json, report_error_code, report_needs_cert_install,
+    report_rejected, tls_config_for_broker, MQTT_ERR_CERT_NOT_INSTALLED, MQTT_ERR_FILE_OR_SEQ,
+    MQTT_ERR_VERIFY_FAILED,
+};
 pub use mqtt::{
     ams_change_filament, ams_filament_drying, app_cert_install, auto_stop_ams_dry, chamber_light,
     chamber_light2, gcode_line, get_version, hms_ignore, hms_resume, hms_stop,
@@ -94,20 +100,33 @@ pub use oauth::{
     sign_in_url, wait_for_oauth_callback, web_host, OAuthCallback, OAUTH_CALLBACK_PORT,
 };
 pub use pack::{pack_gcode_3mf, sanitize_remote_name};
-pub use signing::{encrypt_field, maybe_sign, maybe_sign_ex, slicer_cert_id, SigningError};
+pub use session::{
+    FailbackAction, LanPriorityFsm, MqttSession, SessionConfig, SessionEvent, SessionSnapshot,
+    TransportMode, DEFAULT_LAN_SILENCE_FAILBACK, DEFAULT_LAN_WATCHDOG_TICK,
+};
+pub use signing::{
+    encrypt_field, http_app_certification_id, http_device_security_sign, http_security_headers,
+    is_signable_payload, maybe_sign, maybe_sign_ex, rsa_pkcs1_sign_raw_b64, slicer_cert_id,
+    would_sign, SigningError,
+};
 pub use spools::{
     batch_delete_body, filament_v2_ams_sync_path, filament_v2_batch_path, filament_v2_path,
     load_spools, parse_cloud_filaments, save_spools, spool_from_cloud_json, spool_to_cloud_json,
     spools_path, FilamentSpool,
 };
 pub use ssdp::{
-    discover, parse_ssdp, printer_from_headers, DiscoveredPrinter, SsdpError, SSDP_PORT,
+    discover, lan_ip_from_push_status, parse_ssdp, printer_from_headers, DiscoveredPrinter,
+    SsdpError, SsdpListener, SsdpRegistry, SSDP_PORT,
 };
 pub use studio_import::{
-    default_studio_data_dir, import_studio, load_lan_codes, parse_studio_conf, save_lan_codes,
-    StudioImport, StudioPrinter,
+    auto_import_if_needed, default_studio_data_dir, import_studio, is_dummy_serial, load_lan_codes,
+    parse_studio_conf, parse_studio_slicer_uuid, save_lan_codes, StudioImport, StudioImportSummary,
+    StudioPrinter,
 };
-pub use tls::{peek_peer_cn, peek_peer_leaf, TlsError};
+pub use tls::{
+    cloud_client_config, discover_printer_ca_pem, lan_client_config, lan_pinned_client_config,
+    lan_pinned_client_config_with_ca, parse_pem_certs, peek_peer_cn, peek_peer_leaf, TlsError,
+};
 pub use tutk::{
     for_each_jpeg as for_each_tutk_jpeg, iotc_masters, is_avc_sample, jpeg_from_av_sample,
     stream_ttcode_frames, stream_ttcode_jpegs, tutk_region, AvFrameInfo, IotcPeer, TutkRegion,
@@ -230,6 +249,38 @@ impl LanBackend {
         Some(leaf.pem)
     }
 
+    async fn ensure_app_cert_installed(&self, serial: &str) -> Result<(), DeviceError> {
+        if lan_mqtt::is_app_cert_installed("lan", serial)
+            || !self.credentials.can_install_app_cert()
+        {
+            return Ok(());
+        }
+        let payload = app_cert_install(
+            next_sequence_id(),
+            self.credentials.cert_pem.as_deref().unwrap_or(""),
+            self.credentials.crl_pem.as_deref().unwrap_or(""),
+        );
+        let report = self
+            .publish(&payload, None, false, Duration::from_secs(8))
+            .await?;
+        if let Some(body) = report {
+            if let Some(pem) = parse_printer_cert(&body) {
+                let target = if serial.is_empty() {
+                    self.resolved_serial()
+                } else {
+                    serial.to_string()
+                };
+                if !target.is_empty() {
+                    let _ = save_device_cert(default_config_dir(), &target, &pem);
+                }
+            }
+            if !report_rejected(&body) {
+                lan_mqtt::mark_app_cert_installed("lan", serial);
+            }
+        }
+        Ok(())
+    }
+
     async fn publish(
         &self,
         payload: &str,
@@ -249,6 +300,45 @@ impl LanBackend {
         })
         .await
         .map_err(Self::map_err)
+    }
+
+    async fn publish_checked(
+        &self,
+        payload: &str,
+        secured: bool,
+        wait: Duration,
+    ) -> Result<Option<String>, DeviceError> {
+        let serial = self.resolved_serial();
+        let needs_sign = secured && would_sign(payload, &self.credentials);
+        if needs_sign {
+            self.ensure_app_cert_installed(&serial).await?;
+        }
+        let device_cert = self.device_cert_pem();
+        let mut report = self
+            .publish(payload, device_cert.as_deref(), secured, wait)
+            .await?;
+
+        // Retry once on 84033545 if the printer rebooted and wiped its RAM trust store.
+        if needs_sign
+            && report.as_deref().is_some_and(report_needs_cert_install)
+            && self.credentials.can_install_app_cert()
+        {
+            lan_mqtt::clear_app_cert_installed("lan", &serial);
+            self.ensure_app_cert_installed(&serial).await?;
+            let fresh_cert = self.device_cert_pem();
+            let bumped = session::bump_sequence_id(payload);
+            report = self
+                .publish(&bumped, fresh_cert.as_deref(), secured, wait)
+                .await?;
+        }
+        if let Some(ref body) = report {
+            if report_rejected(body) {
+                return Err(DeviceError::Message(format!(
+                    "printer rejected command: {body}"
+                )));
+            }
+        }
+        Ok(report)
     }
 
     async fn command(&self, payload: String) -> Result<(), DeviceError> {
@@ -271,7 +361,7 @@ impl LanBackend {
         )
         .await
         .map_err(Self::map_err)?;
-        let device_cert = self.device_cert_pem();
+        let secured = !state.developer_mode;
         let last = payloads.len() - 1;
         for (i, payload) in payloads.iter().enumerate() {
             let wait = if i == last {
@@ -279,16 +369,7 @@ impl LanBackend {
             } else {
                 Duration::from_millis(200)
             };
-            let report = self
-                .publish(payload, device_cert.as_deref(), !state.developer_mode, wait)
-                .await?;
-            if let Some(body) = report {
-                if mqtt_report_rejected(&body) {
-                    return Err(DeviceError::Message(format!(
-                        "printer rejected command: {body}"
-                    )));
-                }
-            }
+            self.publish_checked(payload, secured, wait).await?;
         }
         Ok(())
     }
@@ -309,25 +390,14 @@ impl PrinterBackend for LanBackend {
         .await
         .map_err(Self::map_err)?;
         let secured = !state.developer_mode;
+        let serial = if state.serial.is_empty() {
+            self.resolved_serial()
+        } else {
+            state.serial.clone()
+        };
         if secured && self.credentials.can_install_app_cert() {
-            let payload = app_cert_install(
-                next_sequence_id(),
-                self.credentials.cert_pem.as_deref().unwrap_or(""),
-                self.credentials.crl_pem.as_deref().unwrap_or(""),
-            );
-            let report = self
-                .publish(&payload, None, false, Duration::from_secs(8))
-                .await?;
-            if let Some(body) = report {
-                if let Some(pem) = parse_printer_cert(&body) {
-                    let serial = self.resolved_serial();
-                    if !serial.is_empty() {
-                        let _ = save_device_cert(default_config_dir(), &serial, &pem);
-                    }
-                }
-            }
+            self.ensure_app_cert_installed(&serial).await?;
         }
-        let device_cert = self.device_cert_pem();
         let stem = sanitize_remote_name(&job.filename);
         let remote = format!("{stem}.gcode.3mf");
         let archive = pack_gcode_3mf(&job.gcode).map_err(Self::map_err)?;
@@ -347,21 +417,8 @@ impl PrinterBackend for LanBackend {
             &self.ams_mapping,
             self.project_opts,
         );
-        let report = self
-            .publish(
-                &payload,
-                device_cert.as_deref(),
-                secured,
-                Duration::from_secs(8),
-            )
+        self.publish_checked(&payload, secured, Duration::from_secs(8))
             .await?;
-        if let Some(body) = report {
-            if mqtt_report_rejected(&body) {
-                return Err(DeviceError::Message(format!(
-                    "printer rejected print: {body}"
-                )));
-            }
-        }
         Ok(())
     }
 
@@ -520,7 +577,7 @@ impl PrinterBackend for LanBackend {
     }
 }
 
-/// Publish a signed or unsigned MQTT `gcode_line`.
+/// Publish a signed or unsigned MQTT `gcode_line` (auto-installing app cert & retrying `84033545`).
 pub async fn send_gcode_line(
     backend: &LanBackend,
     line: &str,
@@ -533,18 +590,9 @@ pub async fn send_gcode_line(
     )
     .await?;
     let payload = gcode_line(next_sequence_id(), line);
-    let device_cert = backend.device_cert_pem();
-    Ok(lan_mqtt::publish_signed(lan_mqtt::PublishRequest {
-        host: &backend.host,
-        access_code: &backend.access_code,
-        serial: &backend.serial,
-        payload: &payload,
-        creds: &backend.credentials,
-        device_cert_pem: device_cert.as_deref(),
-        secured: !state.developer_mode,
-        wait_report: Duration::from_secs(5),
-    })
-    .await?)
+    Ok(backend
+        .publish_checked(&payload, !state.developer_mode, Duration::from_secs(5))
+        .await?)
 }
 
 pub async fn install_app_cert(backend: &LanBackend) -> Result<Option<String>, ProtocolError> {
@@ -569,12 +617,15 @@ pub async fn install_app_cert(backend: &LanBackend) -> Result<Option<String>, Pr
         wait_report: Duration::from_secs(8),
     })
     .await?;
+    let serial = backend.resolved_serial();
     if let Some(body) = &report {
         if let Some(pem) = parse_printer_cert(body) {
-            let serial = backend.resolved_serial();
             if !serial.is_empty() {
                 save_device_cert(default_config_dir(), &serial, &pem)?;
             }
+        }
+        if !report_rejected(body) && !serial.is_empty() {
+            lan_mqtt::mark_app_cert_installed("lan", &serial);
         }
     }
     Ok(report)
