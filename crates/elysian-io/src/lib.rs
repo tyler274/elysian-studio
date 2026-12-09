@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod bbs;
+mod obj;
+mod svg;
 mod threemf;
 
 use std::fs::File;
@@ -13,10 +15,15 @@ use glam::Vec3;
 use stl_io::{IndexedMesh, Normal, Triangle, Vertex};
 use thiserror::Error;
 
+pub use elysian_model::{decode_bambu_paint_color, encode_bambu_paint_color};
+pub use obj::{load_model_obj, load_obj, load_obj_str};
+pub use svg::{load_model_svg, load_svg, load_svg_str, DEFAULT_SVG_EXTRUDE_MM};
 pub use threemf::{
     load_3mf, load_3mf_bytes, load_3mf_bytes_with_progress, load_3mf_timed, load_3mf_with_progress,
-    read_3mf_thumbnail, read_3mf_thumbnail_bytes, write_3mf, write_3mf_bytes, write_model_3mf,
-    write_model_3mf_bytes, write_model_3mf_bytes_with_thumbnail, LoadStage, LoadTimings,
+    load_project_3mf, load_project_3mf_bytes, load_project_3mf_with_progress, read_3mf_thumbnail,
+    read_3mf_thumbnail_bytes, write_3mf, write_3mf_bytes, write_model_3mf, write_model_3mf_bytes,
+    write_model_3mf_bytes_with_thumbnail, write_project_3mf, write_project_3mf_bytes, LoadStage,
+    LoadTimings, LoadedProject3mf, ProjectFilamentSlot, ProjectMeta3mf,
 };
 
 #[derive(Debug, Error)]
@@ -96,12 +103,23 @@ pub fn load_model_with_progress(
             progress(LoadStage::Flatten);
             Ok(model)
         }
-        "obj" | "svg" | "step" | "stp" => Err(IoError::Message(format!(
-            "unsupported mesh format '.{other}' — import STEP/SVG/OBJ is not available yet (stl|3mf)",
-            other = ext
+        "obj" => {
+            progress(LoadStage::OpenArchive);
+            let model = load_model_obj(path)?;
+            progress(LoadStage::Flatten);
+            Ok(model)
+        }
+        "svg" => {
+            progress(LoadStage::OpenArchive);
+            let model = load_model_svg(path)?;
+            progress(LoadStage::Flatten);
+            Ok(model)
+        }
+        "step" | "stp" => Err(IoError::Message(format!(
+            "unsupported mesh format '.{ext}' — STEP CAD import is not available yet (supported: stl|3mf|obj|svg)"
         ))),
         other => Err(IoError::Message(format!(
-            "unsupported mesh format '.{other}' (stl|3mf)"
+            "unsupported mesh format '.{other}' (supported: stl|3mf|obj|svg)"
         ))),
     }
 }

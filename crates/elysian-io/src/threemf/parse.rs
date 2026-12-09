@@ -32,6 +32,7 @@ pub(super) struct ObjectRec {
 #[derive(Default)]
 pub(super) struct ParsedModel {
     pub unit_factor: f32,
+    pub metadata: BTreeMap<String, String>,
     pub objects: BTreeMap<u32, ObjectRec>,
     pub build: Vec<(u32, Mat4)>,
     pub current_id: Option<u32>,
@@ -40,13 +41,15 @@ pub(super) struct ParsedModel {
 pub(super) fn model_from_parsed(
     root: ParsedModel,
     extras: Vec<(String, ParsedModel)>,
-) -> Result<Model, IoError> {
+) -> Result<(Model, BTreeMap<String, String>), IoError> {
+    let metadata = root.metadata.clone();
     let mut files = BTreeMap::new();
     files.insert(MODEL_PATH.to_string(), root);
     for (path, parsed) in extras {
         files.insert(normalize_model_path(&path), parsed);
     }
-    flatten_files(&files, MODEL_PATH)
+    let model = flatten_files(&files, MODEL_PATH)?;
+    Ok((model, metadata))
 }
 
 pub(super) fn parse_xml_bytes(bytes: &[u8]) -> Result<ParsedModel, IoError> {
@@ -64,12 +67,16 @@ fn parse_reader<R: BufRead>(mut reader: Reader<R>) -> Result<ParsedModel, IoErro
         unit_factor: 1.0,
         ..ParsedModel::default()
     };
+    let mut active_meta_name: Option<String> = None;
 
     loop {
         match reader.read_event_into(&mut buf)? {
-            Event::Start(e) | Event::Empty(e) => {
+            Event::Start(e) => {
                 let local = e.local_name();
                 match local.as_ref() {
+                    b"metadata" if parsed.current_id.is_none() => {
+                        active_meta_name = attr(&e, b"name");
+                    }
                     b"model" => {
                         if let Some(unit) = attr(&e, b"unit") {
                             parsed.unit_factor = unit_factor(&unit);
@@ -160,9 +167,110 @@ fn parse_reader<R: BufRead>(mut reader: Reader<R>) -> Result<ParsedModel, IoErro
                     _ => {}
                 }
             }
+            Event::Empty(e) => {
+                let local = e.local_name();
+                match local.as_ref() {
+                    b"metadata" if parsed.current_id.is_none() => {
+                        if let Some(name) = attr(&e, b"name") {
+                            parsed.metadata.entry(name).or_default();
+                        }
+                    }
+                    b"model" => {
+                        if let Some(unit) = attr(&e, b"unit") {
+                            parsed.unit_factor = unit_factor(&unit);
+                        }
+                    }
+                    b"vertex" => {
+                        let id = parsed
+                            .current_id
+                            .ok_or_else(|| IoError::Message("3MF vertex outside object".into()))?;
+                        let scale = parsed.unit_factor;
+                        let v = Vec3::new(
+                            attr_f32(&e, b"x") * scale,
+                            attr_f32(&e, b"y") * scale,
+                            attr_f32(&e, b"z") * scale,
+                        );
+                        parsed
+                            .objects
+                            .get_mut(&id)
+                            .ok_or_else(|| IoError::Message("3MF vertex object missing".into()))?
+                            .vertices
+                            .push(v);
+                    }
+                    b"triangle" => {
+                        let id = parsed.current_id.ok_or_else(|| {
+                            IoError::Message("3MF triangle outside object".into())
+                        })?;
+                        let tri = [
+                            attr_u32(&e, b"v1"),
+                            attr_u32(&e, b"v2"),
+                            attr_u32(&e, b"v3"),
+                        ];
+                        let rec = parsed.objects.get_mut(&id).ok_or_else(|| {
+                            IoError::Message("3MF triangle object missing".into())
+                        })?;
+                        rec.triangles.push(tri);
+                        let i = rec.triangles.len() - 1;
+                        set_paint(
+                            &mut rec.triangle_support,
+                            i,
+                            attr_paint(&e, b"paint_supports"),
+                        );
+                        set_paint(&mut rec.triangle_seam, i, attr_paint(&e, b"paint_seam"));
+                        set_paint(
+                            &mut rec.triangle_fuzzy_skin,
+                            i,
+                            attr_paint(&e, b"paint_fuzzy_skin"),
+                        );
+                        set_color(&mut rec.triangle_color, i, attr_color(&e, b"paint_color"));
+                    }
+                    b"component" => {
+                        let id = parsed.current_id.ok_or_else(|| {
+                            IoError::Message("3MF component outside object".into())
+                        })?;
+                        let child = attr(&e, b"objectid")
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| {
+                                IoError::Message("3MF component missing objectid".into())
+                            })?;
+                        let xf = parse_transform(attr(&e, b"transform").as_deref().unwrap_or(""));
+                        let path = attr_path(&e).unwrap_or_default();
+                        parsed
+                            .objects
+                            .get_mut(&id)
+                            .ok_or_else(|| IoError::Message("3MF component object missing".into()))?
+                            .components
+                            .push((path, child, xf));
+                    }
+                    b"item" => {
+                        let child = attr(&e, b"objectid")
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| {
+                                IoError::Message("3MF build item missing objectid".into())
+                            })?;
+                        let xf = parse_transform(attr(&e, b"transform").as_deref().unwrap_or(""));
+                        parsed.build.push((child, xf));
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(e) => {
+                if let Some(ref name) = active_meta_name {
+                    if let Ok(text) = e.unescape() {
+                        parsed
+                            .metadata
+                            .entry(name.clone())
+                            .and_modify(|s| s.push_str(&text))
+                            .or_insert_with(|| text.into_owned());
+                    }
+                }
+            }
             Event::End(e) => {
-                if e.local_name().as_ref() == b"object" {
+                let local = e.local_name();
+                if local.as_ref() == b"object" {
                     parsed.current_id = None;
+                } else if local.as_ref() == b"metadata" {
+                    active_meta_name = None;
                 }
             }
             Event::Eof => break,

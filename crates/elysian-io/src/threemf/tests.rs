@@ -893,3 +893,271 @@ fn load_progress_enumerates_zip_parse_flatten_settings() {
     let fractions: Vec<f32> = stages.iter().map(|s| s.fraction()).collect();
     assert!(fractions.windows(2).all(|w| w[1] + 1e-6 >= w[0]));
 }
+
+#[test]
+fn md5_matches_rfc1321_known_answer_vectors() {
+    assert_eq!(
+        super::gcode_md5_hex(b""),
+        "D41D8CD98F00B204E9800998ECF8427E"
+    );
+    assert_eq!(
+        super::gcode_md5_hex(b"abc"),
+        "900150983CD24FB0D6963F7D28E17F72"
+    );
+    assert_eq!(
+        super::gcode_md5_hex(b"message digest"),
+        "F96B697D7CB7938D525A2F31AAF161D0"
+    );
+}
+
+#[test]
+fn write_sliced_3mf_packs_multi_plate_metadata_and_md5() {
+    let mut model = Model::from_mesh("CubeA", TriangleMesh::cube(10.0));
+    model.plates.push(elysian_model::PartPlate {
+        name: "Plate 2".into(),
+        object_indices: vec![],
+        locked: false,
+    });
+    let settings = elysian_config::SliceSettings::bbl_0_20();
+    let plate1 = super::SlicedPlateInfo {
+        plate_index: 1,
+        printer_model_id: "O1C2".into(),
+        nozzle_diameters: vec![0.4, 0.4],
+        prediction_s: 1234,
+        weight_g: 12.34,
+        filament_maps: vec![1, 2],
+        objects: vec![super::SliceObjectInfo {
+            identify_id: 1,
+            name: "CubeA".into(),
+            skipped: false,
+        }],
+        filaments: vec![super::SliceFilamentInfo {
+            id: 1,
+            tray_info_idx: "GFA00".into(),
+            filament_type: "PLA".into(),
+            color: "#FFFFFF".into(),
+            used_m: 4.12,
+            used_g: 12.34,
+            nozzle_diameter: 0.4,
+        }],
+        gcode: "; plate 1\nG1 X10 Y10 E1\n".into(),
+        thumbnail_png: Some(vec![0x89, b'P', b'N', b'G']),
+        ..Default::default()
+    };
+    let plate2 = super::SlicedPlateInfo {
+        plate_index: 2,
+        printer_model_id: "O1C2".into(),
+        prediction_s: 600,
+        weight_g: 5.5,
+        gcode: "; plate 2\nG1 X20 Y20 E2\n".into(),
+        ..Default::default()
+    };
+    let bytes = super::write_sliced_3mf_bytes(Some(&model), Some(&settings), &[plate1.clone(), plate2.clone()])
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+
+    let mut read_entry = |name: &str| {
+        let mut s = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    };
+
+    let slice_info = read_entry("Metadata/slice_info.config");
+    assert!(slice_info.contains("<metadata key=\"printer_model_id\" value=\"O1C2\"/>"));
+    assert!(slice_info.contains("<metadata key=\"prediction\" value=\"1234\"/>"));
+    assert!(slice_info.contains("<metadata key=\"prediction\" value=\"600\"/>"));
+    assert!(slice_info.contains("tray_info_idx=\"GFA00\""));
+    assert!(slice_info.contains("name=\"CubeA\""));
+
+    let p1_gcode = read_entry("Metadata/plate_1.gcode");
+    assert_eq!(p1_gcode, plate1.gcode);
+    let p1_md5 = read_entry("Metadata/plate_1.gcode.md5");
+    assert_eq!(p1_md5, super::gcode_md5_hex(plate1.gcode.as_bytes()));
+
+    let p2_gcode = read_entry("Metadata/plate_2.gcode");
+    assert_eq!(p2_gcode, plate2.gcode);
+    let p2_md5 = read_entry("Metadata/plate_2.gcode.md5");
+    assert_eq!(p2_md5, super::gcode_md5_hex(plate2.gcode.as_bytes()));
+
+    let model_settings = read_entry("Metadata/model_settings.config");
+    assert!(model_settings.contains("Metadata/plate_1.gcode"));
+    assert!(model_settings.contains("Metadata/plate_1.png"));
+    assert!(model_settings.contains("Metadata/plate_2.gcode"));
+
+    let proj = read_entry("Metadata/project_settings.config");
+    assert!(proj.contains("layer_height"));
+
+    let mut png = Vec::new();
+    zip.by_name("Metadata/plate_1.png")
+        .unwrap()
+        .read_to_end(&mut png)
+        .unwrap();
+    assert_eq!(png, vec![0x89, b'P', b'N', b'G']);
+
+    // Also exercise file-writing wrapper cleanly.
+    let tmp = std::env::temp_dir().join(format!(
+        "elysian-io-sliced-test-{}.gcode.3mf",
+        std::process::id()
+    ));
+    super::write_sliced_3mf(&tmp, Some(&model), Some(&settings), &[plate1]).unwrap();
+    assert!(tmp.is_file());
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn lossless_project_3mf_round_trips_transforms_meta_filaments_settings_and_thumbnail() {
+    let mut model = Model::from_mesh("widget", TriangleMesh::cube(20.0));
+    model.objects[0].instances[0] = elysian_model::Instance {
+        offset: Vec3::new(35.0, 22.5, 4.0),
+        rotation_deg: Vec3::new(10.0, -20.0, 45.0),
+        scale: Vec3::new(1.2, 0.9, 1.5),
+    };
+    model.objects[0].volumes[0].triangle_color =
+        vec![crate::encode_bambu_paint_color(3); model.objects[0].volumes[0].mesh.indices.len()];
+    let mut settings = elysian_config::SliceSettings::default();
+    settings.layer_height_mm = 0.16;
+    settings.wall_loops = 4;
+    model.settings = Some(settings);
+
+    let meta = super::ProjectMeta3mf {
+        title: "Elysian Test Bracket".into(),
+        author: "Alex & Co.".into(),
+        description: "Functional mount <v2>".into(),
+        license: "CC BY-SA 4.0".into(),
+        notes: "Print with PETG @ 250C".into(),
+    };
+    let slots = vec![
+        super::ProjectFilamentSlot {
+            id: 1,
+            name: "Bambu PLA Matte".into(),
+            material: "PLA".into(),
+            color: "#FF6A13".into(),
+            ams_unit: Some(0),
+            ams_slot: Some(0),
+            nozzle_temp_c: Some(220.0),
+            bed_temp_c: Some(55.0),
+            flow_ratio: Some(0.98),
+        },
+        super::ProjectFilamentSlot {
+            id: 2,
+            name: "Bambu PETG HF".into(),
+            material: "PETG".into(),
+            color: "#1E88E5".into(),
+            ams_unit: Some(0),
+            ams_slot: Some(1),
+            nozzle_temp_c: Some(245.0),
+            bed_temp_c: Some(70.0),
+            flow_ratio: Some(0.95),
+        },
+    ];
+    let fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    let bytes = super::write_project_3mf_bytes(&model, &meta, &slots, Some(&fake_png)).unwrap();
+
+    // Verify `<item transform="..."/>` was written non-destructively in 3dmodel.model.
+    let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut xml = String::new();
+    zip.by_name(MODEL_PATH)
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    assert!(
+        xml.contains("<item objectid=\"1\" transform=\""),
+        "non-identity instance must serialize as <item transform=...>"
+    );
+
+    let loaded = super::load_project_3mf_bytes(&bytes).unwrap();
+    assert_eq!(loaded.meta, meta);
+    assert_eq!(loaded.filament_slots, slots);
+    assert_eq!(loaded.thumbnail_png.as_deref(), Some(fake_png.as_slice()));
+
+    let loaded_settings = loaded.model.settings.as_ref().expect("project_settings");
+    assert!((loaded_settings.layer_height_mm - 0.16).abs() < 1e-6);
+    assert_eq!(loaded_settings.wall_loops, 4);
+
+    // Instance transform must survive non-destructively (not reset to 0°/100%!).
+    let orig_inst = model.objects[0].instances[0];
+    let back_inst = loaded.model.objects[0].instances[0];
+    assert!((back_inst.offset - orig_inst.offset).length() < 1e-3);
+    assert!((back_inst.rotation_deg - orig_inst.rotation_deg).length() < 1e-2);
+    assert!((back_inst.scale - orig_inst.scale).length() < 1e-3);
+
+    // Local mesh vertices stay at unscaled 20mm cube dimensions.
+    let local_aabb = loaded.model.objects[0].mesh.aabb().unwrap();
+    assert!((local_aabb.size() - Vec3::splat(20.0)).length() < 1e-3);
+
+    // Paint color survives in Bambu bit-packed hex ("0C" -> slot 3).
+    assert_eq!(loaded.model.objects[0].volumes[0].triangle_color[0], "0C");
+    assert_eq!(
+        crate::decode_bambu_paint_color(&loaded.model.objects[0].volumes[0].triangle_color[0]),
+        Some(3)
+    );
+}
+
+#[test]
+fn obj_loader_handles_quads_ngons_vt_vn_and_negative_indices() {
+    let obj = r#"
+# Test Wavefront OBJ
+o box_part
+v 0 0 0
+v 10 0 0
+v 10 10 0
+v 0 10 0
+v 0 0 10
+v 10 0 10
+v 10 10 10
+v 0 10 10
+vt 0 0
+vn 0 0 1
+f 1/1/1 2/1/1 3/1/1 4/1/1
+f 5//1 6//1 7//1 8//1
+f -8 -7 -3 -4
+o cap_ngon
+v 20 0 0
+v 25 0 0
+v 27 4 0
+v 23 8 0
+v 19 4 0
+f 9 10 11 12 13
+"#;
+    let mesh = crate::load_obj_str(obj).unwrap();
+    // 3 quads (6 tris) + 1 pentagon (3 tris) = 9 triangles.
+    assert_eq!(mesh.indices.len(), 9);
+    let aabb = mesh.aabb().unwrap();
+    assert!((aabb.min.x - 0.0).abs() < 1e-4);
+    assert!((aabb.max.x - 27.0).abs() < 1e-4);
+
+    let tmp = std::env::temp_dir().join(format!("elysian-io-test-{}.obj", std::process::id()));
+    std::fs::write(&tmp, obj).unwrap();
+    let model = crate::load_model(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(model.objects.len(), 2);
+    assert_eq!(model.objects[0].name, "box_part");
+    assert_eq!(model.objects[1].name, "cap_ngon");
+}
+
+#[test]
+fn svg_loader_extrudes_rect_circle_and_concave_path() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <rect x="0" y="0" width="20" height="10"/>
+  <circle cx="40" cy="10" r="8"/>
+  <path d="M 60 0 L 80 0 L 80 5 L 65 5 L 65 20 L 60 20 Z"/>
+</svg>"#;
+    let mesh = crate::load_svg_str(svg, 3.5).unwrap();
+    assert!(mesh.indices.len() > 80);
+    assert!(
+        elysian_model::is_mesh_manifold(&mesh),
+        "extruded SVG prisms must be closed manifold"
+    );
+    assert!(elysian_model::mesh_signed_volume(&mesh) > 500.0);
+    let aabb = mesh.aabb().unwrap();
+    assert!((aabb.min.z - 0.0).abs() < 1e-4);
+    assert!((aabb.max.z - 3.5).abs() < 1e-4);
+
+    let tmp = std::env::temp_dir().join(format!("elysian-io-test-{}.svg", std::process::id()));
+    std::fs::write(&tmp, svg).unwrap();
+    let model = crate::load_model(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(model.objects.len(), 1);
+    assert!((model.objects[0].mesh.aabb().unwrap().size().z - crate::DEFAULT_SVG_EXTRUDE_MM).abs() < 1e-4);
+}

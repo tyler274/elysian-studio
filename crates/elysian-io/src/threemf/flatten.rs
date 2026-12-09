@@ -45,7 +45,9 @@ pub(super) fn flatten_files(
     for (id, xf) in roots {
         let instance_id = *instance_n.entry(id).and_modify(|n| *n += 1).or_insert(0);
         let mut leaves = Vec::new();
-        flatten_object(files, root, id, xf, 0, &mut leaves)?;
+        // Flatten object geometry in local object space so build `<item transform>`
+        // can be preserved non-destructively on `ModelObject::instances`.
+        flatten_object(files, root, id, Mat4::IDENTITY, 0, &mut leaves)?;
         let volumes: Vec<ModelVolume> = leaves
             .into_iter()
             .filter(|leaf| !leaf.mesh.indices.is_empty())
@@ -76,6 +78,22 @@ pub(super) fn flatten_files(
             instance_id,
         };
         obj.rebuild_printable_mesh();
+        if !xf.abs_diff_eq(Mat4::IDENTITY, 1e-6) {
+            let pivot = obj
+                .mesh
+                .aabb()
+                .map(|a| (a.min + a.max) * 0.5)
+                .unwrap_or(glam::Vec3::ZERO);
+            if let Some(inst) = Instance::from_matrix_around_pivot(xf, pivot) {
+                obj.instances = vec![inst];
+            } else {
+                // Non-orthogonal shear fallback: bake transform directly into leaf meshes.
+                for vol in &mut obj.volumes {
+                    vol.mesh.transform(xf);
+                }
+                obj.rebuild_printable_mesh();
+            }
+        }
         objects.push(obj);
     }
     if objects.is_empty() {

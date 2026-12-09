@@ -1265,6 +1265,13 @@ pub fn project_settings_json(settings: &SliceSettings) -> Result<String, ConfigE
             settings.machine_start_gcode.clone(),
         );
     }
+    if !settings.change_filament_gcode.is_empty() {
+        insert(
+            &mut map,
+            "change_filament_gcode",
+            settings.change_filament_gcode.clone(),
+        );
+    }
     if !settings.filament_start_gcode.is_empty() {
         insert(
             &mut map,

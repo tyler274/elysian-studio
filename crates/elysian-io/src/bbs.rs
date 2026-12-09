@@ -223,14 +223,299 @@ pub fn write(model: &Model, object_ids: &[u32], volume_ids: &[Vec<u32>]) -> Stri
             if id == 0 {
                 continue;
             }
+            let inst_count = model
+                .objects
+                .get(oi)
+                .map(|o| o.instances.len().max(1))
+                .unwrap_or(1);
+            for iid in 0..inst_count {
+                out.push_str(&format!(
+                    "    <model_instance>\n      <metadata key=\"object_id\" value=\"{id}\"/>\n      <metadata key=\"instance_id\" value=\"{iid}\"/>\n    </model_instance>\n"
+                ));
+            }
+        }
+        out.push_str("  </plate>\n");
+    }
+    out.push_str("</config>\n");
+    out
+}
+
+/// Per-filament usage entry in `Metadata/slice_info.config`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliceFilamentInfo {
+    /// 1-based filament index.
+    pub id: u32,
+    pub tray_info_idx: String,
+    pub filament_type: String,
+    pub color: String,
+    pub used_m: f64,
+    pub used_g: f64,
+    pub nozzle_diameter: f64,
+}
+
+/// Per-object entry in `Metadata/slice_info.config`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceObjectInfo {
+    pub identify_id: u32,
+    pub name: String,
+    pub skipped: bool,
+}
+
+/// Metadata and G-code payload for one sliced plate in a `.gcode.3mf` archive.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlicedPlateInfo {
+    /// 1-based plate index (`1` -> `Metadata/plate_1.gcode`).
+    pub plate_index: usize,
+    pub printer_model_id: String,
+    pub nozzle_diameters: Vec<f64>,
+    pub timelapse_type: i32,
+    pub prediction_s: u64,
+    pub weight_g: f64,
+    pub support_used: bool,
+    pub outside: bool,
+    pub label_object_enabled: bool,
+    pub filament_maps: Vec<i32>,
+    pub objects: Vec<SliceObjectInfo>,
+    pub filaments: Vec<SliceFilamentInfo>,
+    pub gcode: String,
+    pub thumbnail_png: Option<Vec<u8>>,
+}
+
+impl Default for SlicedPlateInfo {
+    fn default() -> Self {
+        Self {
+            plate_index: 1,
+            printer_model_id: String::new(),
+            nozzle_diameters: vec![0.4],
+            timelapse_type: 0,
+            prediction_s: 0,
+            weight_g: 0.0,
+            support_used: false,
+            outside: false,
+            label_object_enabled: true,
+            filament_maps: vec![1],
+            objects: Vec::new(),
+            filaments: Vec::new(),
+            gcode: String::new(),
+            thumbnail_png: None,
+        }
+    }
+}
+
+/// Serialize `Metadata/slice_info.config` matching Bambu Studio's XML schema.
+#[allow(dead_code)]
+pub fn write_slice_info_config(plates: &[SlicedPlateInfo]) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <config>\n\
+           <header>\n\
+             <header_item key=\"X-BBL-Client-Type\" value=\"slicer\"/>\n\
+             <header_item key=\"X-BBL-Client-Version\" value=\"02.09.02.99\"/>\n\
+           </header>\n",
+    );
+    for plate in plates {
+        let idx = plate.plate_index.max(1);
+        let diameters = if plate.nozzle_diameters.is_empty() {
+            "0.4".to_string()
+        } else {
+            plate
+                .nozzle_diameters
+                .iter()
+                .map(|d| format!("{d:.2}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let maps = plate
+            .filament_maps
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str("  <plate>\n");
+        out.push_str(&format!("    <metadata key=\"index\" value=\"{idx}\"/>\n"));
+        out.push_str(&format!(
+            "    <metadata key=\"printer_model_id\" value=\"{}\"/>\n",
+            xml_escape(&plate.printer_model_id)
+        ));
+        out.push_str(&format!(
+            "    <metadata key=\"nozzle_diameters\" value=\"{diameters}\"/>\n"
+        ));
+        out.push_str(&format!(
+            "    <metadata key=\"timelapse_type\" value=\"{}\"/>\n",
+            plate.timelapse_type
+        ));
+        out.push_str(&format!(
+            "    <metadata key=\"prediction\" value=\"{}\"/>\n",
+            plate.prediction_s
+        ));
+        out.push_str(&format!(
+            "    <metadata key=\"weight\" value=\"{:.2}\"/>\n",
+            plate.weight_g
+        ));
+        out.push_str(&format!(
+            "    <metadata key=\"outside\" value=\"{}\"/>\n",
+            plate.outside
+        ));
+        out.push_str(&format!(
+            "    <metadata key=\"support_used\" value=\"{}\"/>\n",
+            plate.support_used
+        ));
+        out.push_str(&format!(
+            "    <metadata key=\"label_object_enabled\" value=\"{}\"/>\n",
+            plate.label_object_enabled
+        ));
+        out.push_str(&format!(
+            "    <metadata key=\"filament_maps\" value=\"{maps}\"/>\n"
+        ));
+        for obj in &plate.objects {
             out.push_str(&format!(
-                "    <model_instance>\n      <metadata key=\"object_id\" value=\"{id}\"/>\n      <metadata key=\"instance_id\" value=\"0\"/>\n    </model_instance>\n"
+                "    <object identify_id=\"{}\" name=\"{}\" skipped=\"{}\" />\n",
+                obj.identify_id,
+                xml_escape(&obj.name),
+                obj.skipped
+            ));
+        }
+        for fil in &plate.filaments {
+            let color = if fil.color.is_empty() {
+                "#FFFFFF"
+            } else {
+                fil.color.as_str()
+            };
+            let ftype = if fil.filament_type.is_empty() {
+                "PLA"
+            } else {
+                fil.filament_type.as_str()
+            };
+            let nozzle = if fil.nozzle_diameter > 0.0 {
+                fil.nozzle_diameter
+            } else {
+                0.4
+            };
+            out.push_str(&format!(
+                "    <filament id=\"{}\" tray_info_idx=\"{}\" type=\"{}\" color=\"{}\" used_m=\"{:.2}\" used_g=\"{:.2}\" nozzle_diameter=\"{:.2}\"/>\n",
+                fil.id.max(1),
+                xml_escape(&fil.tray_info_idx),
+                xml_escape(ftype),
+                xml_escape(color),
+                fil.used_m,
+                fil.used_g,
+                nozzle
             ));
         }
         out.push_str("  </plate>\n");
     }
     out.push_str("</config>\n");
     out
+}
+
+/// Serialize `Metadata/model_settings.config`, optionally attaching `gcode_file`
+/// and `thumbnail_file` metadata to plates present in `sliced_plates`.
+#[allow(dead_code)]
+pub fn write_with_sliced_plates(
+    model: &Model,
+    object_ids: &[u32],
+    volume_ids: &[Vec<u32>],
+    sliced_plates: &[SlicedPlateInfo],
+) -> String {
+    let mut base = write(model, object_ids, volume_ids);
+    if sliced_plates.is_empty() {
+        return base;
+    }
+    for sp in sliced_plates {
+        let idx = sp.plate_index.max(1);
+        let marker = format!("    <metadata key=\"plater_id\" value=\"{idx}\"/>\n");
+        let mut extra = format!(
+            "    <metadata key=\"gcode_file\" value=\"Metadata/plate_{idx}.gcode\"/>\n"
+        );
+        if sp.thumbnail_png.is_some() {
+            extra.push_str(&format!(
+                "    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_{idx}.png\"/>\n"
+            ));
+        }
+        if let Some(pos) = base.find(&marker) {
+            let insert_at = pos + marker.len();
+            base.insert_str(insert_at, &extra);
+        }
+    }
+    base
+}
+
+/// Pure safe-Rust RFC 1321 MD5 digest formatted as 32 uppercase hex characters
+/// (Bambu `Metadata/plate_N.gcode.md5` format).
+#[allow(dead_code)]
+pub fn gcode_md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in padded.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02X}");
+    }
+    hex
 }
 
 fn xml_escape(s: &str) -> String {

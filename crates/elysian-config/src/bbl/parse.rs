@@ -1066,6 +1066,9 @@ pub(super) fn apply_map_onto(s: &mut SliceSettings, map: &serde_json::Map<String
     if let Some(v) = text(map, "machine_start_gcode") {
         s.machine_start_gcode = v;
     }
+    if let Some(v) = text(map, "change_filament_gcode") {
+        s.change_filament_gcode = v;
+    }
     if let Some(v) = text(map, "filament_start_gcode") {
         s.filament_start_gcode = v;
     }
