@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use elysian_config::{
     apply_sku_with_generic_base, clone_filament_as_user, delete_user_filament,
@@ -273,6 +273,15 @@ pub struct App {
     chamber_width: u32,
     chamber_height: u32,
     camera_note: String,
+    camera_fps: f32,
+    camera_frame_count: u64,
+    camera_fps_window_start: Option<Instant>,
+    camera_fps_window_frames: u32,
+    camera_active_transport: Option<elysian_protocol::CameraTransport>,
+    camera_fec_recovered: usize,
+    camera_fec_lost: usize,
+    camera_frames_dropped: usize,
+    camera_generation: u64,
     control_bed: String,
     control_nozzle: String,
     control_fan: u8,
@@ -395,6 +404,7 @@ pub enum Message {
     Chamber,
     CameraPlay,
     CameraStop,
+    CameraReconnect,
     CameraLan(Result<Vec<elysian_protocol::DiscoveredPrinter>, String>),
     ChamberShot(Result<ChamberResult, String>),
     WallLoops(u32),
@@ -1087,6 +1097,7 @@ enum ChamberResult {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        stats: elysian_protocol::CameraFrameStats,
     },
     Rtsps {
         detail: String,
@@ -1095,11 +1106,20 @@ enum ChamberResult {
 
 impl ChamberResult {
     fn from_frame(bytes: usize, frame: elysian_device::Frame) -> Self {
+        Self::from_frame_with_stats(bytes, frame, elysian_protocol::CameraFrameStats::default())
+    }
+
+    fn from_frame_with_stats(
+        bytes: usize,
+        frame: elysian_device::Frame,
+        stats: elysian_protocol::CameraFrameStats,
+    ) -> Self {
         Self::Jpeg {
             bytes,
             width: frame.width,
             height: frame.height,
             rgba: frame.rgba,
+            stats,
         }
     }
 }
@@ -1212,6 +1232,15 @@ impl App {
             chamber_width: 0,
             chamber_height: 0,
             camera_note: String::new(),
+            camera_fps: 0.0,
+            camera_frame_count: 0,
+            camera_fps_window_start: None,
+            camera_fps_window_frames: 0,
+            camera_active_transport: None,
+            camera_fec_recovered: 0,
+            camera_fec_lost: 0,
+            camera_frames_dropped: 0,
+            camera_generation: 0,
             control_bed: String::new(),
             control_nozzle: String::new(),
             control_fan: 0,
@@ -1547,6 +1576,9 @@ impl App {
         self.chamber_width = w;
         self.chamber_height = h;
         self.camera_note = note;
+        self.camera_active_transport = Some(elysian_protocol::CameraTransport::TutkP2p);
+        self.camera_fps = 30.0;
+        self.camera_frame_count = 120;
         self.host = "192.168.1.165".into();
         self.serial = "31B00A492900001".into();
         self.machine_name = Some("Bambu Lab H2C 0.4 nozzle".into());
@@ -2650,7 +2682,16 @@ impl App {
             Message::CameraPlay => return self.play_camera(),
             Message::CameraStop => {
                 self.camera_live = false;
+                self.reset_camera_metrics();
+                self.device_ext.camera_transport_label = "Stopped".into();
                 self.status = "camera stopped".into();
+            }
+            Message::CameraReconnect => {
+                self.camera_generation = self.camera_generation.wrapping_add(1);
+                self.reset_camera_metrics();
+                self.camera_note.clear();
+                self.status = "reconnecting camera…".into();
+                return self.play_camera();
             }
             Message::CameraLan(result) => return self.on_camera_lan(result),
             Message::ChamberShot(Ok(ChamberResult::Jpeg {
@@ -2658,12 +2699,39 @@ impl App {
                 width,
                 height,
                 rgba,
+                stats,
             })) => {
-                self.chamber_handle =
-                    Some(iced::widget::image::Handle::from_rgba(width, height, rgba));
+                self.chamber_handle = Some(monitor::camera_preview_handle(width, height, rgba));
                 self.chamber_width = width;
                 self.chamber_height = height;
                 self.camera_note.clear();
+                self.camera_frame_count = self.camera_frame_count.saturating_add(1);
+                let now = Instant::now();
+                match self.camera_fps_window_start {
+                    Some(start) => {
+                        self.camera_fps_window_frames =
+                            self.camera_fps_window_frames.saturating_add(1);
+                        let elapsed = now.duration_since(start).as_secs_f32();
+                        if elapsed >= 0.5 {
+                            self.camera_fps = self.camera_fps_window_frames as f32 / elapsed;
+                            self.camera_fps_window_start = Some(now);
+                            self.camera_fps_window_frames = 0;
+                        } else if self.camera_fps == 0.0 && elapsed >= 0.1 {
+                            self.camera_fps = self.camera_fps_window_frames as f32 / elapsed;
+                        }
+                    }
+                    None => {
+                        self.camera_fps_window_start = Some(now);
+                        self.camera_fps_window_frames = 0;
+                    }
+                }
+                if let Some(transport) = stats.transport {
+                    self.camera_active_transport = Some(transport);
+                    self.device_ext.camera_transport_label = transport.label().into();
+                }
+                self.camera_fec_recovered = stats.fec_recovered;
+                self.camera_fec_lost = stats.fec_lost;
+                self.camera_frames_dropped = stats.frames_dropped;
                 if !self.live_monitor {
                     self.status = format!("chamber JPEG {width}×{height} ({bytes} bytes)");
                 }
@@ -6883,11 +6951,54 @@ impl App {
             firmware: self.machine.ota_version.clone(),
             pref: self.device_ext.camera_pref,
             rtsp_disabled,
+            generation: self.camera_generation,
         }
+    }
+
+    fn reset_camera_metrics(&mut self) {
+        self.camera_fps = 0.0;
+        self.camera_frame_count = 0;
+        self.camera_fps_window_start = None;
+        self.camera_fps_window_frames = 0;
+        self.camera_active_transport = None;
+        self.camera_fec_recovered = 0;
+        self.camera_fec_lost = 0;
+        self.camera_frames_dropped = 0;
+    }
+
+    /// Inject a live-captured RGBA camera frame and transport telemetry directly into the Device UI
+    /// (used by headless live-capture screenshot verification).
+    pub fn inject_live_camera_frame(
+        &mut self,
+        frame: elysian_device::Frame,
+        stats: elysian_protocol::CameraFrameStats,
+        fps: f32,
+        frame_count: u64,
+    ) {
+        self.chamber_width = frame.width;
+        self.chamber_height = frame.height;
+        self.chamber_handle = Some(monitor::camera_preview_handle(
+            frame.width,
+            frame.height,
+            frame.rgba,
+        ));
+        self.camera_live = true;
+        self.camera_note.clear();
+        self.camera_fps = fps;
+        self.camera_frame_count = frame_count;
+        self.camera_active_transport = stats.transport;
+        if let Some(t) = stats.transport {
+            self.device_ext.camera_transport_label = t.label().into();
+        }
+        self.camera_fec_recovered = stats.fec_recovered;
+        self.camera_fec_lost = stats.fec_lost;
+        self.camera_frames_dropped = stats.frames_dropped;
     }
 
     fn start_jpeg_camera(&mut self) {
         self.camera_live = true;
+        self.camera_fps_window_start = None;
+        self.camera_fps_window_frames = 0;
         if self.chamber_handle.is_none() {
             let rtsp_disabled = self.machine.ipcam.rtsp_url.eq_ignore_ascii_case("disable");
             self.camera_note = monitor::initial_camera_note(
@@ -8186,6 +8297,7 @@ mod device_sync {
             width: 2,
             height: 2,
             rgba,
+            stats: elysian_protocol::CameraFrameStats::default(),
         })));
         assert!(app.chamber_handle.is_some());
         assert_eq!((app.chamber_width, app.chamber_height), (2, 2));
@@ -8200,6 +8312,7 @@ mod device_sync {
             width: 8,
             height: 8,
             rgba: vec![255; 8 * 8 * 4],
+            stats: elysian_protocol::CameraFrameStats::default(),
         })));
         assert_eq!((app.chamber_width, app.chamber_height), (8, 8));
         let _ = app.update(Message::ChamberShot(Ok(ChamberResult::Jpeg {
@@ -8207,6 +8320,7 @@ mod device_sync {
             width: 16,
             height: 8,
             rgba: vec![0; 16 * 8 * 4],
+            stats: elysian_protocol::CameraFrameStats::default(),
         })));
         assert!(app.chamber_handle.is_some());
         assert_eq!((app.chamber_width, app.chamber_height), (16, 8));

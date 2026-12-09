@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use elysian_alloc as _;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -24,10 +26,11 @@ use elysian_protocol::{
     bind, camera_serial_from_bind, capture_chamber, cloud_print, default_config_dir, hms,
     import_studio, install_app_cert, jpeg_to_frame, load_cloud_session, load_from_dir,
     load_lan_codes, load_spools, mqtt, pack_gcode_3mf, pack_sliced_3mf, peek_peer_cn,
-    presets_sync, refresh_catalog, save_cloud_session, send_gcode_line, stream_ttcode_frames,
-    tunnel6000, ChamberCapture, CloudApi, CloudBackend, CloudSession, LanBackend, LoginResult,
-    MqttSession, PlatePackInput, ProjectFileOpts, SessionConfig, SessionEvent, SessionSnapshot,
-    SliceFilamentInfo, SliceObjectInfo, Sliced3mfInput, TransportMode, LAN_MQTT_PORT,
+    presets_sync, refresh_catalog, save_cloud_session, send_gcode_line,
+    stream_ttcode_frames_with_opts, tunnel6000, CameraFrameStats, ChamberCapture, CloudApi,
+    CloudBackend, CloudSession, LanBackend, LoginResult, MqttSession, PlatePackInput,
+    ProjectFileOpts, SessionConfig, SessionEvent, SessionSnapshot, SliceFilamentInfo,
+    SliceObjectInfo, Sliced3mfInput, TransportMode, TutkPathMode, LAN_MQTT_PORT,
 };
 use elysian_slicer::{
     check_print_path_conflicts, slice_mesh, slice_mesh_with_profile, slice_objects_parallel,
@@ -832,7 +835,7 @@ enum DeviceCommand {
         #[arg(long, default_value = "")]
         serial: String,
     },
-    /// Capture a decoded camera frame (smart transport: native TUTK via `ttcode` in Cloud Mode, or LAN RTSPS `:322`).
+    /// Capture decoded camera frame(s) (smart transport: native TUTK/Agora via `ttcode`, or LAN RTSPS `:322`).
     Camera {
         #[arg(long, default_value = "")]
         host: String,
@@ -840,12 +843,21 @@ enum DeviceCommand {
         code: String,
         #[arg(long, default_value = "")]
         serial: String,
-        /// Force cloud `POST .../ttcode` + native TUTK (Bearer in the config dir).
+        /// Force cloud `POST .../ttcode` + native TUTK/Agora (LAN+Cloud race).
         #[arg(long, conflicts_with = "lan")]
         cloud: bool,
+        /// Force pure Bambu Cloud TUTK (disables LAN `:32761` broadcast; traverses cloud master/rendezvous P2P or `:3478` relay).
+        #[arg(long, conflicts_with = "lan")]
+        pure_cloud: bool,
+        /// Force Bambu Cloud TUTK Relay (`:3478` relay server only; disables LAN broadcast and direct P2P punches).
+        #[arg(long, conflicts_with = "lan")]
+        relay_only: bool,
         /// Force LAN transport (RTSPS `:322` with clean `TEARDOWN`, or A1/P1 `:6000` MJPEG).
-        #[arg(long, conflicts_with = "cloud")]
+        #[arg(long, conflicts_with_all = ["cloud", "pure_cloud", "relay_only"])]
         lan: bool,
+        /// Number of continuous frames to decode before clean teardown (saves the final frame to `--output`).
+        #[arg(long, default_value_t = 1)]
+        frames: usize,
         /// Destination image path (`.png` writes decoded RGBA PNG; `.jpg` writes raw JPEG when available).
         #[arg(short, long, default_value = "camera_frame.png")]
         output: PathBuf,
@@ -2217,10 +2229,30 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
             code,
             serial,
             cloud,
+            pure_cloud,
+            relay_only,
             lan,
+            frames,
             output,
         } => {
-            run_camera_capture(&host, &code, &serial, cloud, lan, &output)?;
+            let path_mode = if relay_only {
+                TutkPathMode::RelayOnly
+            } else if pure_cloud {
+                TutkPathMode::CloudOnly
+            } else {
+                TutkPathMode::Auto
+            };
+            let force_cloud = cloud || pure_cloud || relay_only;
+            run_camera_capture(
+                &host,
+                &code,
+                &serial,
+                force_cloud,
+                force_lan_flag(lan),
+                path_mode,
+                frames.max(1),
+                &output,
+            )?;
         }
     }
     Ok(())
@@ -3705,19 +3737,28 @@ fn print_filament_spools(spools: &[elysian_protocol::FilamentSpool], filter_id: 
 // Smart camera capture + pure-Rust PNG encoder
 // ---------------------------------------------------------------------------
 
+fn force_lan_flag(lan: bool) -> bool {
+    lan
+}
+
 fn run_camera_capture(
     host: &str,
     code: &str,
     serial: &str,
     force_cloud: bool,
     force_lan: bool,
+    path_mode: TutkPathMode,
+    target_frames: usize,
     output: &Path,
 ) -> Result<(), CliError> {
     let dir = default_config_dir();
     let cloud_session = load_cloud_session(&dir).unwrap_or_default();
     let has_explicit_lan = !host.trim().is_empty() && !code.trim().is_empty();
 
-    let capture_tutk = |ser: &str, lan_code: &str| -> Result<Frame, CliError> {
+    let capture_tutk = |ser: &str,
+                        lan_code: &str,
+                        lan_host: &str|
+     -> Result<(Frame, CameraFrameStats, usize, f64, f64), CliError> {
         if !cloud_session.has_bearer() {
             return Err(CliError::Message(
                 "cloud TUTK camera requires cloud_token (run `keys import-studio` or `device login`)"
@@ -3745,14 +3786,51 @@ fn run_camera_capture(
                 "device camera --cloud needs --serial or a bound cloud printer".into(),
             ));
         }
-        let mut frame = None;
-        stream_ttcode_frames(&mut api, &target_serial, lan_code, None, |f| {
-            frame = Some(f);
-            false
-        })
+        let lan_hint: Option<Ipv4Addr> = match path_mode {
+            TutkPathMode::Auto => lan_host.trim().parse().ok(),
+            TutkPathMode::CloudOnly | TutkPathMode::RelayOnly => None,
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let mut first_at: Option<Instant> = None;
+        let mut last_frame = None;
+        let mut last_stats = CameraFrameStats::default();
+        let mut count = 0usize;
+        stream_ttcode_frames_with_opts(
+            &mut api,
+            &target_serial,
+            lan_code,
+            None,
+            lan_hint,
+            path_mode,
+            &cancelled,
+            None,
+            |f, stats| {
+                if first_at.is_none() {
+                    first_at = Some(Instant::now());
+                }
+                count += 1;
+                last_frame = Some(f);
+                last_stats = stats;
+                count < target_frames
+            },
+        )
         .map_err(|err| CliError::Message(err.to_string()))?;
+        let first_s = first_at
+            .map(|t| t.duration_since(started).as_secs_f64())
+            .unwrap_or(0.0);
+        let stream_s = first_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        let fps = if count > 1 && stream_s > 0.01 {
+            (count - 1) as f64 / stream_s
+        } else {
+            0.0
+        };
         persist_api_tokens(&dir, &cloud_session, &api)?;
-        frame.ok_or_else(|| CliError::Message("TUTK stream produced no decoded frame".into()))
+        let frame = last_frame
+            .ok_or_else(|| CliError::Message("TUTK stream produced no decoded frame".into()))?;
+        Ok((frame, last_stats, count, first_s, fps))
     };
 
     let capture_lan = |h: &str, c: &str, s: &str| -> Result<(ChamberCapture, &'static str), CliError> {
@@ -3772,9 +3850,25 @@ fn run_camera_capture(
         Ok((cap, transport))
     };
 
+    let write_cloud_frame =
+        |frame: &Frame, stats: CameraFrameStats, count: usize, first_s: f64, fps: f64| {
+            let transport = stats.transport.map(|t| t.label()).unwrap_or("Cloud TUTK");
+            if count > 1 {
+                println!(
+                    "streamed {count} frames ({}x{}) via {transport} · first_frame={first_s:.2}s · {fps:.1} fps · fec_rec={} fec_lost={} dropped={}",
+                    frame.width,
+                    frame.height,
+                    stats.fec_recovered,
+                    stats.fec_lost,
+                    stats.frames_dropped,
+                );
+            }
+            write_frame_output(output, frame, transport)
+        };
+
     if force_cloud {
-        let frame = capture_tutk(serial, code)?;
-        return write_frame_output(output, &frame, "tutk");
+        let (frame, stats, count, first_s, fps) = capture_tutk(serial, code, host)?;
+        return write_cloud_frame(&frame, stats, count, first_s, fps);
     }
 
     if force_lan {
@@ -3793,8 +3887,8 @@ fn run_camera_capture(
                     tracing::info!(
                         "LAN camera unavailable ({lan_err}); falling back to native TUTK"
                     );
-                    let frame = capture_tutk(serial, code)?;
-                    return write_frame_output(output, &frame, "tutk");
+                    let (frame, stats, count, first_s, fps) = capture_tutk(serial, code, host)?;
+                    return write_cloud_frame(&frame, stats, count, first_s, fps);
                 }
                 return Err(lan_err);
             }
@@ -3802,8 +3896,10 @@ fn run_camera_capture(
     }
 
     if cloud_session.has_bearer() {
-        match capture_tutk(serial, code) {
-            Ok(frame) => return write_frame_output(output, &frame, "tutk"),
+        match capture_tutk(serial, code, host) {
+            Ok((frame, stats, count, first_s, fps)) => {
+                return write_cloud_frame(&frame, stats, count, first_s, fps);
+            }
             Err(tutk_err) => {
                 tracing::info!("TUTK camera failed ({tutk_err}); trying LAN RTSPS");
                 if let Ok((cap, transport)) = capture_lan(host, code, serial) {
@@ -4330,7 +4426,53 @@ mod tests {
             Commands::Device {
                 command: DeviceCommand::Camera {
                     cloud: false,
+                    pure_cloud: false,
+                    relay_only: false,
                     lan: false,
+                    frames: 1,
+                    ..
+                }
+            }
+        ));
+
+        let cam_pure = Cli::try_parse_from([
+            "elysian-cli",
+            "device",
+            "camera",
+            "--pure-cloud",
+            "--frames",
+            "60",
+            "--output",
+            "pure.png",
+        ])
+        .expect("device camera --pure-cloud");
+        assert!(matches!(
+            cam_pure.command,
+            Commands::Device {
+                command: DeviceCommand::Camera {
+                    pure_cloud: true,
+                    relay_only: false,
+                    frames: 60,
+                    ..
+                }
+            }
+        ));
+
+        let cam_relay = Cli::try_parse_from([
+            "elysian-cli",
+            "device",
+            "camera",
+            "--relay-only",
+            "--frames",
+            "30",
+        ])
+        .expect("device camera --relay-only");
+        assert!(matches!(
+            cam_relay.command,
+            Commands::Device {
+                command: DeviceCommand::Camera {
+                    relay_only: true,
+                    frames: 30,
                     ..
                 }
             }

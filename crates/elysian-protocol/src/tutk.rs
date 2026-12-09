@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use elysian_device::Frame;
 use serde_json::Value;
 
-use crate::camera::{CameraError, JpegStream};
+use crate::camera::{CameraError, CameraFrameStats, JpegStream};
 use crate::cloud_api::{md5_hex, CameraCreds, CameraProto, CloudApi};
 use crate::oauth::percent_encode_query;
 use crate::tunnel6000::{
@@ -35,15 +35,16 @@ use crate::tunnel6000::{
 #[allow(unused_imports)]
 pub use crypto::derive_psk;
 #[allow(unused_imports)]
-pub use iotc::{IotcConn, IotcPath};
+pub use iotc::{IotcConn, IotcPath, TutkPathMode};
 #[allow(unused_imports)]
 pub use scramble::{descramble_rx, reverse_trans_code_partial, trans_code_partial};
 #[allow(unused_imports)]
 pub use session::{
     build_av_login, build_ioctrl_body, build_ioctrl_packets, parse_tutk_server_ready,
-    stream_tutk_frames, stream_tutk_jpegs, wait_for_tutk_ready, FecReceiver, FrameQueue,
-    SliceHeader, TutkCtrlReply, TutkFrame, TutkMode, TutkReadiness, TutkSession, TutkSessionParams,
-    TutkVideoDecoder, IO_TYPE_CTRL, IO_TYPE_IPCAM_START, IO_TYPE_IPCAM_STOP,
+    stream_tutk_frames, stream_tutk_frames_with_opts, stream_tutk_jpegs, wait_for_tutk_ready,
+    FecReceiver, FrameQueue, SliceHeader, TutkCtrlReply, TutkFrame, TutkMode, TutkReadiness,
+    TutkSession, TutkSessionParams, TutkVideoDecoder, IO_TYPE_CTRL, IO_TYPE_IPCAM_START,
+    IO_TYPE_IPCAM_STOP,
 };
 
 /// TUTK `MEDIA_CODEC_VIDEO_H264` (`0x4E`).
@@ -207,12 +208,43 @@ pub fn stream_ttcode_frames(
 pub fn stream_ttcode_frames_with_readiness(
     api: &mut CloudApi,
     serial: &str,
-    _lan_code: &str,
+    lan_code: &str,
     firmware: Option<&str>,
     lan_hint: Option<Ipv4Addr>,
     readiness_hook: Option<&mut dyn FnMut() -> TutkReadiness>,
-    on_frame: impl FnMut(Frame) -> bool,
+    mut on_frame: impl FnMut(Frame) -> bool,
 ) -> Result<(), CameraError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    stream_ttcode_frames_with_opts(
+        api,
+        serial,
+        lan_code,
+        firmware,
+        lan_hint,
+        TutkPathMode::Auto,
+        &cancelled,
+        readiness_hook,
+        |frame, _stats| on_frame(frame),
+    )
+}
+
+/// Mint `get_camera_url` and yield decoded RGBA frames + live transport/FEC stats,
+/// honoring `path_mode` (`Auto` / `CloudOnly` / `RelayOnly`) and cooperative `cancelled`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_ttcode_frames_with_opts(
+    api: &mut CloudApi,
+    serial: &str,
+    _lan_code: &str,
+    firmware: Option<&str>,
+    lan_hint: Option<Ipv4Addr>,
+    path_mode: TutkPathMode,
+    cancelled: &Arc<AtomicBool>,
+    readiness_hook: Option<&mut dyn FnMut() -> TutkReadiness>,
+    on_frame: impl FnMut(Frame, CameraFrameStats) -> bool,
+) -> Result<(), CameraError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     if serial.is_empty() {
         return Err(CameraError::Message(
             "cloud camera needs a device serial".into(),
@@ -221,19 +253,25 @@ pub fn stream_ttcode_frames_with_readiness(
     let mut creds = api
         .with_retry(|api| api.mint_camera_creds_with(serial, firmware))
         .map_err(|err| CameraError::Message(ttcode_error_with_firmware(&err, firmware)))?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     if creds.device.is_empty() {
         creds.device = serial.to_string();
     }
     tracing::debug!(
         target: "elysian_protocol::cloud",
         proto = ?creds.proto,
+        path_mode = ?path_mode,
         device = %crate::cloud_api::redact_id(&creds.device),
         has_channel = !creds.channel.is_empty(),
         has_token = !creds.token.is_empty(),
         "minted camera session"
     );
     match creds.proto {
-        CameraProto::Agora => crate::agora::stream_agora_frames(&creds, on_frame),
+        CameraProto::Agora => {
+            crate::agora::stream_agora_frames_with_opts(&creds, cancelled, on_frame)
+        }
         CameraProto::Tutk => {
             if let Some(hook) = readiness_hook {
                 let status = wait_for_tutk_ready(
@@ -247,7 +285,10 @@ pub fn stream_ttcode_frames_with_readiness(
                     "TUTK readiness wait complete"
                 );
             }
-            stream_tutk_frames(&creds, lan_hint, on_frame)
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            stream_tutk_frames_with_opts(&creds, lan_hint, path_mode, cancelled, on_frame)
         }
     }
 }
@@ -816,6 +857,156 @@ mod tests {
                 assert_eq!(out.md5_lower, md5);
             }
             DownloadStep::Continue => panic!("expected complete"),
+        }
+    }
+
+    #[test]
+    fn path_mode_cloud_and_relay_clear_lan_hint() {
+        let creds = CameraCreds {
+            proto: CameraProto::Tutk,
+            uid: "01234567890ABCDEF012".into(),
+            authkey: "abcd1234".into(),
+            passwd: "pw".into(),
+            region: "us".into(),
+            ..CameraCreds::default()
+        };
+        let hint = Some(Ipv4Addr::new(192, 168, 1, 165));
+        let auto = TutkSessionParams::from_creds(&creds, hint).unwrap();
+        assert_eq!(auto.lan_hint, hint);
+        assert_eq!(auto.path_mode, TutkPathMode::Auto);
+
+        let cloud = TutkSessionParams::from_creds(&creds, hint)
+            .unwrap()
+            .with_path_mode(TutkPathMode::CloudOnly);
+        assert_eq!(cloud.lan_hint, None);
+        assert_eq!(cloud.path_mode, TutkPathMode::CloudOnly);
+
+        let relay = TutkSessionParams::from_creds(&creds, hint)
+            .unwrap()
+            .with_path_mode(TutkPathMode::RelayOnly);
+        assert_eq!(relay.lan_hint, None);
+        assert_eq!(relay.path_mode, TutkPathMode::RelayOnly);
+    }
+
+    #[test]
+    fn parse_tutk_server_ready_accepts_succeed_and_success() {
+        assert_eq!(
+            parse_tutk_server_ready(r#"{"liveview":{"command":"prepare","result":"succeed"}}"#),
+            TutkReadiness::Ready
+        );
+        assert_eq!(
+            parse_tutk_server_ready(r#"{"liveview":{"command":"prepare","result":"success"}}"#),
+            TutkReadiness::Ready
+        );
+        assert_eq!(
+            parse_tutk_server_ready(r#"{"print":{"ipcam":{"tutk_server":"enable"}}}"#),
+            TutkReadiness::Ready
+        );
+        assert_eq!(
+            parse_tutk_server_ready(r#"{"print":{"ipcam":{"tutk_server":"disable"}}}"#),
+            TutkReadiness::Disabled
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_cloud_camera_diag() {
+        use crate::cloud::load_cloud_session;
+        use crate::cloud_api::camera_serial_from_bind;
+        use crate::credentials::default_config_dir;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dir = default_config_dir();
+        let session = load_cloud_session(&dir).expect("load cloud session");
+        let mut api = CloudApi::new(&session.region, &session.access_token, &session.refresh_token)
+            .with_user_id(&session.user_id);
+        let devs = api.with_retry(|a| a.list_devices()).expect("list_devices");
+        let serial = camera_serial_from_bind(&session.serial, &devs);
+        let fw = devs
+            .iter()
+            .find(|d| d.dev_id == serial)
+            .map(|d| d.dev_ver.clone())
+            .unwrap_or_default();
+        let redacted = if serial.len() >= 4 {
+            format!("{}***", &serial[..4])
+        } else {
+            "***".into()
+        };
+        eprintln!("Target printer: {redacted} fw={fw} devices={}", devs.len());
+
+        let creds = api
+            .with_retry(|a| {
+                a.mint_camera_creds_with(
+                    &serial,
+                    if fw.is_empty() { None } else { Some(fw.as_str()) },
+                )
+            })
+            .expect("mint_camera_creds_with");
+        eprintln!(
+            "Default ttcode: proto={:?} region={} uid_len={} authkey_len={} passwd_len={}",
+            creds.proto,
+            creds.region,
+            creds.uid.len(),
+            creds.authkey.len(),
+            creds.passwd.len(),
+        );
+
+        std::thread::sleep(Duration::from_millis(1200));
+
+        for (label, mode) in [
+            ("TEST 1: Auto (LAN+Cloud race)", TutkPathMode::Auto),
+            ("TEST 2: Forced Pure Cloud (CloudOnly, no LAN :32761)", TutkPathMode::CloudOnly),
+            ("TEST 3: Forced Pure Cloud Relay (RelayOnly, :3478 only)", TutkPathMode::RelayOnly),
+        ] {
+            eprintln!("\n=== {label} (5s continuous) ===");
+            let t0 = Instant::now();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut decoded = 0usize;
+            let mut first_t = None;
+            let mut last_res = (0u32, 0u32);
+            let mut last_stats = CameraFrameStats::default();
+            let res = stream_tutk_frames_with_opts(&creds, None, mode, &cancel, |frame, stats| {
+                decoded += 1;
+                last_res = (frame.width, frame.height);
+                last_stats = stats;
+                if first_t.is_none() {
+                    first_t = Some(t0.elapsed().as_secs_f64());
+                }
+                t0.elapsed() < Duration::from_secs(6) && decoded < 150
+            });
+            let elapsed = t0.elapsed().as_secs_f64();
+            let fps = first_t
+                .map(|ft| decoded as f64 / (elapsed - ft).max(0.05))
+                .unwrap_or(0.0);
+            eprintln!(
+                "  result={res:?} total={elapsed:.2}s first_frame={first_t:?}s decoded={decoded} res={}x{} transport={:?} fps={fps:.1} fec_rec={} fec_lost={} dropped={}",
+                last_res.0,
+                last_res.1,
+                last_stats.transport,
+                last_stats.fec_recovered,
+                last_stats.fec_lost,
+                last_stats.frames_dropped,
+            );
+            assert!(res.is_ok(), "{label} failed: {res:?}");
+            assert!(decoded >= 30, "{label} delivered only {decoded} frames (need >= 30)");
+            if mode == TutkPathMode::RelayOnly {
+                assert_eq!(
+                    last_stats.transport,
+                    Some(crate::camera::CameraTransport::TutkRelay),
+                    "RelayOnly must traverse :3478 relay"
+                );
+            }
+            if mode == TutkPathMode::CloudOnly {
+                assert!(
+                    matches!(
+                        last_stats.transport,
+                        Some(crate::camera::CameraTransport::TutkP2p | crate::camera::CameraTransport::TutkRelay)
+                    ),
+                    "CloudOnly must not use LAN broadcast"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(600));
         }
     }
 }

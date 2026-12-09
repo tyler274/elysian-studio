@@ -19,8 +19,8 @@ use elysian_device::{
 use elysian_protocol::{
     capture_chamber, cloud_error_is_rate_limited, default_config_dir, describe_hms,
     is_valid_tag_uid, jpeg_to_frame, load_cached_catalog, load_cloud_session, save_cloud_session,
-    stream_rtsps_frames, stream_ttcode_frames_with_readiness, ChamberCapture, CloudApi,
-    CloudBackend, CloudSession, JpegStream,
+    stream_rtsps_frames, stream_ttcode_frames_with_opts, CameraFrameStats, CameraTransport,
+    ChamberCapture, CloudApi, CloudBackend, CloudSession, JpegStream, TutkPathMode,
 };
 
 use crate::device_ext::{
@@ -73,6 +73,10 @@ pub(crate) const CAMERA_CLOUD_TUTK: &str =
 pub(crate) const CAMERA_H2C_CONNECTING: &str =
     "connecting camera (native TUTK 1080p / LAN RTSPS :322)…";
 pub(crate) const CAMERA_TUTK_ONLY: &str = "connecting camera (native TUTK 1080p)…";
+pub(crate) const CAMERA_CLOUD_P2P: &str =
+    "connecting camera (pure Bambu Cloud TUTK P2P / Relay)…";
+pub(crate) const CAMERA_CLOUD_RELAY: &str =
+    "connecting camera (forced Bambu Cloud TUTK Relay :3478)…";
 pub(crate) const CAMERA_RTSPS_ONLY: &str = "connecting camera (LAN RTSPS :322)…";
 pub(crate) const CAMERA_RTSPS_DISABLED: &str =
     "LAN RTSPS :322 disabled by printer (Cloud Mode) — select Auto or TUTK 1080p.";
@@ -101,6 +105,8 @@ pub(crate) fn initial_camera_note(
 ) -> &'static str {
     match pref {
         CameraTransportPref::Tutk => CAMERA_TUTK_ONLY,
+        CameraTransportPref::CloudTutk => CAMERA_CLOUD_P2P,
+        CameraTransportPref::CloudRelay => CAMERA_CLOUD_RELAY,
         CameraTransportPref::RtspsLan => {
             if rtsp_disabled {
                 CAMERA_RTSPS_DISABLED
@@ -119,6 +125,116 @@ pub(crate) fn initial_camera_note(
                 CAMERA_CLOUD_TUTK
             }
         }
+    }
+}
+
+/// `iced_wgpu::image::cache::Cache::upload_raster` only uploads raster textures
+/// synchronously on the first draw when `rgba.len() < 2 MiB`; larger frames (such
+/// as 1680×1080 = 7.25 MiB) are deferred to an async worker and return `None` on
+/// that frame — causing live 30 fps video to flicker black because each new frame
+/// replaces the handle before the background upload completes.
+///
+/// Downscale live camera preview textures cleanly below 2 MiB (e.g. 1680×1080 →
+/// 840×540 = 1.81 MiB via 2×2 box filtering) so every frame uploads synchronously
+/// with zero flicker and 4× lower GPU bandwidth while preserving the true decoded
+/// `(chamber_width, chamber_height)` in the status bar.
+const ICED_MAX_SYNC_RGBA_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn camera_preview_rgba(width: u32, height: u32, rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    if rgba.len() < ICED_MAX_SYNC_RGBA_BYTES || width < 2 || height < 2 {
+        return (width, height, rgba);
+    }
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if rgba.len() < expected {
+        return (width, height, rgba);
+    }
+    let mut step = 2u32;
+    while ((width / step) as usize)
+        .saturating_mul((height / step) as usize)
+        .saturating_mul(4)
+        >= ICED_MAX_SYNC_RGBA_BYTES
+    {
+        step += 1;
+    }
+    let dw = (width / step).max(1);
+    let dh = (height / step).max(1);
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let w = width as usize;
+    let s = step as usize;
+    if s == 2 {
+        for y in 0..dh as usize {
+            let row0 = (y * 2) * w * 4;
+            let row1 = (y * 2 + 1) * w * 4;
+            let dst_row = y * (dw as usize) * 4;
+            for x in 0..dw as usize {
+                let p00 = row0 + (x * 2) * 4;
+                let p01 = p00 + 4;
+                let p10 = row1 + (x * 2) * 4;
+                let p11 = p10 + 4;
+                let d = dst_row + x * 4;
+                for c in 0..4 {
+                    let sum = u16::from(rgba[p00 + c])
+                        + u16::from(rgba[p01 + c])
+                        + u16::from(rgba[p10 + c])
+                        + u16::from(rgba[p11 + c]);
+                    out[d + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+    } else {
+        for y in 0..dh as usize {
+            let sy = (y * s).min(height as usize - 1);
+            let src_row = sy * w * 4;
+            let dst_row = y * (dw as usize) * 4;
+            for x in 0..dw as usize {
+                let sx = (x * s).min(w - 1);
+                let src = src_row + sx * 4;
+                let dst = dst_row + x * 4;
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    }
+    (dw, dh, out)
+}
+
+pub(crate) fn camera_preview_handle(width: u32, height: u32, rgba: Vec<u8>) -> image::Handle {
+    let (dw, dh, pixels) = camera_preview_rgba(width, height, rgba);
+    image::Handle::from_rgba(dw, dh, pixels)
+}
+
+pub(crate) fn format_camera_stats_line(
+    width: u32,
+    height: u32,
+    live: bool,
+    demo_mode: bool,
+    fps: f32,
+    frame_count: u64,
+    fec_recovered: usize,
+) -> String {
+    if width > 0 {
+        let mut parts = vec![format!("{width}×{height}")];
+        if fps >= 0.1 {
+            parts.push(format!("{fps:.1} fps"));
+        }
+        if frame_count > 0 {
+            parts.push(format!("#{frame_count}"));
+        }
+        if fec_recovered > 0 {
+            parts.push(format!("FEC+{fec_recovered}"));
+        }
+        let state = if live {
+            "live"
+        } else if demo_mode {
+            "TUTK 1080p"
+        } else {
+            "paused"
+        };
+        parts.push(state.to_string());
+        parts.join(" · ")
+    } else if live {
+        "connecting…".into()
+    } else {
+        "no frame".into()
     }
 }
 
@@ -379,19 +495,19 @@ impl crate::App {
                 .color(theme::TEXT_MUTED)
                 .into()
         };
-        let size = if self.chamber_width > 0 {
-            let tag = if self.camera_live {
-                "live"
-            } else if self.device_ext.demo_mode {
-                "TUTK 1080p"
-            } else {
-                "paused"
-            };
-            format!("{}×{} · {tag}", self.chamber_width, self.chamber_height)
-        } else if self.camera_live {
-            "connecting…".into()
+        let size = format_camera_stats_line(
+            self.chamber_width,
+            self.chamber_height,
+            self.camera_live,
+            self.device_ext.demo_mode,
+            self.camera_fps,
+            self.camera_frame_count,
+            self.camera_fec_recovered,
+        );
+        let stats_color = if self.camera_live && self.chamber_width > 0 {
+            theme::PREPARE
         } else {
-            "no frame".into()
+            theme::TEXT_MUTED
         };
         card(
             "Live Camera",
@@ -413,18 +529,23 @@ impl crate::App {
                         }
                     }),
                 row![
-                    text(size).size(11).color(theme::TEXT_MUTED),
+                    text(size).size(11).color(stats_color),
                     Space::new().width(Fill),
                     button(text("Start").size(12))
                         .padding([4, 10])
                         .style(|_, s| theme::slice_plate(s))
                         .on_press(Message::CameraPlay),
                     quiet_btn(text("Stop").size(12)).on_press(Message::CameraStop),
+                    quiet_btn(text("Reconnect").size(12)).on_press(Message::CameraReconnect),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Alignment::Center),
                 self.device_ext
-                    .view_camera_ext_controls(&self.machine)
+                    .view_camera_ext_controls(
+                        &self.machine,
+                        self.camera_active_transport,
+                        self.camera_live,
+                    )
                     .map(Message::DeviceExt),
             ]
             .spacing(8),
@@ -1833,8 +1954,17 @@ fn camera_worker(
         let lan = lan_ready(&job.host, &job.code);
         let cloud = !job.token.is_empty() && !job.serial.is_empty();
         let skip_mjpeg_6000 = serial_prefers_rtsps_or_tutk(&job.serial);
-        let allow_lan = job.pref != CameraTransportPref::Tutk;
+        let allow_lan = matches!(
+            job.pref,
+            CameraTransportPref::Auto | CameraTransportPref::RtspsLan
+        );
         let allow_cloud = job.pref != CameraTransportPref::RtspsLan;
+        let requires_cloud = matches!(
+            job.pref,
+            CameraTransportPref::Tutk
+                | CameraTransportPref::CloudTutk
+                | CameraTransportPref::CloudRelay
+        );
         tracing::debug!(
             target: "elysian_ui::camera",
             lan,
@@ -1849,6 +1979,10 @@ fn camera_worker(
         if lan && allow_lan {
             if !skip_mjpeg_6000 {
                 if let Ok(mut stream) = JpegStream::connect(&job.host, &job.code) {
+                    let jpeg_stats = CameraFrameStats {
+                        transport: Some(CameraTransport::JpegLan),
+                        ..CameraFrameStats::default()
+                    };
                     loop {
                         if should_stop(&stop, &tx) {
                             return;
@@ -1860,9 +1994,11 @@ fn camera_worker(
                                     Ok(frame) => {
                                         if !emit_latest(
                                             &mut tx,
-                                            Message::ChamberShot(Ok(ChamberResult::from_frame(
-                                                bytes, frame,
-                                            ))),
+                                            Message::ChamberShot(Ok(
+                                                ChamberResult::from_frame_with_stats(
+                                                    bytes, frame, jpeg_stats,
+                                                ),
+                                            )),
                                             &stop,
                                         ) {
                                             return;
@@ -1908,11 +2044,19 @@ fn camera_worker(
                 );
             } else {
                 // LAN RTSPS :322 — returning `false` from callback cleanly emits RTSPS TEARDOWN.
+                let rtsps_stats = CameraFrameStats {
+                    transport: Some(CameraTransport::RtspsLan),
+                    ..CameraFrameStats::default()
+                };
                 match stream_rtsps_frames(&job.host, &job.code, |frame| {
                     let bytes = frame.rgba.len();
                     emit_latest(
                         &mut tx,
-                        Message::ChamberShot(Ok(ChamberResult::from_frame(bytes, frame))),
+                        Message::ChamberShot(Ok(ChamberResult::from_frame_with_stats(
+                            bytes,
+                            frame,
+                            rtsps_stats,
+                        ))),
                         &stop,
                     )
                 }) {
@@ -1955,11 +2099,11 @@ fn camera_worker(
                     continue;
                 }
             }
-        } else if job.pref == CameraTransportPref::Tutk && !cloud {
+        } else if requires_cloud && !cloud {
             if !emit_latest(
                 &mut tx,
                 Message::ChamberShot(Err(
-                    "TUTK 1080p requires a cloud login token and bound printer serial.".into(),
+                    "Cloud TUTK requires a cloud login token and bound printer serial.".into(),
                 )),
                 &stop,
             ) {
@@ -2028,7 +2172,7 @@ fn mqtt_ota_version(job: &CameraJob) -> String {
 fn cloud_tutk_loop(
     job: &CameraJob,
     tx: &mut iced::futures::channel::mpsc::Sender<Message>,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
 ) -> WorkerCtrl {
     if should_stop(stop, tx) {
         return WorkerCtrl::Stop;
@@ -2039,19 +2183,33 @@ fn cloud_tutk_loop(
     } else {
         Some(job.firmware.as_str())
     };
-    let lan_hint: Option<Ipv4Addr> = job.host.trim().parse().ok();
-    let result = stream_ttcode_frames_with_readiness(
+    let path_mode = match job.pref {
+        CameraTransportPref::CloudTutk => TutkPathMode::CloudOnly,
+        CameraTransportPref::CloudRelay => TutkPathMode::RelayOnly,
+        CameraTransportPref::Auto | CameraTransportPref::Tutk | CameraTransportPref::RtspsLan => {
+            TutkPathMode::Auto
+        }
+    };
+    let lan_hint: Option<Ipv4Addr> = match path_mode {
+        TutkPathMode::Auto => job.host.trim().parse().ok(),
+        TutkPathMode::CloudOnly | TutkPathMode::RelayOnly => None,
+    };
+    let result = stream_ttcode_frames_with_opts(
         &mut api,
         &job.serial,
         &job.code,
         firmware,
         lan_hint,
+        path_mode,
+        stop,
         None,
-        |frame| {
+        |frame, stats| {
             let bytes = frame.rgba.len();
             emit_latest(
                 tx,
-                Message::ChamberShot(Ok(ChamberResult::from_frame(bytes, frame))),
+                Message::ChamberShot(Ok(ChamberResult::from_frame_with_stats(
+                    bytes, frame, stats,
+                ))),
                 stop,
             )
         },
@@ -2110,13 +2268,14 @@ pub(crate) struct CameraJob {
     pub firmware: String,
     pub pref: CameraTransportPref,
     pub rtsp_disabled: bool,
+    pub generation: u64,
 }
 
 impl CameraJob {
     /// Subscription stability key: ignore volatile `host` / `firmware` when cloud serial is active
     /// (unless user explicitly forced LAN RTSPS) so dynamic `lan_ip`/`ota_version` telemetry never
     /// churn-respawns the camera stream.
-    fn identity_key(&self) -> (&str, &str, CameraTransportPref, bool, bool, &str) {
+    fn identity_key(&self) -> (&str, &str, CameraTransportPref, bool, bool, &str, u64) {
         let stable_host = if self.serial.is_empty()
             || self.token.is_empty()
             || self.pref == CameraTransportPref::RtspsLan
@@ -2132,6 +2291,7 @@ impl CameraJob {
             self.rtsp_disabled,
             !self.token.is_empty(),
             self.code.as_str(),
+            self.generation,
         )
     }
 }
@@ -2226,6 +2386,7 @@ mod tests {
             firmware: "01.03.00.00".into(),
             pref: CameraTransportPref::Auto,
             rtsp_disabled: true,
+            generation: 0,
         };
         let started = Instant::now();
         let handle = std::thread::spawn(move || camera_worker(job, tx, stop));
@@ -2266,6 +2427,7 @@ mod tests {
             firmware: String::new(),
             pref: CameraTransportPref::Auto,
             rtsp_disabled: true,
+            generation: 0,
         };
         let mut with_telemetry = base.clone();
         with_telemetry.host = "192.168.1.165".into();
@@ -2273,8 +2435,65 @@ mod tests {
         assert!(base == with_telemetry);
 
         let mut switched_pref = with_telemetry.clone();
-        switched_pref.pref = CameraTransportPref::Tutk;
+        switched_pref.pref = CameraTransportPref::CloudTutk;
         assert!(base != switched_pref);
+
+        let mut reconnected = base.clone();
+        reconnected.generation = 1;
+        assert!(base != reconnected);
+    }
+
+    #[test]
+    fn camera_stats_line_and_cloud_notes_format_cleanly() {
+        assert_eq!(
+            initial_camera_note(
+                "31B00A000000001",
+                "192.168.1.165",
+                "12345678",
+                CameraTransportPref::CloudTutk,
+                false,
+            ),
+            CAMERA_CLOUD_P2P
+        );
+        assert_eq!(
+            initial_camera_note(
+                "31B00A000000001",
+                "192.168.1.165",
+                "12345678",
+                CameraTransportPref::CloudRelay,
+                false,
+            ),
+            CAMERA_CLOUD_RELAY
+        );
+        let live_line = format_camera_stats_line(1680, 1080, true, false, 29.8, 120, 2);
+        assert_eq!(live_line, "1680×1080 · 29.8 fps · #120 · FEC+2 · live");
+        assert_eq!(
+            format_camera_stats_line(0, 0, true, false, 0.0, 0, 0),
+            "connecting…"
+        );
+        assert_eq!(
+            format_camera_stats_line(0, 0, false, false, 0.0, 0, 0),
+            "no frame"
+        );
+    }
+
+    #[test]
+    fn camera_preview_rgba_downscales_1080p_below_iced_sync_threshold() {
+        // 1680x1080 = 7.25 MiB > 2 MiB -> 2x2 box filter to 840x540 = 1.81 MiB (< 2 MiB)
+        let mut src = vec![0u8; 1680 * 1080 * 4];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&[80, 160, 240, 255]);
+        }
+        let (dw, dh, out) = camera_preview_rgba(1680, 1080, src);
+        assert_eq!((dw, dh), (840, 540));
+        assert!(out.len() < ICED_MAX_SYNC_RGBA_BYTES);
+        assert_eq!(&out[0..4], &[80, 160, 240, 255]);
+
+        // Smaller frames pass through untouched.
+        let small = vec![12u8; 320 * 240 * 4];
+        let (sw, sh, sout) = camera_preview_rgba(320, 240, small);
+        assert_eq!((sw, sh), (320, 240));
+        assert_eq!(sout.len(), 320 * 240 * 4);
     }
 
     #[test]

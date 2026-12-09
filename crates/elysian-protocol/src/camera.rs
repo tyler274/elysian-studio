@@ -29,6 +29,58 @@ pub enum CameraError {
     Io(#[from] std::io::Error),
 }
 
+/// Active transport path delivering live camera frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CameraTransport {
+    TutkLan,
+    TutkP2p,
+    TutkRelay,
+    Agora,
+    RtspsLan,
+    JpegLan,
+}
+
+impl CameraTransport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TutkLan => "LAN TUTK",
+            Self::TutkP2p => "Cloud TUTK (P2P)",
+            Self::TutkRelay => "Cloud TUTK (Relay)",
+            Self::Agora => "Cloud Agora",
+            Self::RtspsLan => "LAN RTSPS :322",
+            Self::JpegLan => "LAN JPEG :6000",
+        }
+    }
+
+    pub fn is_cloud(self) -> bool {
+        matches!(self, Self::TutkP2p | Self::TutkRelay | Self::Agora)
+    }
+}
+
+/// Per-frame transport and FEC statistics delivered alongside decoded video frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CameraFrameStats {
+    pub transport: Option<CameraTransport>,
+    pub fec_recovered: usize,
+    pub fec_lost: usize,
+    pub frames_dropped: usize,
+}
+
+/// Construct an OpenH264 decoder configured for continuous live streaming.
+///
+/// `openh264` 0.9 defaults to `Flush::Auto`, which calls `flush_frame()` whenever
+/// `decode_frame_no_delay()` returns `iBufferStatus == 0` (e.g. on an initial
+/// High-Profile SPS+PPS+IDR access unit). On Bambu H2C/P2S streams (`profile_idc=100`,
+/// `ref_list_size=3`), premature flushing exhausts the DPB slots on frame 4 of every
+/// GOP (`dsOutOfMemory` / `ERR_INFO_REF_COUNT_OVERFLOW`, dropping ~90% of frames).
+/// `Flush::NoFlush` keeps the DPB intact and decodes full 1680×1080 @ 30 fps cleanly.
+pub(crate) fn new_h264_decoder() -> Result<openh264::decoder::Decoder, CameraError> {
+    let config = openh264::decoder::DecoderConfig::new()
+        .flush_after_decode(openh264::decoder::Flush::NoFlush);
+    openh264::decoder::Decoder::with_api_config(openh264::OpenH264API::from_source(), config)
+        .map_err(|err| CameraError::Message(err.to_string()))
+}
+
 pub fn auth_packet(access_code: &str) -> [u8; 80] {
     let mut pkt = [0u8; 80];
     pkt[0..4].copy_from_slice(&0x40u32.to_le_bytes());
@@ -186,7 +238,10 @@ pub fn tutk_url(uid: &str, authkey: &str, passwd: &str, region: &str) -> String 
     )
 }
 
-/// Studio `bambu:///agora?channel=&region=` (+ token/authkey/license when present).
+/// Studio `bambu:///agora?channel=&region=` (+ app/token/authkey/license when present).
+///
+/// Stock `libBambuSource.so` (`StaticAgoraLib::initAgora`) queries `app`, while Studio
+/// redacts `license=`; emit `app=` first and `license=` for compatibility.
 pub fn agora_url(channel: &str, region: &str, token: &str, authkey: &str, app_id: &str) -> String {
     let mut url = format!(
         "bambu:///agora?channel={}&region={}",
@@ -202,8 +257,11 @@ pub fn agora_url(channel: &str, region: &str, token: &str, authkey: &str, app_id
         url.push_str(&percent_encode_query(authkey));
     }
     if !app_id.is_empty() {
+        let enc = percent_encode_query(app_id);
+        url.push_str("&app=");
+        url.push_str(&enc);
         url.push_str("&license=");
-        url.push_str(&percent_encode_query(app_id));
+        url.push_str(&enc);
     }
     url
 }

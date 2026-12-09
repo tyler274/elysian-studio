@@ -39,18 +39,21 @@ use elysian_device::{AmsState, DeviceError, Frame, MachineState, PrintJob, Print
 use thiserror::Error;
 
 pub use agora::{
-    agora_ap_hosts, agora_area_code, agora_rdt_hello, app_id_from_token, encryption_config,
-    encryption_salt, on_encoded_video_frame, on_encoded_video_image_received, parse_agora_url,
-    stream_agora_frames, AgoraJoin, ChannelMediaOptions, EncodedVideoFrameInfo, EncryptionConfig,
-    RtcConnection, RtcEngineConfig, RtcSession, AREA_CODE_AS, AREA_CODE_CN, AREA_CODE_EU,
-    AREA_CODE_GLOB, AREA_CODE_NA, CLIENT_ROLE_AUDIENCE, CLIENT_ROLE_BROADCASTER,
-    ENCRYPTION_AES_128_GCM2, VIDEO_CODEC_H264, VIDEO_FRAME_TYPE_DELTA_FRAME,
+    agora_ap_hosts, agora_area_code, agora_rdt_ctrl_hello, agora_rdt_hello, app_id_from_token,
+    encryption_config, encryption_salt, find_user_agora_sdk, on_encoded_video_frame,
+    on_encoded_video_image_received, parse_agora_url, stream_agora_frames,
+    stream_agora_frames_with_opts, AgoraJoin, ChannelMediaOptions, EncodedVideoFrameInfo,
+    EncryptionConfig, RtcConnection, RtcEngineConfig, RtcSession, AREA_CODE_AS, AREA_CODE_CN,
+    AREA_CODE_EU, AREA_CODE_GLOB, AREA_CODE_IN, AREA_CODE_JP, AREA_CODE_NA, AREA_CODE_US,
+    CLIENT_ROLE_AUDIENCE, CLIENT_ROLE_BROADCASTER, ENCRYPTION_AES_128_GCM2,
+    ENCRYPTION_AES_256_GCM2, RDT_MTYPE_CTRL, RDT_MTYPE_SETUP, RDT_MTYPE_VIDEO,
+    RDT_PEER_TYPE_STUDIO, VIDEO_CODEC_H264, VIDEO_FRAME_TYPE_DELTA_FRAME,
 };
 pub use camera::{
     agora_url, auth_packet, capture_chamber, describe_rtsps, jpeg_payload_len, jpeg_to_frame,
     probe_rtsps, read_jpeg_frame, rtsps_url, snapshot_jpeg, snapshot_rtsps_frame,
-    stream_rtsps_frames, tutk_url, ChamberCapture, JpegStream, RtspsSession, LAN_CAMERA_PORT,
-    LAN_RTSPS_PORT,
+    stream_rtsps_frames, tutk_url, CameraFrameStats, CameraTransport, ChamberCapture, JpegStream,
+    RtspsSession, LAN_CAMERA_PORT, LAN_RTSPS_PORT,
 };
 pub use cloud::{
     cloud_mqtt_host, cloud_mqtt_user, load_cloud_session, load_cloud_session_default,
@@ -141,9 +144,10 @@ pub use tls::{
 pub use tunnel6000::{filter_entries_by_storage, infer_storage_from_path};
 pub use tutk::{
     for_each_jpeg as for_each_tutk_jpeg, iotc_masters, is_avc_sample, jpeg_from_av_sample,
-    stream_ttcode_frames, stream_ttcode_frames_with_readiness, stream_ttcode_jpegs,
-    tutk_download_file, tutk_list_files, tutk_region, tutk_request_media_ability, AvFrameInfo,
-    IotcPeer, TutkReadiness, TutkRegion, CODEC_H264, CODEC_HEVC, CODEC_MJPEG,
+    stream_ttcode_frames, stream_ttcode_frames_with_opts, stream_ttcode_frames_with_readiness,
+    stream_ttcode_jpegs, tutk_download_file, tutk_list_files, tutk_region,
+    tutk_request_media_ability, AvFrameInfo, IotcPeer, TutkPathMode, TutkReadiness, TutkRegion,
+    CODEC_H264, CODEC_HEVC, CODEC_MJPEG,
 };
 
 #[derive(Debug, Error)]

@@ -371,8 +371,7 @@ pub(crate) fn stream_frames(
         .get_ref()
         .set_read_timeout(Some(READ_POLL_TIMEOUT))?;
 
-    let mut decoder =
-        openh264::decoder::Decoder::new().map_err(|err| CameraError::Message(err.to_string()))?;
+    let mut decoder = crate::camera::new_h264_decoder()?;
 
     // Inject SDP sprop-parameter-sets (SPS/PPS) with Annex-B start codes before
     // the first IDR frame so openh264 decodes reliably on frame 1.

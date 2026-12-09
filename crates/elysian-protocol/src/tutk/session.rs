@@ -14,11 +14,13 @@ use elysian_device::Frame;
 use openh264::formats::YUVSource;
 use rand::RngCore;
 
-use crate::camera::{jpeg_to_frame, CameraError};
+use crate::camera::{
+    jpeg_to_frame, new_h264_decoder, CameraError, CameraFrameStats, CameraTransport,
+};
 use crate::cloud_api::CameraCreds;
 
 use super::fec;
-use super::iotc::{iotc_open_path, IotcConn, IotcPath, RecvAppData, UID_LEN};
+use super::iotc::{iotc_open_path_with_mode, IotcConn, IotcPath, RecvAppData, TutkPathMode, UID_LEN};
 
 pub const AV_ACCOUNT: &str = "admin";
 pub const AV_VERSION: u16 = 0x000b;
@@ -61,6 +63,9 @@ pub struct TutkSessionParams {
     pub relay_id: String,
     /// Optional known LAN IPv4 of the printer to target directly during discovery.
     pub lan_hint: Option<Ipv4Addr>,
+    /// Transport path selection (`Auto` = LAN+Cloud race, `CloudOnly` = skip LAN `:32761`,
+    /// `RelayOnly` = force `:3478` relay).
+    pub path_mode: TutkPathMode,
 }
 
 impl TutkSessionParams {
@@ -95,7 +100,16 @@ impl TutkSessionParams {
             region,
             relay_id,
             lan_hint,
+            path_mode: TutkPathMode::Auto,
         })
+    }
+
+    pub fn with_path_mode(mut self, mode: TutkPathMode) -> Self {
+        self.path_mode = mode;
+        if mode != TutkPathMode::Auto {
+            self.lan_hint = None;
+        }
+        self
     }
 }
 
@@ -160,7 +174,9 @@ pub fn parse_tutk_server_ready(report_json: &str) -> TutkReadiness {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let err_code = lv.get("err_code").and_then(|v| v.as_i64()).unwrap_or(0);
-            if result == "success" || (result.is_empty() && err_code == 0 && lv.get("reason").is_none()) {
+            if matches!(result.as_str(), "success" | "succeed")
+                || (result.is_empty() && err_code == 0 && lv.get("reason").is_none())
+            {
                 return TutkReadiness::Ready;
             }
             if result == "failed" || err_code != 0 {
@@ -774,9 +790,25 @@ pub struct TutkSession {
     pending_frames: std::collections::VecDeque<TutkFrame>,
 }
 
+fn sleep_cancellable(dur: Duration, cancelled: &AtomicBool) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        if !step.is_zero() {
+            std::thread::sleep(step);
+        }
+    }
+    !cancelled.load(Ordering::Relaxed)
+}
+
 #[allow(dead_code)]
 impl TutkSession {
-    /// Connect to the printer (racing LAN `:32761` vs master/rendezvous/relay),
+    /// Connect to the printer (honoring `params.path_mode`),
     /// complete DTLS 1.2 PSK, perform AV login, and start video (in `Video` mode).
     pub fn connect(
         params: TutkSessionParams,
@@ -789,32 +821,39 @@ impl TutkSession {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(CameraError::Message("TUTK connect cancelled".into()));
             }
-            let mut conn = match iotc_open_path(
+            let mut conn = match iotc_open_path_with_mode(
                 &params.uid,
                 &params.relay_id,
                 &params.region,
                 &params.authkey,
                 params.lan_hint,
+                params.path_mode,
                 cancelled,
             ) {
                 Ok(c) => c,
                 Err(err) => {
                     last_err = err;
-                    std::thread::sleep(Duration::from_millis(400));
+                    if !sleep_cancellable(Duration::from_millis(400), cancelled) {
+                        return Err(CameraError::Message("TUTK connect cancelled".into()));
+                    }
                     continue;
                 }
             };
             tracing::info!(
                 target: "elysian_protocol::tutk",
                 path = ?conn.path(),
+                path_mode = ?params.path_mode,
                 attempt,
                 "TUTK IOTC path established"
             );
 
-            if let Err(err) = conn.dtls_handshake(&params.passwd, AV_ACCOUNT) {
+            if let Err(err) = conn.dtls_handshake_cancellable(&params.passwd, AV_ACCOUNT, cancelled)
+            {
                 last_err = err;
                 conn.close();
-                std::thread::sleep(Duration::from_millis(400));
+                if !sleep_cancellable(Duration::from_millis(400), cancelled) {
+                    return Err(CameraError::Message("TUTK connect cancelled".into()));
+                }
                 continue;
             }
 
@@ -880,6 +919,23 @@ impl TutkSession {
 
     pub fn path(&self) -> IotcPath {
         self.conn.path()
+    }
+
+    pub fn transport(&self) -> CameraTransport {
+        match self.conn.path() {
+            IotcPath::Lan => CameraTransport::TutkLan,
+            IotcPath::P2p => CameraTransport::TutkP2p,
+            IotcPath::Relay => CameraTransport::TutkRelay,
+        }
+    }
+
+    pub fn stats(&self) -> CameraFrameStats {
+        CameraFrameStats {
+            transport: Some(self.transport()),
+            fec_recovered: self.fecs.recovered,
+            fec_lost: self.fecs.lost,
+            frames_dropped: self.frames_q.dropped,
+        }
     }
 
     pub fn is_framed(&self) -> bool {
@@ -1333,8 +1389,7 @@ pub struct TutkVideoDecoder {
 
 impl TutkVideoDecoder {
     pub fn new() -> Result<Self, CameraError> {
-        let h264 = openh264::decoder::Decoder::new()
-            .map_err(|err| CameraError::Message(err.to_string()))?;
+        let h264 = new_h264_decoder()?;
         Ok(Self { h264 })
     }
 
@@ -1370,6 +1425,23 @@ impl TutkVideoDecoder {
                             height: h as u32,
                             rgba,
                         });
+                    }
+                }
+                // If an IDR keyframe still errored (e.g. decoder wedged after severe loss or
+                // resolution switch), reinitialize OpenH264 cleanly and retry once.
+                if last_frame.is_none() && h264_is_keyframe(payload) {
+                    if let Ok(mut fresh) = new_h264_decoder() {
+                        if let Ok(Some(yuv)) = fresh.decode(payload) {
+                            let (w, h) = yuv.dimensions();
+                            let mut rgba = vec![0u8; yuv.rgba8_len()];
+                            yuv.write_rgba8(&mut rgba);
+                            last_frame = Some(Frame {
+                                width: w as u32,
+                                height: h as u32,
+                                rgba,
+                            });
+                        }
+                        self.h264 = fresh;
                     }
                 }
                 Ok(last_frame)
@@ -1412,37 +1484,123 @@ pub(crate) fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
 
 /// Stream decoded RGBA frames from a minted TUTK `CameraCreds` over our native
 /// clean-room TUTK client.
+#[allow(dead_code)]
 pub fn stream_tutk_frames(
     creds: &CameraCreds,
     lan_hint: Option<Ipv4Addr>,
     mut on_frame: impl FnMut(Frame) -> bool,
 ) -> Result<(), CameraError> {
-    let params = TutkSessionParams::from_creds(creds, lan_hint)?;
     let cancelled = Arc::new(AtomicBool::new(false));
-    let mut session = TutkSession::connect(params, TutkMode::Video, &cancelled)?;
+    stream_tutk_frames_with_opts(
+        creds,
+        lan_hint,
+        TutkPathMode::Auto,
+        &cancelled,
+        |frame, _stats| on_frame(frame),
+    )
+}
+
+/// Stream decoded RGBA frames + live transport/FEC stats from a minted TUTK `CameraCreds`,
+/// honoring `path_mode` (`Auto` / `CloudOnly` / `RelayOnly`) and cooperative `cancelled`.
+///
+/// Decouples UDP/DTLS/FEC packet reception and transport ACKs onto a dedicated `tutk-rx`
+/// thread so H.264 decoding, YUV→RGBA conversion, and UI delivery never stall the socket
+/// or overflow the kernel UDP receive buffer.
+pub fn stream_tutk_frames_with_opts(
+    creds: &CameraCreds,
+    lan_hint: Option<Ipv4Addr>,
+    path_mode: TutkPathMode,
+    cancelled: &Arc<AtomicBool>,
+    mut on_frame: impl FnMut(Frame, CameraFrameStats) -> bool,
+) -> Result<(), CameraError> {
+    let params = TutkSessionParams::from_creds(creds, lan_hint)?.with_path_mode(path_mode);
+    let mut session = TutkSession::connect(params, TutkMode::Video, cancelled)?;
     let mut decoder = TutkVideoDecoder::new()?;
 
-    let mut consecutive_timeouts = 0usize;
-    loop {
-        match session.next_frame(Duration::from_secs(5), &cancelled)? {
-            Some(raw) => {
-                consecutive_timeouts = 0;
-                if let Some(frame) = decoder.decode(&raw.data)? {
-                    if !on_frame(frame) {
-                        return Ok(());
+    let rx_stop = Arc::new(AtomicBool::new(false));
+    let rx_stop_thread = Arc::clone(&rx_stop);
+    let rx_cancelled = Arc::clone(cancelled);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(TutkFrame, CameraFrameStats)>(120);
+
+    let rx_handle = std::thread::Builder::new()
+        .name("tutk-rx".into())
+        .spawn(move || -> Result<(), CameraError> {
+            let mut consecutive_timeouts = 0usize;
+            while !rx_stop_thread.load(Ordering::Relaxed)
+                && !rx_cancelled.load(Ordering::Relaxed)
+            {
+                match session.next_frame(Duration::from_millis(500), &rx_stop_thread)? {
+                    Some(raw) => {
+                        consecutive_timeouts = 0;
+                        let stats = session.stats();
+                        match tx.try_send((raw, stats)) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                // Consumer is saturated; keep draining the UDP socket and sending
+                                // ACKs so the kernel receive buffer does not drop FEC slices.
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    None => {
+                        if rx_stop_thread.load(Ordering::Relaxed)
+                            || rx_cancelled.load(Ordering::Relaxed)
+                        {
+                            return Ok(());
+                        }
+                        consecutive_timeouts += 1;
+                        if consecutive_timeouts >= 30 {
+                            return Err(CameraError::Message(
+                                "TUTK video stream stalled (no frames for 15 s)".into(),
+                            ));
+                        }
                     }
                 }
             }
-            None => {
-                consecutive_timeouts += 1;
-                if consecutive_timeouts >= 3 {
-                    return Err(CameraError::Message(
-                        "TUTK video stream stalled (no frames for 15 s)".into(),
-                    ));
+            Ok(())
+        })
+        .map_err(|err| CameraError::Message(format!("spawn tutk-rx thread: {err}")))?;
+
+    let mut decode_err: Option<CameraError> = None;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((raw, stats)) => match decoder.decode(&raw.data) {
+                Ok(Some(frame)) => {
+                    if !on_frame(frame, stats) {
+                        break;
+                    }
                 }
-            }
+                Ok(None) => {}
+                Err(err) => {
+                    decode_err = Some(err);
+                    break;
+                }
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+
+    // Signal clean teardown and join so `TutkSession::drop` sends STOP + IOTC goodbye
+    // before we return to the caller.
+    rx_stop.store(true, Ordering::Release);
+    drop(rx);
+    let rx_res = rx_handle
+        .join()
+        .unwrap_or_else(|_| Err(CameraError::Message("tutk-rx thread panicked".into())));
+
+    if let Some(err) = decode_err {
+        return Err(err);
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    rx_res
 }
 
 /// Stream raw JPEG payloads over a native TUTK session (for MJPEG TUTK printers).

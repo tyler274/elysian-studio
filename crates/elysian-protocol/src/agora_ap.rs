@@ -6,6 +6,8 @@
 
 use std::io::{Read, Write};
 use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::read::DeflateDecoder;
@@ -18,9 +20,9 @@ use elysian_device::Frame;
 
 use crate::agora::{
     encryption_config, on_encoded_video_frame, AgoraJoin, RtcSession, AREA_CODE_AS, AREA_CODE_CN,
-    AREA_CODE_EU, AREA_CODE_NA, CLIENT_ROLE_AUDIENCE,
+    AREA_CODE_EU, AREA_CODE_NA, AREA_CODE_US, CLIENT_ROLE_AUDIENCE, ENCRYPTION_AES_256_GCM2,
 };
-use crate::camera::CameraError;
+use crate::camera::{new_h264_decoder, CameraError};
 use crate::https;
 use crate::rtsps::{rtp_payload, H264Depay};
 
@@ -46,7 +48,7 @@ pub fn webcs_hosts(area: u32) -> &'static [&'static str] {
         ],
         AREA_CODE_AS => &["ap-web-1-asia.agora.io", "ap-web-2-asia.agora.io"],
         AREA_CODE_EU => &["ap-web-1-europe.agora.io", "ap-web-2-europe.agora.io"],
-        AREA_CODE_NA => &[
+        AREA_CODE_NA | AREA_CODE_US => &[
             "ap-web-1-north-america.agora.io",
             "webrtc2-ap-web-1.agora.io",
             "webrtc2-2.ap.sd-rtn.com",
@@ -64,7 +66,7 @@ pub fn web_area_name(area: u32) -> &'static str {
         AREA_CODE_CN => "CHINA",
         AREA_CODE_AS => "ASIA",
         AREA_CODE_EU => "EUROPE",
-        AREA_CODE_NA => "NORTH_AMERICA",
+        AREA_CODE_NA | AREA_CODE_US => "NORTH_AMERICA",
         _ => "GLOBAL",
     }
 }
@@ -100,7 +102,12 @@ pub fn encode_sdp_endpoint_request(join: &AgoraJoin, session: &RtcSession) -> Ve
     put_str(&mut signal, 12, role);
     put_u64(&mut signal, 19, unix_ms());
     if let Some(enc) = encryption_config(join) {
-        put_str(&mut signal, 21, "aes-128-gcm2");
+        let mode_name = if enc.mode == ENCRYPTION_AES_256_GCM2 {
+            "aes-256-gcm2"
+        } else {
+            "aes-128-gcm2"
+        };
+        put_str(&mut signal, 21, mode_name);
         put_str(&mut signal, 22, &enc.key);
         put_bool(&mut signal, 23, true);
         put_str(
@@ -316,8 +323,8 @@ pub fn encode_vos_login(join: &AgoraJoin, session: &RtcSession, edge: &VosEdge) 
     put_str(&mut msg, 7, &join.channel);
     put_str(&mut msg, 8, &join.app_id);
     put_str(&mut msg, 9, &join.token);
-    if session.encryption.is_some() {
-        put_u32(&mut msg, 10, 7); // AES_128_GCM2
+    if let Some(enc) = &session.encryption {
+        put_u32(&mut msg, 10, enc.mode);
     }
     let mut framed = Vec::with_capacity(4 + msg.len());
     framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());
@@ -326,17 +333,42 @@ pub fn encode_vos_login(join: &AgoraJoin, session: &RtcSession, edge: &VosEdge) 
     framed
 }
 
+#[allow(dead_code)]
 pub fn stream_vos_frames(
     join: &AgoraJoin,
     session: &RtcSession,
+    on_frame: impl FnMut(Frame) -> bool,
+) -> Result<(), CameraError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    stream_vos_frames_cancellable(join, session, &cancelled, on_frame)
+}
+
+pub fn stream_vos_frames_cancellable(
+    join: &AgoraJoin,
+    session: &RtcSession,
+    cancelled: &Arc<AtomicBool>,
     mut on_frame: impl FnMut(Frame) -> bool,
 ) -> Result<(), CameraError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let edges = choose_server(join, session)?;
-    let mut decoder = Decoder::new().map_err(|err| CameraError::Message(err.to_string()))?;
+    let mut decoder = new_h264_decoder()?;
     let mut depay = H264Depay::default();
     let mut last = String::from("no VOS edge");
     for edge in &edges {
-        match subscribe_edge(edge, join, session, &mut decoder, &mut depay, &mut on_frame) {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match subscribe_edge(
+            edge,
+            join,
+            session,
+            cancelled,
+            &mut decoder,
+            &mut depay,
+            &mut on_frame,
+        ) {
             Ok(()) => return Ok(()),
             Err(err) => last = err.to_string(),
         }
@@ -350,12 +382,13 @@ fn subscribe_edge(
     edge: &VosEdge,
     join: &AgoraJoin,
     session: &RtcSession,
+    cancelled: &AtomicBool,
     decoder: &mut Decoder,
     depay: &mut H264Depay,
     on_frame: &mut impl FnMut(Frame) -> bool,
 ) -> Result<(), CameraError> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.set_read_timeout(Some(Duration::from_millis(800)))?;
+    sock.set_read_timeout(Some(Duration::from_millis(100)))?;
     sock.set_write_timeout(Some(Duration::from_secs(2)))?;
     let addr = format!("{}:{}", edge.ip, edge.port);
     sock.connect(&addr)?;
@@ -365,7 +398,7 @@ fn subscribe_edge(
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut buf = [0u8; 2048];
     let mut saw = false;
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
         let n = match sock.recv(&mut buf) {
             Ok(n) => n,
             Err(err)
@@ -388,7 +421,7 @@ fn subscribe_edge(
             }
         }
     }
-    if saw {
+    if cancelled.load(Ordering::Relaxed) || saw {
         Ok(())
     } else {
         Err(CameraError::Message(format!(
