@@ -109,14 +109,25 @@ impl App {
 
     /// Offscreen iced_wgpu screenshot at [`WINDOW_SIZE`]. `None` without an adapter.
     pub fn screenshot_rgba(&self) -> Option<Vec<u8>> {
+        self.screenshot_rgba_sized(WINDOW_SIZE.width as u32, WINDOW_SIZE.height as u32)
+    }
+
+    /// Offscreen iced_wgpu screenshot at an explicit `(width, height)` resolution
+    /// (e.g. `1280×800` for UX verification captures). `None` without an adapter.
+    pub fn screenshot_rgba_sized(&self, width: u32, height: u32) -> Option<Vec<u8>> {
+        static RENDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         elysian_gpu::force_vulkan_env();
+        theme::set_active(self.prefs_state.prefs.appearance);
+        let tokens = theme::tokens();
+        let active_theme = self.theme();
         let mut renderer = pollster::block_on(iced::Renderer::new(
             Font::DEFAULT,
             Pixels::from(theme::BODY_SIZE),
             Some("wgpu"),
         ))?;
         let mut ui = self.view();
-        let bounds = Size::new(WINDOW_SIZE.width, WINDOW_SIZE.height);
+        let bounds = Size::new(width as f32, height as f32);
         let mut tree = Tree::new(ui.as_widget());
         let node = ui.as_widget_mut().layout(
             &mut tree,
@@ -128,9 +139,9 @@ impl App {
         ui.as_widget().draw(
             &tree,
             &mut renderer,
-            &theme::studio(),
+            &active_theme,
             &renderer::Style {
-                text_color: theme::TEXT,
+                text_color: tokens.text,
             },
             Layout::new(&node),
             mouse::Cursor::Unavailable,
@@ -138,9 +149,9 @@ impl App {
         );
         Some(Headless::screenshot(
             &mut renderer,
-            Size::new(WINDOW_SIZE.width as u32, WINDOW_SIZE.height as u32),
+            Size::new(width, height),
             1.0,
-            theme::HEADER,
+            tokens.header,
         ))
     }
 }
@@ -291,20 +302,19 @@ pub fn sidebar_is_width(rgba: &[u8], width: u32, height: u32) -> bool {
     if w < 32 {
         return false;
     }
+    let tokens = theme::tokens();
     let mut hits = 0u32;
     let mid = (height as usize / 2).min(height.saturating_sub(1) as usize);
     for y in mid.saturating_sub(40)..mid.saturating_add(40).min(height as usize) {
-        for x in [
-            w.saturating_sub(8),
-            w.saturating_sub(16),
-            w.saturating_sub(24),
-        ] {
+        for x in [8usize, 16, 24] {
             if x >= w {
                 continue;
             }
             let i = (y * w + x) * 4;
             if let Some(px) = rgba.get(i..i + 4) {
-                if color_near(px, theme::SIDEBAR, 80)
+                if color_near(px, tokens.sidebar, 80)
+                    || color_near(px, tokens.card, 80)
+                    || color_near(px, theme::SIDEBAR, 80)
                     || color_near(px, theme::CARD, 80)
                     || chroma_sidebar(px)
                 {
@@ -317,7 +327,16 @@ pub fn sidebar_is_width(rgba: &[u8], width: u32, height: u32) -> bool {
 }
 
 fn chroma_sidebar(px: &[u8]) -> bool {
-    px.len() >= 3 && px[0] < 70 && px[1] < 70 && px[2] < 80 && px[1] >= px[0]
+    if px.len() < 3 {
+        return false;
+    }
+    let dark_neutral = px[0] < 70 && px[1] < 70 && px[2] < 80 && px[1] >= px[0];
+    let light_neutral = px[0] > 210
+        && px[1] > 210
+        && px[2] > 210
+        && px[0].abs_diff(px[1]) < 16
+        && px[1].abs_diff(px[2]) < 16;
+    dark_neutral || light_neutral
 }
 
 #[cfg(test)]
