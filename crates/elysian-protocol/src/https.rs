@@ -10,7 +10,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Stream};
 use thiserror::Error;
 
-use crate::tls::{install_ring_provider, lan_client_config, TlsError};
+use crate::tls::{cloud_client_config, install_ring_provider, TlsError};
 
 #[derive(Debug, Error)]
 pub enum HttpsError {
@@ -69,7 +69,7 @@ pub fn request(
     body: Option<&[u8]>,
 ) -> Result<HttpsResponse, HttpsError> {
     install_ring_provider();
-    let config = lan_client_config()?;
+    let config = cloud_client_config()?;
     let name = ServerName::try_from(host.to_string())
         .map_err(|err| HttpsError::Message(format!("server name {host}: {err}")))?;
     let mut tcp = TcpStream::connect((host, 443))?;

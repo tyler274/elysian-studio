@@ -2,6 +2,8 @@
 //!
 //! Does **not** dlopen `libbambu_networking` and does **not** ship PEMs.
 //! Tokens live under `$XDG_CONFIG_HOME/elysian-studio` (never logged).
+//! Cloud MQTT uses WebPKI TLS (`cloud_client_config`) and signs privileged commands
+//! via `maybe_sign_ex` with automatic once-per-session `app_cert_install` + `84033545` retry.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,15 +11,23 @@ use std::time::Duration;
 use elysian_device::{AmsState, DeviceError, Frame, MachineState, PrintJob, PrinterBackend};
 
 use crate::cloud_api::{md5_hex, CloudApi};
-use crate::credentials::{default_config_dir, CredentialError};
-use crate::lan_mqtt::{self, BrokerAuth};
+use crate::credentials::{
+    default_config_dir, load_device_cert, load_from_dir, save_device_cert, CredentialError,
+    SlicerCredentials,
+};
+use crate::lan_mqtt::{
+    self, clear_app_cert_installed, is_app_cert_installed, mark_app_cert_installed,
+    report_needs_cert_install, report_rejected, BrokerAuth,
+};
 use crate::mqtt::{
-    ams_change_filament, ams_filament_drying, chamber_light, chamber_light2, hms_ignore,
-    hms_resume, hms_stop, next_sequence_id, pause, print_speed, project_file_cloud_opts, resume,
-    set_bed_temp, set_fan, set_nozzle_temp, skip_objects, stop, ProjectFileOpts, AMS_DRY_MODE_OFF,
-    AMS_DRY_MODE_ON_TIME, LAN_MQTT_PORT,
+    ams_change_filament, ams_filament_drying, app_cert_install, chamber_light, chamber_light2,
+    hms_ignore, hms_resume, hms_stop, next_sequence_id, parse_printer_cert, pause, print_speed,
+    project_file_cloud_opts, resume, set_bed_temp, set_fan, set_nozzle_temp, skip_objects, stop,
+    ProjectFileOpts, AMS_DRY_MODE_OFF, AMS_DRY_MODE_ON_TIME, LAN_MQTT_PORT,
 };
 use crate::pack::{pack_gcode_3mf, sanitize_remote_name};
+use crate::session::bump_sequence_id;
+use crate::signing::{maybe_sign_ex, would_sign};
 
 /// Cloud MQTT username is `u_{uid}` (OpenBambuAPI / Home Assistant).
 /// Numeric Studio/API uids are stored without the prefix.
@@ -187,6 +197,7 @@ pub fn save_cloud_session(
 #[derive(Debug, Clone)]
 pub struct CloudBackend {
     pub session: CloudSession,
+    pub credentials: SlicerCredentials,
     pub ams_mapping: Vec<i32>,
     pub project_opts: ProjectFileOpts,
     pub config_dir: PathBuf,
@@ -194,11 +205,14 @@ pub struct CloudBackend {
 
 impl CloudBackend {
     pub fn new(session: CloudSession) -> Self {
+        let config_dir = default_config_dir();
+        let credentials = load_from_dir(&config_dir).unwrap_or_default();
         Self {
             session,
+            credentials,
             ams_mapping: Vec::new(),
             project_opts: ProjectFileOpts::default(),
-            config_dir: default_config_dir(),
+            config_dir,
         }
     }
 
@@ -212,12 +226,19 @@ impl CloudBackend {
                     .into(),
             ));
         }
+        let credentials = load_from_dir(&dir).unwrap_or_default();
         Ok(Self {
             session,
+            credentials,
             ams_mapping: Vec::new(),
             project_opts: ProjectFileOpts::default(),
             config_dir: dir,
         })
+    }
+
+    pub fn with_credentials(mut self, credentials: SlicerCredentials) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     pub fn with_ams_mapping(mut self, mapping: Vec<i32>) -> Self {
@@ -255,10 +276,107 @@ impl CloudBackend {
         DeviceError::Message(err.to_string())
     }
 
-    async fn publish_cmd(&self, payload: &str) -> Result<(), DeviceError> {
-        lan_mqtt::publish_raw(self.auth(), payload.as_bytes(), Duration::from_secs(5))
-            .await
+    async fn ensure_app_cert_installed_on(&self, auth: &BrokerAuth<'_>) -> Result<(), DeviceError> {
+        let serial = auth.serial;
+        if is_app_cert_installed("cloud", serial) || !self.credentials.can_install_app_cert() {
+            return Ok(());
+        }
+        let payload = app_cert_install(
+            next_sequence_id(),
+            self.credentials.cert_pem.as_deref().unwrap_or(""),
+            self.credentials.crl_pem.as_deref().unwrap_or(""),
+        );
+        let report = lan_mqtt::publish_raw(
+            BrokerAuth {
+                host: auth.host,
+                port: auth.port,
+                user: auth.user.clone(),
+                password: auth.password,
+                serial: auth.serial,
+            },
+            payload.as_bytes(),
+            Duration::from_secs(8),
+        )
+        .await
+        .map_err(Self::map_err)?;
+        if let Some(body) = report {
+            if let Some(pem) = parse_printer_cert(&body) {
+                if !serial.is_empty() {
+                    let _ = save_device_cert(&self.config_dir, serial, &pem);
+                }
+            }
+            if !report_rejected(&body) {
+                mark_app_cert_installed("cloud", serial);
+            }
+        }
+        Ok(())
+    }
+
+    async fn publish_signed_on(
+        &self,
+        auth: BrokerAuth<'_>,
+        payload: &str,
+        secured: bool,
+        wait: Duration,
+    ) -> Result<Option<String>, DeviceError> {
+        let needs_sign = would_sign(payload, &self.credentials);
+        if needs_sign {
+            self.ensure_app_cert_installed_on(&auth).await?;
+        }
+        let device_cert = load_device_cert(&self.config_dir, auth.serial)
+            .ok()
+            .flatten();
+        let wire = maybe_sign_ex(payload, &self.credentials, device_cert.as_deref(), secured)
             .map_err(Self::map_err)?;
+        let mut report = lan_mqtt::publish_raw(
+            BrokerAuth {
+                host: auth.host,
+                port: auth.port,
+                user: auth.user.clone(),
+                password: auth.password,
+                serial: auth.serial,
+            },
+            wire.as_bytes(),
+            wait,
+        )
+        .await
+        .map_err(Self::map_err)?;
+
+        // Retry once on 84033545 if the printer rebooted and wiped its RAM trust store.
+        if needs_sign
+            && report
+                .as_deref()
+                .is_some_and(report_needs_cert_install)
+            && self.credentials.can_install_app_cert()
+        {
+            clear_app_cert_installed("cloud", auth.serial);
+            self.ensure_app_cert_installed_on(&auth).await?;
+            let fresh_cert = load_device_cert(&self.config_dir, auth.serial)
+                .ok()
+                .flatten();
+            let bumped = bump_sequence_id(payload);
+            let wire2 =
+                maybe_sign_ex(&bumped, &self.credentials, fresh_cert.as_deref(), secured)
+                    .map_err(Self::map_err)?;
+            report = lan_mqtt::publish_raw(auth, wire2.as_bytes(), wait)
+                .await
+                .map_err(Self::map_err)?;
+        }
+
+        if let Some(ref body) = report {
+            if report_rejected(body) {
+                return Err(DeviceError::Message(format!(
+                    "printer rejected cloud command: {body}"
+                )));
+            }
+        }
+        Ok(report)
+    }
+
+    async fn publish_cmd(&self, payload: &str) -> Result<(), DeviceError> {
+        let secured = self.credentials.can_sign();
+        self.publish_signed_on(self.auth(), payload, secured, Duration::from_secs(5))
+            .await?;
         Ok(())
     }
 }
@@ -271,7 +389,7 @@ impl PrinterBackend for CloudBackend {
     async fn start_print(&self, job: PrintJob) -> Result<(), DeviceError> {
         if !self.session.has_bearer() {
             return Err(DeviceError::Message(
-                "cloud upload needs a Bearer token (Import Studio or device login)".into(),
+                "cloud upload needs a Bearer token (Import Studio or login)".into(),
             ));
         }
         let stem = sanitize_remote_name(&job.filename);
@@ -296,7 +414,7 @@ impl PrinterBackend for CloudBackend {
             ));
         }
         tracing::info!(
-            "cloud upload {} ({} bytes) → MQTT project_file",
+            "cloud upload {} ({} bytes) → signed MQTT project_file",
             remote,
             archive.len()
         );
@@ -310,7 +428,8 @@ impl PrinterBackend for CloudBackend {
             &self.ams_mapping,
             self.project_opts,
         );
-        lan_mqtt::publish_raw(
+        let secured = self.credentials.can_sign();
+        self.publish_signed_on(
             BrokerAuth {
                 host: cloud_mqtt_host(&session.region),
                 port: LAN_MQTT_PORT,
@@ -318,11 +437,11 @@ impl PrinterBackend for CloudBackend {
                 password: session.access_token.as_str(),
                 serial: session.serial.as_str(),
             },
-            payload.as_bytes(),
+            &payload,
+            secured,
             Duration::from_secs(8),
         )
-        .await
-        .map_err(Self::map_err)?;
+        .await?;
         Ok(())
     }
 
