@@ -3138,3 +3138,75 @@ fn pressure_advance_and_bambu_m106_p1_fan_are_emitted_and_parsed() {
         "T0 and T1 must map to filament_id 0 and 1 without colliding on T1 -> 0"
     );
 }
+
+#[test]
+fn tool_ordering_lookahead_and_flush_accounting_match_bambu_studio() {
+    // Layer 0 uses T0 + T1 + T2; Layer 1 uses ONLY T2.
+    // Look-ahead must finish Layer 0 with T2 so Layer 1 emits 0 toolchanges (total 2, not 3).
+    let mut settings = SliceSettings::default();
+    settings.filament_count = 3;
+    settings.filament_map = vec![1, 1, 1];
+    settings.enable_prime_tower = true;
+    settings.prime_tower_width_mm = 25.0;
+    settings.wipe = true;
+    settings.wipe_distance_mm = 1.0;
+    settings.retraction_length_mm = 0.8;
+    settings.infill_density = 0.0;
+    settings.top_shell_layers = 0;
+    settings.bottom_shell_layers = 0;
+    settings.skirt_loops = 0;
+    settings.brim_width_mm = 0.0;
+
+    let mut m0 = TriangleMesh::cube(4.0);
+    // m0 and m1 span layer 0 only (0.2mm); m2 spans 10 layers (2.0mm).
+    // Passing [v0, v2, v1] puts T2 before T1 in naive region order; look-ahead
+    // must reorder Layer 0 to T0 -> T1 -> T2 so Layers 1..9 need 0 toolchanges (total 2, not 3).
+    for v in &mut m0.vertices {
+        v.z *= 0.05;
+    }
+    let mut m1 = m0.clone();
+    m1.translate(glam::Vec3::new(10.0, 0.0, 0.0));
+    let mut m2 = TriangleMesh::cube(4.0);
+    for v in &mut m2.vertices {
+        v.z *= 0.5;
+    }
+    m2.translate(glam::Vec3::new(20.0, 0.0, 0.0));
+
+    let mut v0 = elysian_model::ModelVolume::model_part("a", m0, 1);
+    v0.config.insert("extruder".into(), "1".into());
+    let mut v1 = elysian_model::ModelVolume::model_part("b", m1, 2);
+    v1.config.insert("extruder".into(), "2".into());
+    let mut v2 = elysian_model::ModelVolume::model_part("c", m2, 3);
+    v2.config.insert("extruder".into(), "3".into());
+
+    let sliced = slice_volumes(&[v0, v2, v1], &settings).unwrap();
+    let (gcode, tp) =
+        crate::write_gcode_and_process(&settings, &sliced, &crate::GcodeOptions::default())
+            .unwrap();
+    assert_eq!(
+        tp.toolchange_count, 2,
+        "look-ahead should reorder Layer 0 to T0->T1->T2 so upper T2-only layers need 0 swaps; got {}",
+        tp.toolchange_count
+    );
+    // Prime tower internal moves should not wipe between adjacent tower paths.
+    let pt_wipes = feature_retract_count(&gcode, "Prime tower");
+    assert!(
+        pt_wipes <= 4,
+        "prime tower should suppress internal retracts/wipes, got {pt_wipes}"
+    );
+
+    // Processor must ignore pre-layer start-gcode FLUSH_START purges and count post-layer flushes.
+    let flush_sample = "; FLUSH_START\nM83\nG1 E50.0 F300\n; FLUSH_END\n; CHANGE_LAYER\nG1 X0 Y0 Z0.2 F6000\nG1 X10 Y0 E2.0 F1800\n; FLUSH_START\nG1 E30.0 F300\n; FLUSH_END\n";
+    let stats = crate::process_gcode(flush_sample, &settings);
+    let tp_flush = crate::process_gcode_moves(flush_sample, &settings);
+    assert!(
+        (stats.filament_mm - 32.0).abs() < 1e-6,
+        "expected 2mm XY + 30mm post-layer flush (excluding 50mm start-gcode purge), got {}",
+        stats.filament_mm
+    );
+    assert!(
+        (tp_flush.summary.filament_mm - 32.0).abs() < 1e-6,
+        "process_gcode_moves should match process_gcode: {}",
+        tp_flush.summary.filament_mm
+    );
+}

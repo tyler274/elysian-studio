@@ -34,18 +34,21 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
     } else {
         inner
     };
-    let mut spacing = (line * 2.2).max(line);
+    // C++ `WipeTower`: sparse stabilization shell on non-toolchange layers (~4–5mm
+    // hatch) and a focused prime strip sized by `filament_prime_volume` (mm³) on
+    // toolchange layers — instead of triple-stacking dense 35×35mm grids.
+    let mut sparse_spacing = (line * 9.0).max(3.6);
     if settings.prime_tower_enable_framework {
-        spacing *= 2.0;
+        sparse_spacing *= 1.5;
     }
-    // Flush-volume matrix and `filament_prime_volume` (mm³) densify the hatch.
     let flush_scale = (settings.max_flush_volume_mm3() / 800.0).max(1.0).sqrt();
     let prime_scale = if settings.filament_prime_volume > 1e-6 {
         (settings.filament_prime_volume / 45.0).clamp(0.5, 4.0).sqrt()
     } else {
         1.0
     };
-    spacing = (spacing / (flush_scale * prime_scale)).max(line);
+    sparse_spacing = (sparse_spacing / (flush_scale * prime_scale)).max(line);
+
     let clip = settings.nozzle_diameter_mm * LOOP_CLIPPING_OVER_NOZZLE;
     let brim_w = settings.prime_tower_brim_width_mm.max(0.0);
     let brim_loops = if brim_w > 1e-9 {
@@ -56,13 +59,34 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
     let skip_sparse = settings.wipe_tower_skips_sparse_layers();
     let n = layers.len();
     let interface = settings.enable_tower_interface_features;
+    // Detect which layers actually trigger a toolchange (either intra-layer multi-tool
+    // or a cross-layer filament transition); stop building the prime tower after the
+    // final toolchange layer (matching C++ `WipeTower::finish_layer`).
+    let tc_flags = layer_toolchange_flags(layers, settings);
+    let last_tc_layer = tc_flags.iter().rposition(|&f| f);
+
+    let x0 = settings.wipe_tower_x_mm;
+    let y0 = settings.wipe_tower_y_mm;
+    let tower_w = settings.prime_tower_width_mm;
+    let prime_vol = if settings.filament_prime_volume > 1e-6 {
+        settings.filament_prime_volume
+    } else {
+        45.0
+    };
+
     layers.par_iter_mut().enumerate().for_each(|(i, layer)| {
-        if skip_sparse && i > 0 && !layer.has_toolchange(settings) {
+        let is_tc = tc_flags[i];
+        if let Some(last_tc) = last_tc_layer {
+            if i > last_tc {
+                layer.prime_tower = Vec::new();
+                return;
+            }
+        }
+        if skip_sparse && i > 0 && !is_tc {
             layer.prime_tower = Vec::new();
             return;
         }
         let dense = interface && (i < 2 || i + 2 >= n);
-        let hatch = if dense { line } else { spacing };
         let mut paths = Vec::new();
         let rib_loops = if interface { 2u32 } else { 1 };
         for k in 0..rib_loops {
@@ -79,17 +103,32 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
                 }
             }
         }
-        paths.extend(infill::rectilinear(&fill, hatch, i, 0.0));
-        if layer.has_toolchange(settings) {
-            let extra = ((settings.max_flush_volume_mm3() / 400.0).ceil() as u32).clamp(0, 6);
-            for k in 0..extra {
-                paths.extend(infill::rectilinear(
-                    &fill,
-                    hatch,
-                    i + k as usize + 17,
-                    15.0 * f64::from(k + 1),
-                ));
+        if dense {
+            paths.extend(infill::rectilinear_connected(&fill, line, i, 0.0));
+        } else if is_tc {
+            // Prime only the strip depth needed for `filament_prime_volume` (mm³),
+            // plus sparse stabilization for the remainder of the tower footprint.
+            let layer_h = layer.height_mm.max(0.05);
+            let prime_depth = (prime_vol / (tower_w.max(1.0) * layer_h))
+                .clamp(line * 2.0, (tower_w - line).max(line * 2.0));
+            let prime_strip = vec![vec![
+                Point::from_mm(x0 + line * 0.5, y0 + line * 0.5),
+                Point::from_mm(x0 + tower_w - line * 0.5, y0 + line * 0.5),
+                Point::from_mm(x0 + tower_w - line * 0.5, y0 + prime_depth),
+                Point::from_mm(x0 + line * 0.5, y0 + prime_depth),
+            ]];
+            paths.extend(infill::rectilinear_connected(&prime_strip, line, i, 0.0));
+            if prime_depth + sparse_spacing < tower_w - line {
+                let rest = vec![vec![
+                    Point::from_mm(x0 + line * 0.5, y0 + prime_depth + line * 0.5),
+                    Point::from_mm(x0 + tower_w - line * 0.5, y0 + prime_depth + line * 0.5),
+                    Point::from_mm(x0 + tower_w - line * 0.5, y0 + tower_w - line * 0.5),
+                    Point::from_mm(x0 + line * 0.5, y0 + tower_w - line * 0.5),
+                ]];
+                paths.extend(infill::rectilinear_connected(&rest, sparse_spacing, i, 0.0));
             }
+        } else {
+            paths.extend(infill::rectilinear_connected(&fill, sparse_spacing, i, 0.0));
         }
         if i == 0 && brim_loops > 0 {
             paths.extend(skirt_brim::concentric_loops(&square, 0.0, brim_loops, line));
@@ -103,6 +142,86 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
         }
         layer.prime_tower = paths;
     });
+}
+
+fn layer_toolchange_flags(layers: &[Layer], settings: &SliceSettings) -> Vec<bool> {
+    let mut flags = vec![false; layers.len()];
+    let mut prev_tools: Option<Vec<i32>> = None;
+    for (i, layer) in layers.iter().enumerate() {
+        let tools = layer_used_filaments(layer, settings);
+        if tools.len() > 1 {
+            flags[i] = true;
+        } else if let (Some(prev), Some(&cur)) = (prev_tools.as_deref(), tools.first()) {
+            if !prev.is_empty() && !prev.contains(&cur) {
+                flags[i] = true;
+            }
+        }
+        if !tools.is_empty() {
+            prev_tools = Some(tools);
+        }
+    }
+    flags
+}
+
+fn layer_used_filaments(layer: &Layer, settings: &SliceSettings) -> Vec<i32> {
+    use std::collections::BTreeSet;
+    let mut ids = BTreeSet::new();
+    if layer.region_settings.len() > 1
+        && layer.region_outer_walls.len() == layer.region_settings.len()
+    {
+        for (i, cfg) in layer.region_settings.iter().enumerate() {
+            let used = layer
+                .region_outer_walls
+                .get(i)
+                .is_some_and(|p| !p.is_empty())
+                || layer
+                    .region_inner_walls
+                    .get(i)
+                    .is_some_and(|p| !p.is_empty())
+                || layer
+                    .region_gap_infill
+                    .get(i)
+                    .is_some_and(|p| !p.is_empty());
+            if used {
+                ids.insert(cfg.wall_filament.max(1));
+            }
+        }
+    } else if !layer.outer_walls.is_empty()
+        || !layer.inner_walls.is_empty()
+        || !layer.gap_infill.is_empty()
+    {
+        ids.insert(settings.wall_filament.max(1));
+    }
+    if layer.region_fills.len() > 1 && layer.region_fills.len() == layer.region_settings.len() {
+        for (i, cfg) in layer.region_settings.iter().enumerate() {
+            let fills = &layer.region_fills[i];
+            if fills.has_sparse() {
+                ids.insert(cfg.sparse_infill_filament.max(1));
+            }
+            if fills.has_solid() {
+                ids.insert(cfg.solid_infill_filament.max(1));
+            }
+        }
+    } else {
+        if !layer.infill.is_empty() || !layer.combined_infill.is_empty() {
+            ids.insert(settings.sparse_infill_filament.max(1));
+        }
+        if !layer.solid_infill.is_empty()
+            || !layer.floating_vertical_shell.is_empty()
+            || !layer.top_surface.is_empty()
+            || !layer.bottom_surface.is_empty()
+            || !layer.bridge.is_empty()
+        {
+            ids.insert(settings.solid_infill_filament.max(1));
+        }
+    }
+    if !layer.support.is_empty() && settings.support_filament > 0 {
+        ids.insert(settings.support_filament);
+    }
+    if !layer.support_interface.is_empty() && settings.support_interface_filament > 0 {
+        ids.insert(settings.support_interface_filament);
+    }
+    ids.into_iter().collect()
 }
 
 fn tower_square(settings: &SliceSettings) -> Vec<Polygon> {

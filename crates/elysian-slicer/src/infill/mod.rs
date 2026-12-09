@@ -361,11 +361,28 @@ pub fn solid_surface(
             spacing_mm,
             nozzle_mm.max(0.0) * LOOP_CLIPPING_OVER_NOZZLE,
         ),
-        SurfacePattern::Rectilinear => solid(polygons, spacing_mm, layer_index, angle_deg),
-        SurfacePattern::Monotonic | SurfacePattern::MonotonicLine => {
+        SurfacePattern::Rectilinear | SurfacePattern::Monotonic => {
+            solid(polygons, spacing_mm, layer_index, angle_deg)
+        }
+        SurfacePattern::MonotonicLine => {
             solid_monotonic(polygons, spacing_mm, layer_index, angle_deg)
         }
     }
+}
+
+/// Connected zig-zag rectilinear fill (used by prime tower, support hatch, and
+/// zig-zag ironing to avoid retract+wipe cycles between adjacent scanlines).
+pub(crate) fn rectilinear_connected(
+    polygons: &[Polygon],
+    spacing_mm: f64,
+    layer_index: usize,
+    angle_deg: f64,
+) -> Vec<Polyline> {
+    connect_zigzag_scanlines(
+        rectilinear(polygons, spacing_mm, layer_index, angle_deg),
+        polygons,
+        spacing_mm,
+    )
 }
 
 /// C++ `extrusion_entities_append_paths_with_wipe` for `ipMonotonicLine`.
@@ -498,33 +515,46 @@ fn scanlines(
         spacing / 2
     };
     let edges = collect_scan_edges(polygons, vertical);
-    let mut lines = Vec::new();
+    let mut rows: Vec<(i64, Vec<(i64, i64)>)> = Vec::new();
     let mut v = min_v + stagger;
     while v <= max_v {
         let mut us = collect_scanline_us(&edges, v);
         us.sort_unstable();
+        let mut segs = Vec::new();
         let mut i = 0;
         while i + 1 < us.len() {
             let u0 = us[i];
             let u1 = us[i + 1];
             if u1 > u0 {
-                let (a, b) = if vertical {
-                    (Point::new(v, u0), Point::new(v, u1))
-                } else {
-                    (Point::new(u0, v), Point::new(u1, v))
-                };
-                lines.push(vec![a, b]);
+                segs.push((u0, u1));
             }
             i += 2;
+        }
+        if !segs.is_empty() {
+            rows.push((v, segs));
         }
         v += spacing;
     }
 
-    if zigzag {
-        for (i, line) in lines.iter_mut().enumerate() {
-            if i % 2 == 1 {
-                line.reverse();
+    // Group adjacent overlapping scanlines into monotonic connected strips
+    // (C++ `FillRectilinear::generate_montonous_regions`) so holes and multiple
+    // islands are filled one continuous band at a time instead of jumping back
+    // and forth across holes on every scanline.
+    let strips = decompose_monotonic_strips(&rows, spacing);
+    let ordered_strips = order_strips_nearest(strips);
+
+    let mut lines = Vec::new();
+    for strip in ordered_strips {
+        for (idx, (sv, u0, u1)) in strip.into_iter().enumerate() {
+            let (mut a, mut b) = if vertical {
+                (Point::new(sv, u0), Point::new(sv, u1))
+            } else {
+                (Point::new(u0, sv), Point::new(u1, sv))
+            };
+            if zigzag && idx % 2 == 1 {
+                std::mem::swap(&mut a, &mut b);
             }
+            lines.push(vec![a, b]);
         }
     }
     if rotate {
@@ -535,6 +565,112 @@ fn scanlines(
         }
     }
     lines
+}
+
+type StripSeg = (i64, i64, i64);
+
+fn decompose_monotonic_strips(
+    rows: &[(i64, Vec<(i64, i64)>)],
+    spacing: i64,
+) -> Vec<Vec<StripSeg>> {
+    let mut active: Vec<Vec<StripSeg>> = Vec::new();
+    let mut finished: Vec<Vec<StripSeg>> = Vec::new();
+    for (v, segs) in rows {
+        let n_act = active.len();
+        let n_seg = segs.len();
+        let mut act_hits = vec![0usize; n_act];
+        let mut seg_hits = vec![0usize; n_seg];
+        let mut act_match = vec![usize::MAX; n_act];
+        let mut seg_match = vec![usize::MAX; n_seg];
+
+        for (ai, strip) in active.iter().enumerate() {
+            let &(pv, pu0, pu1) = strip.last().unwrap();
+            if *v - pv != spacing {
+                continue;
+            }
+            for (si, &(u0, u1)) in segs.iter().enumerate() {
+                if u0 < pu1 && pu0 < u1 {
+                    act_hits[ai] += 1;
+                    seg_hits[si] += 1;
+                    act_match[ai] = si;
+                    seg_match[si] = ai;
+                }
+            }
+        }
+
+        let mut next_active: Vec<Vec<StripSeg>> = Vec::with_capacity(n_seg);
+        let mut consumed_seg = vec![false; n_seg];
+        for (ai, mut strip) in active.into_iter().enumerate() {
+            let si = act_match[ai];
+            if act_hits[ai] == 1 && si != usize::MAX && seg_hits[si] == 1 {
+                let (u0, u1) = segs[si];
+                strip.push((*v, u0, u1));
+                next_active.push(strip);
+                consumed_seg[si] = true;
+            } else {
+                finished.push(strip);
+            }
+        }
+        for (si, &(u0, u1)) in segs.iter().enumerate() {
+            if !consumed_seg[si] {
+                next_active.push(vec![(*v, u0, u1)]);
+            }
+        }
+        active = next_active;
+    }
+    finished.extend(active);
+    finished
+}
+
+fn order_strips_nearest(mut strips: Vec<Vec<StripSeg>>) -> Vec<Vec<StripSeg>> {
+    if strips.len() <= 1 {
+        return strips;
+    }
+    let mut out = Vec::with_capacity(strips.len());
+    // Start with the lowest-v, leftmost strip for deterministic monotonic order.
+    let first_idx = strips
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, s)| (s[0].0, s[0].1))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let first = strips.swap_remove(first_idx);
+    let mut cur_end = strip_end(&first);
+    out.push(first);
+    while !strips.is_empty() {
+        let next_idx = strips
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = strip_dist2(cur_end, strip_start(a));
+                let db = strip_dist2(cur_end, strip_start(b));
+                da.total_cmp(&db)
+                    .then_with(|| (a[0].0, a[0].1).cmp(&(b[0].0, b[0].1)))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let next = strips.swap_remove(next_idx);
+        cur_end = strip_end(&next);
+        out.push(next);
+    }
+    out
+}
+
+fn strip_start(strip: &[StripSeg]) -> (f64, f64) {
+    let (v, u0, _) = strip[0];
+    (u0 as f64, v as f64)
+}
+
+fn strip_end(strip: &[StripSeg]) -> (f64, f64) {
+    let last = *strip.last().unwrap();
+    let u = if strip.len() % 2 == 1 { last.2 } else { last.1 };
+    (u as f64, last.0 as f64)
+}
+
+fn strip_dist2(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    dx * dx + dy * dy
 }
 
 /// Connect consecutive zig-zag scanlines into continuous polylines (C++
@@ -1157,5 +1293,32 @@ mod tests {
                 pattern.as_str()
             );
         }
+    }
+
+    #[test]
+    fn monotonic_strips_do_not_jump_across_hole_each_scanline() {
+        // 20×20 outer square with a 6×6 central hole (CW winding for hole).
+        let outer = vec![
+            Point::from_mm(0.0, 0.0),
+            Point::from_mm(20.0, 0.0),
+            Point::from_mm(20.0, 20.0),
+            Point::from_mm(0.0, 20.0),
+        ];
+        let hole = vec![
+            Point::from_mm(7.0, 7.0),
+            Point::from_mm(7.0, 13.0),
+            Point::from_mm(13.0, 13.0),
+            Point::from_mm(13.0, 7.0),
+        ];
+        let region = vec![outer, hole];
+        let connected = rectilinear_connected(&region, 0.5, 0, 0.0);
+        // Without monotonic strip decomposition, 12 scanlines across the hole
+        // produce 24+ disconnected segments; with strips, there are only 4 bands
+        // (bottom, left, right, top).
+        assert!(
+            connected.len() <= 6,
+            "monotonic strips should keep annular fill to <= 6 continuous polylines, got {}",
+            connected.len()
+        );
     }
 }

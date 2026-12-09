@@ -56,6 +56,10 @@ pub(crate) struct WriterState {
     pub(crate) dest_is_perimeter: bool,
     /// C++ destination `erSupportMaterial` / `erSupportTransition`.
     pub(crate) dest_is_support: bool,
+    /// Destination is `FEATURE: Prime tower` (`erWipeTower`).
+    pub(crate) dest_is_prime_tower: bool,
+    /// Previous extrusion was on `FEATURE: Prime tower` (`m_last_processor_extrusion_role == erWipeTower`).
+    pub(crate) in_prime_tower: bool,
     /// Last `T` command (C++ current extruder), if we emitted one.
     pub(crate) current_tool: Option<i32>,
     /// Last 1-based filament selected.
@@ -140,6 +144,7 @@ impl<'a> Writer<'a> {
         self.state.dest_is_perimeter =
             matches!(kind, PrintAccel::OuterWall | PrintAccel::InnerWall);
         self.state.dest_is_support = false;
+        self.state.dest_is_prime_tower = false;
     }
 
     pub(crate) fn emit_accel(&mut self, accel: f64) -> Result<(), GcodeError> {
@@ -489,6 +494,11 @@ impl<'a> Writer<'a> {
         if self.state.last_leave_forces_retract {
             return false;
         }
+        // C++ `WipeTower`: internal moves within the prime tower never retract/wipe
+        // (only a single retract/wipe occurs when leaving the prime tower).
+        if self.state.in_prime_tower && self.state.dest_is_prime_tower {
+            return true;
+        }
         if self.skip_support_island_retract(from, dest) {
             return true;
         }
@@ -568,6 +578,7 @@ impl<'a> Writer<'a> {
         self.state.last_print_f = print_f;
         // C++ `m_last_processor_extrusion_role`: outer walls are `erExternalPerimeter`.
         self.state.last_leave_forces_retract = external_perimeter;
+        self.state.in_prime_tower = self.state.dest_is_prime_tower;
         Ok(())
     }
 
