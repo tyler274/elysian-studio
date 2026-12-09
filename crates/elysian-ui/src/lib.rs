@@ -3,10 +3,15 @@
 mod chrome;
 #[cfg(target_os = "linux")]
 mod desktop;
+pub mod device_ext;
 mod filament;
+pub mod files_pane;
 mod inventory;
 mod monitor;
 mod plater;
+pub mod prefs;
+pub mod preview_pane;
+pub mod print_modal;
 mod sidebar;
 mod snapshot;
 pub mod theme;

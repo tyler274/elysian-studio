@@ -53,6 +53,26 @@ pub(crate) fn parse_tray_color(raw: &str) -> Color {
     )
 }
 
+pub(crate) fn format_ams_slot_name(ams_id: u8, slot_id: u8) -> String {
+    if ams_id == 255 || slot_id == 255 {
+        return "Ext R".into();
+    }
+    if ams_id == 254 || slot_id == 254 {
+        return "Ext L".into();
+    }
+    if ams_id >= 128 {
+        return format!("HT{}", u16::from(ams_id - 128) + 1);
+    }
+    let unit_letter = match ams_id {
+        0 => 'A',
+        1 => 'B',
+        2 => 'C',
+        3 => 'D',
+        other => return format!("AMS{}-{}", other + 1, slot_id + 1),
+    };
+    format!("{unit_letter}{}", slot_id + 1)
+}
+
 pub(crate) const CAMERA_CLOUD_DISCOVER: &str =
     "Cloud MQTT has no JPEG tunnel — discovering LAN IP for :6000…";
 pub(crate) const CAMERA_CLOUD_NEED_LAN: &str =
