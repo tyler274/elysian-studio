@@ -102,16 +102,26 @@ pub enum CameraTransportPref {
     #[default]
     Auto,
     Tutk,
+    CloudTutk,
+    CloudRelay,
     RtspsLan,
 }
 
 impl CameraTransportPref {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Tutk, Self::RtspsLan];
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Tutk,
+        Self::CloudTutk,
+        Self::CloudRelay,
+        Self::RtspsLan,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto (TUTK / RTSPS)",
             Self::Tutk => "TUTK 1080p",
+            Self::CloudTutk => "Cloud TUTK (P2P)",
+            Self::CloudRelay => "Cloud TUTK (Relay)",
             Self::RtspsLan => "LAN RTSPS :322",
         }
     }
@@ -2910,7 +2920,10 @@ impl DeviceExtState {
         if !snap.machine.xcam.halt_print_sensitivity.is_empty() {
             self.xcam_sensitivity = snap.machine.xcam.halt_print_sensitivity.clone();
         }
-        if !snap.machine.ipcam.resolution.is_empty() && snap.machine.ipcam.tutk_ready() {
+        if !snap.machine.ipcam.resolution.is_empty()
+            && snap.machine.ipcam.tutk_ready()
+            && (self.camera_transport_label.is_empty() || self.camera_transport_label == "Idle")
+        {
             self.camera_transport_label = format!("TUTK {}", snap.machine.ipcam.resolution);
         }
 
@@ -3085,8 +3098,13 @@ impl DeviceExtState {
         column![header_row, tabs].spacing(8).width(Fill).into()
     }
 
-    /// Extended camera controls bar (transport selector, resolution, record, timelapse).
-    pub fn view_camera_ext_controls(&self, machine: &MachineState) -> Element<'_, DeviceExtMsg> {
+    /// Extended camera controls bar (active transport pill, transport selector, resolution, record, timelapse).
+    pub fn view_camera_ext_controls(
+        &self,
+        machine: &MachineState,
+        active_transport: Option<elysian_protocol::CameraTransport>,
+        camera_live: bool,
+    ) -> Element<'_, DeviceExtMsg> {
         let res_choices = if machine.ipcam.resolution_supported.is_empty() {
             vec!["1080p".to_string(), "720p".to_string()]
         } else {
@@ -3097,19 +3115,27 @@ impl DeviceExtState {
         } else {
             Some(machine.ipcam.resolution.clone())
         };
+        let (pill_label, pill_color) = if let Some(transport) = active_transport {
+            let color = if !camera_live && !self.demo_mode {
+                theme::TEXT_MUTED
+            } else if transport.is_cloud() {
+                theme::PREVIEW
+            } else {
+                theme::PREPARE
+            };
+            (transport.label().to_string(), color)
+        } else if !self.camera_transport_label.is_empty() {
+            let color = if camera_live || self.demo_mode || machine.ipcam.tutk_ready() {
+                theme::PREVIEW
+            } else {
+                theme::TEXT_MUTED
+            };
+            (self.camera_transport_label.clone(), color)
+        } else {
+            ("Idle".to_string(), theme::TEXT_MUTED)
+        };
         row![
-            status_pill(
-                if self.camera_transport_label.is_empty() {
-                    "Idle".into()
-                } else {
-                    self.camera_transport_label.clone()
-                },
-                if machine.ipcam.tutk_ready() || self.demo_mode {
-                    theme::PREVIEW
-                } else {
-                    theme::TEXT_MUTED
-                }
-            ),
+            status_pill(pill_label, pill_color),
             pick_list(
                 CameraTransportPref::ALL.to_vec(),
                 Some(self.camera_pref),

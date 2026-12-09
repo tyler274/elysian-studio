@@ -348,7 +348,7 @@ pub fn parse_camera_creds(v: &Value) -> Option<CameraCreds> {
     let passwd = string_field(data, &["passwd", "password"]).unwrap_or_default();
     let region = string_field(data, &["region"]).unwrap_or_default();
     let channel = string_field(data, &["channel_name", "channel"]).unwrap_or_default();
-    let app_id = string_field(data, &["app_id", "appId", "license"]).unwrap_or_default();
+    let app_id = string_field(data, &["app_id", "appId", "app", "license"]).unwrap_or_default();
     let token = string_field(data, &["token"]).unwrap_or_default();
     let stream_key = string_field(data, &["stream_key", "streamKey"]).unwrap_or_default();
     let stream_salt = string_field(data, &["stream_salt", "streamSalt"]).unwrap_or_default();
@@ -359,7 +359,7 @@ pub fn parse_camera_creds(v: &Value) -> Option<CameraCreds> {
         token
     };
     let kind = string_field(data, &["type", "proto"]).unwrap_or_default();
-    let proto = if kind.eq_ignore_ascii_case("agora") || !channel.is_empty() {
+    let proto = if kind.eq_ignore_ascii_case("agora") || (uid.is_empty() && !channel.is_empty()) {
         CameraProto::Agora
     } else {
         CameraProto::Tutk

@@ -1,9 +1,18 @@
 //! Studio `BambuTunnelAgora` as Agora Video SDK 4.2 audience subscribe.
 //!
-//! Call order matches IRtcEngine 4.2 / Server Gateway: `createAgoraRtcEngine`
-//! → `initialize` → `enableEncryptionEx` (AES_128_GCM2) → `joinChannelEx`
-//! (audience) → encoded observer → RDT hello. Encoded H.264 is decoded with
-//! OpenH264. This crate does not load `libBambuSource` or `libagora_rtc_sdk`.
+//! Verified via REA Ghidra decompilation of stock `libBambuSource.so` (`02.08.02.61`):
+//! - `StaticAgoraLib::initAgora` (`AREA_CODE`: `cn=1`, `na=2`, `eu=4`, `asia=8`, `us=0x800`, `all=0xffffffff`; URL query `app` + `region`)
+//! - `StaticAgoraLib::joinChannel` (`enableEncryptionEx` mode `8` = `AES_256_GCM2` with `streamKey` + Base64 `streamSalt`, `joinChannelEx`)
+//! - `StaticAgoraLib::RegisterObserver` (`queryInterface(4)` → `registerVideoEncodedFrameObserver`)
+//! - `StaticAgoraLib::enableVideo` (`muteAllRemoteVideoStreamsEx(!enable, conn)`)
+//! - `BambuTunnelAgora::start` + `StaticAgoraLib::sendRdtMessage` (`{"mtype":12291,"sequence":0,"req":{"t_av":1,"mtype":12288,"peer_t":3,"pid":"...","ver":"..."}}\n`)
+//!
+//! Encoded H.264 is decoded with OpenH264 (`Flush::NoFlush`). This crate is
+//! `#![forbid(unsafe_code)]` and compiles with zero proprietary binaries.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use base64::Engine;
 use openh264::decoder::Decoder;
@@ -11,17 +20,18 @@ use openh264::formats::YUVSource;
 
 use elysian_device::Frame;
 
-use crate::camera::CameraError;
+use crate::camera::{CameraError, CameraFrameStats, CameraTransport};
 use crate::cloud_api::{CameraCreds, SLICER_CLIENT_VERSION};
 use crate::oauth::percent_encode_query;
 
-/// `agora::rtc::AREA_CODE` (`IAgoraRtcEngine.h`).
-pub const AREA_CODE_NA: u32 = 0x0000_0001;
-pub const AREA_CODE_AS: u32 = 0x0000_0002;
+/// `agora::rtc::AREA_CODE` verified against `libBambuSource.so` (`StaticAgoraLib::initAgora`).
+pub const AREA_CODE_CN: u32 = 0x0000_0001;
+pub const AREA_CODE_NA: u32 = 0x0000_0002;
 pub const AREA_CODE_EU: u32 = 0x0000_0004;
-pub const AREA_CODE_CN: u32 = 0x0000_0008;
+pub const AREA_CODE_AS: u32 = 0x0000_0008;
 pub const AREA_CODE_JP: u32 = 0x0000_0010;
 pub const AREA_CODE_IN: u32 = 0x0000_0020;
+pub const AREA_CODE_US: u32 = 0x0000_0800;
 pub const AREA_CODE_GLOB: u32 = 0xFFFF_FFFF;
 
 /// `CHANNEL_PROFILE_LIVE_BROADCASTING`.
@@ -32,12 +42,20 @@ pub const CLIENT_ROLE_BROADCASTER: u32 = 1;
 pub const CLIENT_ROLE_AUDIENCE: u32 = 2;
 /// `ENCRYPTION_MODE::AES_128_GCM2` (key + 32-byte salt).
 pub const ENCRYPTION_AES_128_GCM2: u32 = 7;
+/// `ENCRYPTION_MODE::AES_256_GCM2` — exact mode passed by stock `StaticAgoraLib::joinChannel` (`8`).
+pub const ENCRYPTION_AES_256_GCM2: u32 = 8;
 /// `VIDEO_CODEC_H264`.
 pub const VIDEO_CODEC_H264: u32 = 2;
 /// `VIDEO_FRAME_TYPE_KEY_FRAME`.
 pub const VIDEO_FRAME_TYPE_KEY_FRAME: u32 = 3;
 /// `VIDEO_FRAME_TYPE_DELTA_FRAME`.
 pub const VIDEO_FRAME_TYPE_DELTA_FRAME: u32 = 4;
+
+/// `BambuTunnelAgora::start` RDT message types (`0x3000` video, `0x3001` ctrl, `0x3003` setup wrapper).
+pub const RDT_MTYPE_VIDEO: u32 = 0x3000;
+pub const RDT_MTYPE_CTRL: u32 = 0x3001;
+pub const RDT_MTYPE_SETUP: u32 = 0x3003;
+pub const RDT_PEER_TYPE_STUDIO: u32 = 3;
 
 /// Join parameters minted by `get_camera_url` / `bambu:///agora?...`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,15 +258,17 @@ impl RtcSession {
     }
 }
 
-/// BambuSource `initAgora region=` / Agora `AREA_CODE`.
+/// BambuSource `StaticAgoraLib::initAgora` region → Agora `AREA_CODE` mapping.
 pub fn agora_area_code(region: &str) -> u32 {
     match region.trim().to_ascii_lowercase().as_str() {
         "cn" | "china" => AREA_CODE_CN,
+        "na" | "app" | "" => AREA_CODE_NA,
+        "us" => AREA_CODE_US,
         "eu" | "europe" => AREA_CODE_EU,
         "asia" | "as" | "ap" => AREA_CODE_AS,
         "jp" | "japan" => AREA_CODE_JP,
         "in" | "india" => AREA_CODE_IN,
-        "app" | "na" | "us" | "" => AREA_CODE_NA,
+        "all" => AREA_CODE_GLOB,
         _ => AREA_CODE_GLOB,
     }
 }
@@ -263,7 +283,7 @@ pub fn encryption_config(join: &AgoraJoin) -> Option<EncryptionConfig> {
         return None;
     }
     Some(EncryptionConfig {
-        mode: ENCRYPTION_AES_128_GCM2,
+        mode: ENCRYPTION_AES_256_GCM2,
         key: join.stream_key.clone(),
         salt: encryption_salt(&join.stream_salt),
     })
@@ -288,11 +308,43 @@ pub fn app_id_from_token(token: &str) -> Option<String> {
     }
 }
 
-/// BambuSource RDT hello after `onJoinChannelSuccess`.
+/// Stock `BambuTunnelAgora::start(0x3000)` + `StaticAgoraLib::sendRdtMessage(0x3003)`
+/// RDT video handshake JSON (trailing `\n` included, matching `libBambuSource.so`).
 pub fn agora_rdt_hello(pid: &str, ver: &str) -> String {
     format!(
-        r#"{{"sequence":0,"req":{{"t_av":1,"mtype":1,"peer_t":1,"pid":"{pid}","ver":"{ver}"}}}}"#
+        "{{\"mtype\":{RDT_MTYPE_SETUP},\"sequence\":0,\"req\":{{\"t_av\":1,\"mtype\":{RDT_MTYPE_VIDEO},\"peer_t\":{RDT_PEER_TYPE_STUDIO},\"pid\":\"{pid}\",\"ver\":\"{ver}\"}}}}\n"
     )
+}
+
+/// Stock `BambuTunnelAgora::start(0x3001)` + `StaticAgoraLib::sendRdtMessage(0x3003)`
+/// RDT file-browser/ctrl handshake JSON (`t_av=0`, `mtype=12289`).
+pub fn agora_rdt_ctrl_hello(pid: &str, ver: &str) -> String {
+    format!(
+        "{{\"mtype\":{RDT_MTYPE_SETUP},\"sequence\":0,\"req\":{{\"t_av\":0,\"mtype\":{RDT_MTYPE_CTRL},\"peer_t\":{RDT_PEER_TYPE_STUDIO},\"pid\":\"{pid}\",\"ver\":\"{ver}\"}}}}\n"
+    )
+}
+
+/// Pure-safe discovery of a user-installed `libagora_rtc_sdk` next to Bambu Studio's
+/// plugins directory (metadata check only; never dlopens proprietary binaries).
+pub fn find_user_agora_sdk() -> Option<PathBuf> {
+    let lib_name = if cfg!(target_os = "windows") {
+        "agora_rtc_sdk.dll"
+    } else if cfg!(target_os = "macos") {
+        "libagora_rtc_sdk.dylib"
+    } else {
+        "libagora_rtc_sdk.so"
+    };
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join(".config/BambuStudio/plugins"));
+        dirs.push(PathBuf::from(&home).join("Library/Application Support/BambuStudio/plugins"));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("BambuStudio/plugins"));
+    }
+    dirs.into_iter()
+        .map(|d| d.join(lib_name))
+        .find(|p| p.is_file())
 }
 
 pub fn parse_agora_url(url: &str) -> Result<AgoraJoin, CameraError> {
@@ -321,7 +373,7 @@ pub fn parse_agora_url(url: &str) -> Result<AgoraJoin, CameraError> {
             "region" => join.region = v,
             "token" => join.token = v,
             "authkey" => join.authkey = v,
-            "license" | "app_id" => join.app_id = v,
+            "app" | "license" | "app_id" => join.app_id = v,
             "user" => join.user = v,
             "streamKey" | "stream_key" => join.stream_key = v,
             "streamSalt" | "stream_salt" => join.stream_salt = v,
@@ -407,7 +459,17 @@ pub fn on_encoded_video_image_received(
 /// Join with minted Agora creds and yield decoded chamber frames.
 pub fn stream_agora_frames(
     creds: &CameraCreds,
-    on_frame: impl FnMut(Frame) -> bool,
+    mut on_frame: impl FnMut(Frame) -> bool,
+) -> Result<(), CameraError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    stream_agora_frames_with_opts(creds, &cancelled, |frame, _stats| on_frame(frame))
+}
+
+/// Join with minted Agora creds, honoring `cancelled` and reporting `CameraFrameStats`.
+pub fn stream_agora_frames_with_opts(
+    creds: &CameraCreds,
+    cancelled: &Arc<AtomicBool>,
+    mut on_frame: impl FnMut(Frame, CameraFrameStats) -> bool,
 ) -> Result<(), CameraError> {
     let join = AgoraJoin::from_creds(creds)?;
     tracing::debug!(
@@ -426,12 +488,20 @@ pub fn stream_agora_frames(
     );
     let session = RtcSession::prepare(&join)?;
     if crate::agora_ap::is_agora_token(&join.token) {
-        return crate::agora_ap::stream_vos_frames(&join, &session, on_frame);
+        return crate::agora_ap::stream_vos_frames_cancellable(&join, &session, cancelled, |frame| {
+            on_frame(
+                frame,
+                CameraFrameStats {
+                    transport: Some(CameraTransport::Agora),
+                    ..CameraFrameStats::default()
+                },
+            )
+        });
     }
     let encrypt = u8::from(session.encryption.is_some());
     let _ = percent_encode_query(&join.channel);
     Err(CameraError::Message(format!(
-        "agora rtc: initialize(license, area={}) joinChannelEx channel encryption={encrypt} encoded-observer ready; mint a 006/007 token for AP/VOS",
+        "agora rtc: initialize(app, area=0x{:x}) joinChannelEx channel encryption={encrypt} (AES_256_GCM2) encoded-observer ready; mint a 006/007 token for AP/VOS",
         session.engine.area_code,
     )))
 }
@@ -457,14 +527,22 @@ mod tests {
 
     #[test]
     fn area_code_matches_bambusource_region_names() {
-        assert_eq!(agora_area_code("us"), agora_area_code("app"));
-        assert_eq!(agora_area_code("us"), AREA_CODE_NA);
         assert_eq!(agora_area_code("cn"), AREA_CODE_CN);
-        assert_ne!(agora_area_code("cn"), agora_area_code("eu"));
-        assert_ne!(agora_area_code("asia"), agora_area_code("us"));
+        assert_eq!(agora_area_code("na"), AREA_CODE_NA);
+        assert_eq!(agora_area_code("app"), AREA_CODE_NA);
+        assert_eq!(agora_area_code("eu"), AREA_CODE_EU);
+        assert_eq!(agora_area_code("asia"), AREA_CODE_AS);
+        assert_eq!(agora_area_code("us"), AREA_CODE_US);
+        assert_eq!(agora_area_code("all"), AREA_CODE_GLOB);
+        assert_eq!(AREA_CODE_CN, 1);
+        assert_eq!(AREA_CODE_NA, 2);
+        assert_eq!(AREA_CODE_EU, 4);
+        assert_eq!(AREA_CODE_AS, 8);
+        assert_eq!(AREA_CODE_US, 0x800);
         assert_eq!(CLIENT_ROLE_BROADCASTER, 1);
         assert_eq!(VIDEO_FRAME_TYPE_DELTA_FRAME, 4);
         assert!(!agora_ap_hosts(AREA_CODE_NA).is_empty());
+        assert!(!agora_ap_hosts(AREA_CODE_US).is_empty());
         assert!(agora_ap_hosts(AREA_CODE_CN)
             .iter()
             .any(|h| h.contains("agoraio.cn") || h.contains("sd-rtn")));
@@ -472,7 +550,7 @@ mod tests {
 
     #[test]
     fn parse_agora_query() {
-        let url = "bambu:///agora?channel=ch1&region=us&token=tok%3D1&license=app&streamKey=k&streamSalt=s&user=42&cli_id=uuid&cli_ver=02.03.00.00";
+        let url = "bambu:///agora?channel=ch1&region=us&token=tok%3D1&app=app&streamKey=k&streamSalt=s&user=42&cli_id=uuid&cli_ver=02.03.00.00";
         let join = parse_agora_url(url).unwrap();
         assert_eq!(join.channel, "ch1");
         assert_eq!(join.token, "tok=1");
@@ -484,6 +562,7 @@ mod tests {
         assert_eq!(join.cli_id, "uuid");
         assert!(join.encryption_enabled());
         let session = RtcSession::prepare(&join).unwrap();
+        assert_eq!(session.engine.area_code, AREA_CODE_US);
         assert_eq!(session.options.client_role, CLIENT_ROLE_AUDIENCE);
         assert!(session.options.auto_subscribe_video);
         assert!(!session.options.publish_camera_track);
@@ -500,10 +579,14 @@ mod tests {
         );
         assert_eq!(
             session.encryption.as_ref().unwrap().mode,
-            ENCRYPTION_AES_128_GCM2
+            ENCRYPTION_AES_256_GCM2
         );
         assert_eq!(session.encryption.as_ref().unwrap().salt.len(), 32);
         assert!(session.rdt_hello.contains("\"pid\":\"uuid\""));
+        assert!(session.rdt_hello.contains("\"mtype\":12291"));
+        assert!(session.rdt_hello.contains("\"mtype\":12288"));
+        assert!(session.rdt_hello.contains("\"peer_t\":3"));
+        assert!(session.rdt_hello.ends_with('\n'));
     }
 
     #[test]
@@ -511,7 +594,13 @@ mod tests {
         let body = agora_rdt_hello("pid1", "1.0");
         assert!(body.contains("\"pid\":\"pid1\""));
         assert!(body.contains("\"ver\":\"1.0\""));
-        assert!(body.contains("t_av"));
+        assert!(body.contains("\"t_av\":1"));
+        assert!(body.contains("\"mtype\":12288"));
+        assert!(body.contains("\"peer_t\":3"));
+        assert!(body.ends_with('\n'));
+        let ctrl = agora_rdt_ctrl_hello("pid1", "1.0");
+        assert!(ctrl.contains("\"t_av\":0"));
+        assert!(ctrl.contains("\"mtype\":12289"));
     }
 
     #[test]

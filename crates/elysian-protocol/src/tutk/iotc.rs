@@ -35,6 +35,25 @@ pub enum IotcPath {
     Relay,
 }
 
+/// Controls which TUTK IOTC transport paths are attempted during connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TutkPathMode {
+    /// Race LAN `:32761` broadcast (250 ms head start) against cloud master/rendezvous/relay.
+    #[default]
+    Auto,
+    /// Skip LAN `:32761` broadcast completely; traverse Bambu/TUTK cloud master `:10240`
+    /// → `:3478` rendezvous → UDP hole-punch (P2P) or `:3478` relay.
+    CloudOnly,
+    /// Skip LAN `:32761` broadcast AND skip direct P2P candidate punching; force
+    /// ThroughTek `:3478` cloud relay server.
+    RelayOnly,
+}
+
+#[inline]
+fn any_cancelled(a: &AtomicBool, b: Option<&AtomicBool>) -> bool {
+    a.load(Ordering::Relaxed) || b.is_some_and(|x| x.load(Ordering::Relaxed))
+}
+
 #[derive(Debug)]
 pub enum RecvAppData {
     Data(Vec<u8>),
@@ -70,7 +89,22 @@ impl IotcConn {
     }
 
     /// Run DTLS 1.2 PSK handshake over this IOTC connection.
+    #[allow(dead_code)]
     pub fn dtls_handshake(&mut self, passwd: &str, account: &str) -> Result<(), CameraError> {
+        let never = AtomicBool::new(false);
+        self.dtls_handshake_cancellable(passwd, account, &never)
+    }
+
+    /// Run DTLS 1.2 PSK handshake over this IOTC connection, aborting promptly if `cancelled` is set.
+    pub fn dtls_handshake_cancellable(
+        &mut self,
+        passwd: &str,
+        account: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(), CameraError> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(CameraError::Message("TUTK DTLS cancelled".into()));
+        }
         let mut ds = DtlsSession::default();
         ds.relay_tag = self.relay_tag;
         rand::rngs::OsRng.fill_bytes(&mut ds.client_random);
@@ -101,11 +135,18 @@ impl IotcConn {
 
         let mut flight = None;
         for attempt in 0..3 {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(CameraError::Message("TUTK DTLS cancelled".into()));
+            }
             if attempt > 0 {
                 let _ = send_hello(&self.sock, self.peer, &self.session_token, self.relay_tag);
             }
-            if let Some(pkt) = recv_dtls_packet(&self.sock, self.peer, Duration::from_millis(1000))
-            {
+            if let Some(pkt) = recv_dtls_packet(
+                &self.sock,
+                self.peer,
+                Duration::from_millis(1000),
+                cancelled,
+            ) {
                 if pkt.len() >= 13 {
                     flight = Some(pkt);
                     break;
@@ -113,7 +154,11 @@ impl IotcConn {
             }
         }
         let flight = flight.ok_or_else(|| {
-            CameraError::Message("TUTK DTLS: timed out waiting for ServerHello".into())
+            if cancelled.load(Ordering::Relaxed) {
+                CameraError::Message("TUTK DTLS cancelled".into())
+            } else {
+                CameraError::Message("TUTK DTLS: timed out waiting for ServerHello".into())
+            }
         })?;
 
         let server_pub = ds.parse_server_hello_flight(&flight, &mut transcript)?;
@@ -138,7 +183,7 @@ impl IotcConn {
             self.relay_tag,
         )?;
 
-        let srv_fin = recv_server_finished(&self.sock, self.peer, &ds, &mut transcript)?;
+        let srv_fin = recv_server_finished(&self.sock, self.peer, &ds, &mut transcript, cancelled)?;
         ds.verify_server_finished(&srv_fin, &transcript)?;
 
         ds.tx_seq = 1;
@@ -434,11 +479,16 @@ fn send_dtls_packet(
     Ok(())
 }
 
-fn recv_dtls_packet(sock: &UdpSocket, peer: SocketAddrV4, timeout: Duration) -> Option<Vec<u8>> {
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+fn recv_dtls_packet(
+    sock: &UdpSocket,
+    peer: SocketAddrV4,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
     let deadline = Instant::now() + timeout;
     let mut raw = [0u8; 2048];
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
         let Ok((n, src)) = sock.recv_from(&mut raw) else {
             continue;
         };
@@ -484,10 +534,14 @@ fn recv_server_finished(
     peer: SocketAddrV4,
     ds: &DtlsSession,
     transcript: &mut Vec<u8>,
+    cancelled: &AtomicBool,
 ) -> Result<Vec<u8>, CameraError> {
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
-        let Some(raw) = recv_dtls_packet(sock, peer, Duration::from_millis(1000)) else {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(CameraError::Message("TUTK DTLS cancelled".into()));
+        }
+        let Some(raw) = recv_dtls_packet(sock, peer, Duration::from_millis(500), cancelled) else {
             continue;
         };
         if raw.len() < 13 {
@@ -1008,7 +1062,9 @@ fn offlan_rendezvous(
     uid_upper: &str,
     authkey: &str,
     session_token: &[u8; 8],
-    cancelled: &AtomicBool,
+    relay_only: bool,
+    cancel_a: &AtomicBool,
+    cancel_b: Option<&AtomicBool>,
 ) -> Option<RendezvousOutcome> {
     if authkey.is_empty() {
         return None;
@@ -1031,7 +1087,7 @@ fn offlan_rendezvous(
         send_rdv_authkey(sock, srv, uid_upper, authkey);
     }
 
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
     let mut candidates: Vec<SocketAddrV4> = Vec::new();
     let start = Instant::now();
     let deadline = start + Duration::from_secs(15);
@@ -1042,15 +1098,17 @@ fn offlan_rendezvous(
     let mut resp = [0u8; 1024];
 
     while Instant::now() < deadline {
-        if cancelled.load(Ordering::Relaxed) {
+        if any_cancelled(cancel_a, cancel_b) {
             return None;
         }
         let now = Instant::now();
         if !candidates.is_empty() {
             if now.saturating_duration_since(last_punch) >= Duration::from_millis(250) {
                 last_punch = now;
-                for &c in &candidates {
-                    send_punch_to_candidate(sock, c, uid_upper, session_token);
+                if !relay_only {
+                    for &c in &candidates {
+                        send_punch_to_candidate(sock, c, uid_upper, session_token);
+                    }
                 }
                 for &srv in &servers {
                     send_rdv_punch2(sock, srv, uid_upper, session_token);
@@ -1090,7 +1148,7 @@ fn offlan_rendezvous(
         }
 
         // Direct printer rendezvous (02 06 12)
-        if resp[8] == 0x02 && resp[9] == 0x06 && resp[10] == 0x12 {
+        if !relay_only && resp[8] == 0x02 && resp[9] == 0x06 && resp[10] == 0x12 {
             return Some(RendezvousOutcome {
                 peer: src_v4,
                 relay_tag: 0,
@@ -1099,7 +1157,8 @@ fn offlan_rendezvous(
         }
 
         // Punch exchange with printer candidate (xx 04 33)
-        if resp[9] == 0x04
+        if !relay_only
+            && resp[9] == 0x04
             && resp[10] == 0x33
             && n >= 44
             && &resp[16..36] == uid_upper.as_bytes()
@@ -1151,9 +1210,11 @@ fn offlan_rendezvous(
         // Candidate list from printer (01 03 43)
         if resp[8] == 0x01 && resp[9] == 0x03 && resp[10] == 0x43 {
             candidates = parse_candidates(&resp[..n]);
-            for _ in 0..3 {
-                for &c in &candidates {
-                    send_punch_to_candidate(sock, c, uid_upper, session_token);
+            if !relay_only {
+                for _ in 0..3 {
+                    for &c in &candidates {
+                        send_punch_to_candidate(sock, c, uid_upper, session_token);
+                    }
                 }
             }
             for &srv in &servers {
@@ -1192,11 +1253,12 @@ fn recv_cancellable(
     sock: &UdpSocket,
     buf: &mut [u8],
     timeout: Duration,
-    cancelled: &AtomicBool,
+    cancel_a: &AtomicBool,
+    cancel_b: Option<&AtomicBool>,
 ) -> Option<(usize, SocketAddrV4)> {
     let deadline = Instant::now() + timeout;
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
-    while !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+    while !any_cancelled(cancel_a, cancel_b) && Instant::now() < deadline {
         if let Ok((n, SocketAddr::V4(v4))) = sock.recv_from(buf) {
             return Some((n, v4));
         }
@@ -1206,12 +1268,25 @@ fn recv_cancellable(
 
 /// JOIN regional IOTC masters (`:10240`), rendezvous through `:3478` servers,
 /// punch P2P or fall back to relay.
+#[allow(dead_code)]
 pub fn iotc_relay_connect(
     uid_upper: &str,
     relay_id: &str,
     region: &str,
     authkey: &str,
     cancelled: &AtomicBool,
+) -> Result<IotcConn, CameraError> {
+    iotc_relay_connect_inner(uid_upper, relay_id, region, authkey, false, cancelled, None)
+}
+
+fn iotc_relay_connect_inner(
+    uid_upper: &str,
+    relay_id: &str,
+    region: &str,
+    authkey: &str,
+    relay_only: bool,
+    cancel_a: &AtomicBool,
+    cancel_b: Option<&AtomicBool>,
 ) -> Result<IotcConn, CameraError> {
     if uid_upper.len() != UID_LEN {
         return Err(CameraError::Message(format!(
@@ -1274,14 +1349,22 @@ pub fn iotc_relay_connect(
     let mut direct_peer: Option<SocketAddrV4> = None;
     let mut resp = [0u8; 256];
 
-    for _ in 0..3 {
-        if cancelled.load(Ordering::Relaxed) {
+    // Wait up to 3s for the first master reply (08 10 83) or direct printer rendezvous (02 06 12).
+    // Once a master reply arrives, allow only a brief 180ms window for a direct 02 06 12 before
+    // entering :3478 rendezvous (avoiding the old 3-6s timeout stall).
+    let first_deadline = Instant::now() + Duration::from_secs(3);
+    let mut post_master_deadline: Option<Instant> = None;
+    while !any_cancelled(cancel_a, cancel_b) {
+        let now = Instant::now();
+        let active_deadline = post_master_deadline.unwrap_or(first_deadline);
+        if now >= active_deadline {
             break;
         }
+        let remain = active_deadline.saturating_duration_since(now);
         let Some((n, src)) =
-            recv_cancellable(&sock, &mut resp, Duration::from_secs(3), cancelled)
+            recv_cancellable(&sock, &mut resp, remain, cancel_a, cancel_b)
         else {
-            continue;
+            break;
         };
         if n < 16 {
             continue;
@@ -1292,9 +1375,15 @@ pub fn iotc_relay_connect(
         }
         if resp[8] == 0x08 && resp[9] == 0x10 && resp[10] == 0x83 {
             master_reply = resp[..n].to_vec();
+            if relay_only {
+                break;
+            }
+            if post_master_deadline.is_none() {
+                post_master_deadline = Some(Instant::now() + Duration::from_millis(180));
+            }
             continue;
         }
-        if resp[8] == 0x02 && resp[9] == 0x06 && resp[10] == 0x12 {
+        if !relay_only && resp[8] == 0x02 && resp[9] == 0x06 && resp[10] == 0x12 {
             direct_peer = Some(src);
             break;
         }
@@ -1304,21 +1393,29 @@ pub fn iotc_relay_connect(
     let mut punched = false;
     let peer = if let Some(p) = direct_peer {
         p
-    } else if !master_reply.is_empty() && !cancelled.load(Ordering::Relaxed) {
+    } else if !master_reply.is_empty() && !any_cancelled(cancel_a, cancel_b) {
         let outcome = offlan_rendezvous(
             &sock,
             &master_reply,
             uid_upper,
             authkey,
             &session_token,
-            cancelled,
+            relay_only,
+            cancel_a,
+            cancel_b,
         )
         .ok_or_else(|| {
-            CameraError::Message("TUTK relay: off-LAN rendezvous failed or timed out".into())
+            if any_cancelled(cancel_a, cancel_b) {
+                CameraError::Message("TUTK relay: cancelled".into())
+            } else {
+                CameraError::Message("TUTK relay: off-LAN rendezvous failed or timed out".into())
+            }
         })?;
         relay_tag = outcome.relay_tag;
         punched = outcome.punched;
         outcome.peer
+    } else if any_cancelled(cancel_a, cancel_b) {
+        return Err(CameraError::Message("TUTK relay: cancelled".into()));
     } else {
         return Err(CameraError::Message(
             "TUTK relay: no master reply or rendezvous received".into(),
@@ -1350,6 +1447,7 @@ pub fn iotc_relay_connect(
 
 /// Race LAN broadcast search (250 ms head start) against master JOIN / rendezvous / relay,
 /// preferring LAN if both succeed (matches OBN `TutkSession::Impl::open_path`).
+#[allow(dead_code)]
 pub fn iotc_open_path(
     uid_upper: &str,
     relay_id: &str,
@@ -1358,6 +1456,41 @@ pub fn iotc_open_path(
     lan_hint: Option<Ipv4Addr>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<IotcConn, CameraError> {
+    iotc_open_path_with_mode(
+        uid_upper,
+        relay_id,
+        region,
+        authkey,
+        lan_hint,
+        TutkPathMode::Auto,
+        cancelled,
+    )
+}
+
+/// Open an IOTC path honoring `mode` (`Auto` = LAN+Cloud race, `CloudOnly` = skip LAN `:32761`,
+/// `RelayOnly` = force `:3478` relay server).
+pub fn iotc_open_path_with_mode(
+    uid_upper: &str,
+    relay_id: &str,
+    region: &str,
+    authkey: &str,
+    lan_hint: Option<Ipv4Addr>,
+    mode: TutkPathMode,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<IotcConn, CameraError> {
+    if mode != TutkPathMode::Auto {
+        let relay_only = mode == TutkPathMode::RelayOnly;
+        return iotc_relay_connect_inner(
+            uid_upper,
+            relay_id,
+            region,
+            authkey,
+            relay_only,
+            cancelled,
+            None,
+        );
+    }
+
     let lan_done = Arc::new(AtomicBool::new(false));
     let lan_stop = Arc::new(AtomicBool::new(false));
     let relay_stop = Arc::new(AtomicBool::new(false));
@@ -1370,11 +1503,9 @@ pub fn iotc_open_path(
     let cancel_t = Arc::clone(cancelled);
 
     let lan_handle = std::thread::spawn(move || {
-        let combined = AtomicBool::new(false);
         let deadline = Instant::now() + Duration::from_millis(1500);
         let res = loop {
             if cancel_t.load(Ordering::Relaxed) || lan_stop_t.load(Ordering::Relaxed) {
-                combined.store(true, Ordering::Relaxed);
                 break Err(CameraError::Message("TUTK LAN search cancelled".into()));
             }
             let remain = deadline.saturating_duration_since(Instant::now());
@@ -1386,7 +1517,7 @@ pub fn iotc_open_path(
             let slice = remain.min(Duration::from_millis(300));
             match iotc_lan_connect(&uid_lan, &ak_lan, slice, lan_hint, &lan_stop_t) {
                 Ok(conn) => break Ok(conn),
-                Err(_) if Instant::now() < deadline => continue,
+                Err(_) if Instant::now() < deadline && !cancel_t.load(Ordering::Relaxed) => continue,
                 Err(err) => break Err(err),
             }
         };
@@ -1408,7 +1539,15 @@ pub fn iotc_open_path(
 
     let mut relay_res: Option<Result<IotcConn, CameraError>> = None;
     if !cancelled.load(Ordering::Relaxed) && !relay_stop.load(Ordering::Relaxed) {
-        let r = iotc_relay_connect(uid_upper, relay_id, region, authkey, &relay_stop);
+        let r = iotc_relay_connect_inner(
+            uid_upper,
+            relay_id,
+            region,
+            authkey,
+            false,
+            cancelled,
+            Some(&relay_stop),
+        );
         if r.is_ok() {
             lan_stop.store(true, Ordering::Relaxed);
         }
