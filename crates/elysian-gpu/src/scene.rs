@@ -4,7 +4,9 @@ pub use crate::camera::{CameraView, OrbitCamera};
 
 use elysian_config::{BedRect, BedShape};
 use elysian_geom::{Aabb3, Bvh, TriangleMesh};
-use elysian_preview::{ExtrusionRole, ToolpathBuffer};
+use elysian_preview::{
+    ColorLegend, ColorScheme, PreviewVisibility, SliceRange, SliceSummary, ToolpathBuffer,
+};
 use glam::{Mat4, Vec3};
 use iced::mouse;
 use iced::wgpu;
@@ -12,7 +14,10 @@ use iced::widget::shader::{self, Viewport};
 use iced::{Event, Rectangle};
 use rayon::prelude::*;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
+
+use crate::toolpath_mesh::{ToolpathDrawRanges, ToolpathGpuMesh};
 
 pub const BED_MM: f32 = 256.0;
 const PLASTIC: [f32; 3] = [0.93, 0.42, 0.18];
@@ -31,20 +36,16 @@ const GRID_Z: f32 = -0.02;
 const AXIS_X: [f32; 3] = [0.92, 0.25, 0.22];
 const AXIS_Y: [f32; 3] = [0.28, 0.82, 0.32];
 const AXIS_Z: [f32; 3] = [0.28, 0.48, 0.95];
-const OUTER_WALL: [f32; 3] = [1.00, 0.86, 0.22];
-const INNER_WALL: [f32; 3] = [0.95, 0.52, 0.18];
-const INFILL: [f32; 3] = [0.28, 0.78, 0.96];
-const SOLID_INFILL: [f32; 3] = [0.95, 0.62, 0.22];
-const FLOATING_VERTICAL_SHELL: [f32; 3] = [0.45, 0.72, 0.98];
-const TOP_SURFACE: [f32; 3] = [0.98, 0.94, 0.55];
-const BOTTOM_SURFACE: [f32; 3] = [0.88, 0.72, 0.28];
-const BRIDGE: [f32; 3] = [0.35, 0.55, 0.98];
-const SKIRT: [f32; 3] = [0.62, 0.48, 0.88];
-const BRIM: [f32; 3] = [0.72, 0.74, 0.78];
-const PRIME_TOWER: [f32; 3] = [0.92, 0.28, 0.72];
-const SUPPORT: [f32; 3] = [0.18, 0.82, 0.42];
-const SUPPORT_INTERFACE: [f32; 3] = [0.42, 0.94, 0.52];
-const IRONING: [f32; 3] = [0.92, 0.88, 0.98];
+const AXIS_ACTIVE: [f32; 3] = [1.0, 0.92, 0.22];
+const CUT_PLANE_COLOR: [f32; 3] = [0.16, 0.86, 0.72];
+const MEASURE_COLOR: [f32; 3] = [0.22, 0.92, 0.98];
+const SELECT_OUTLINE: [f32; 3] = [0.32, 0.96, 0.62];
+const MODIFIER_TINT: [f32; 3] = [0.20, 0.78, 0.88];
+const NEGATIVE_TINT: [f32; 3] = [0.92, 0.24, 0.30];
+const SUPPORT_ENFORCER_TINT: [f32; 3] = [0.22, 0.86, 0.38];
+const SUPPORT_BLOCKER_TINT: [f32; 3] = [0.94, 0.32, 0.22];
+const NOZZLE_BRASS: [f32; 3] = [0.88, 0.70, 0.28];
+const TOOLHEAD_BODY: [f32; 3] = [0.24, 0.27, 0.32];
 
 const SAMPLE_COUNT: u32 = 4;
 /// `Vertex` is three `vec3`s (36 bytes). One wgpu buffer cannot exceed
@@ -52,7 +53,7 @@ const SAMPLE_COUNT: u32 = 4;
 /// several buffers / draw calls instead of dropping triangles.
 const VERTEX_STRIDE: u64 = 36;
 const DEFAULT_MAX_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
-const CHUNK_VERTS: usize = ((DEFAULT_MAX_BUFFER_BYTES / VERTEX_STRIDE / 3) * 3) as usize;
+pub(crate) const CHUNK_VERTS: usize = ((DEFAULT_MAX_BUFFER_BYTES / VERTEX_STRIDE / 3) * 3) as usize;
 const RT_TRI_LIMIT: usize = 200_000;
 /// Cache-miss retessellate cap so a huge unshaded mesh cannot stall the UI thread.
 const UI_RETESS_TRIS: usize = 16_384;
@@ -136,9 +137,44 @@ pub enum GizmoAxis {
 
 impl AxisGizmo {
     pub fn pick_axis(self, origin: Vec3, dir: Vec3) -> Option<GizmoAxis> {
+        self.pick_axis_for_tool(PlaterTool::Move, origin, dir)
+    }
+
+    /// Pick the gizmo axis matching `tool` (shafts/handles for Move/Scale,
+    /// orthogonal circular rings for Rotate).
+    pub fn pick_axis_for_tool(self, tool: PlaterTool, origin: Vec3, dir: Vec3) -> Option<GizmoAxis> {
         let dir = dir.normalize_or_zero();
         if dir.length_squared() < 1e-12 {
             return None;
+        }
+        if tool == PlaterTool::Rotate {
+            let radius = self.axis_len * 0.88;
+            let band = (radius * 0.16).clamp(2.5, 10.0);
+            let mut best = f32::MAX;
+            let mut hit = None;
+            for (axis, normal) in [
+                (GizmoAxis::X, Vec3::X),
+                (GizmoAxis::Y, Vec3::Y),
+                (GizmoAxis::Z, Vec3::Z),
+            ] {
+                let denom = dir.dot(normal);
+                if denom.abs() < 1e-4 {
+                    continue;
+                }
+                let t = (self.origin - origin).dot(normal) / denom;
+                if t <= 0.0 || t >= best {
+                    continue;
+                }
+                let p = origin + dir * t;
+                let d = (p - self.origin).length();
+                if (d - radius).abs() <= band {
+                    best = t;
+                    hit = Some(axis);
+                }
+            }
+            if hit.is_some() {
+                return hit;
+            }
         }
         let inv = Vec3::new(
             if dir.x.abs() > 1e-8 {
@@ -183,11 +219,112 @@ impl AxisGizmo {
     }
 }
 
+/// Project a screen-space pointer drag (`prev_ndc -> cur_ndc`) onto the active
+/// world axis (`X`/`Y`/`Z`, or uniform diagonal when `None`) to produce a smooth
+/// multiplicative scale factor.
+pub fn scale_drag_factor(
+    camera: &OrbitCamera,
+    origin: Vec3,
+    axis: Option<GizmoAxis>,
+    prev_ndc: (f32, f32),
+    cur_ndc: (f32, f32),
+    aspect: f32,
+) -> f32 {
+    let delta = glam::Vec2::new(cur_ndc.0 - prev_ndc.0, cur_ndc.1 - prev_ndc.1);
+    let Some(axis) = axis else {
+        let scalar = (delta.x + delta.y * 0.6) * 0.9;
+        return (1.0 + scalar).clamp(0.5, 1.5);
+    };
+    let unit = match axis {
+        GizmoAxis::X => Vec3::X,
+        GizmoAxis::Y => Vec3::Y,
+        GizmoAxis::Z => Vec3::Z,
+    };
+    let vp = camera.perspective(aspect.max(0.1)) * camera.view_matrix();
+    let p0 = vp.project_point3(origin);
+    let p1 = vp.project_point3(origin + unit * 10.0);
+    let screen_axis = glam::Vec2::new(p1.x - p0.x, p1.y - p0.y);
+    let len = screen_axis.length();
+    let projected = if len > 1e-4 {
+        delta.dot(screen_axis / len)
+    } else if axis == GizmoAxis::Z {
+        delta.y
+    } else {
+        delta.x
+    };
+    (1.0 + projected * 1.1).clamp(0.5, 1.5)
+}
+
+/// Semantic volume role for distinct viewport shading (filament solid vs
+/// translucent modifier / negative / support volume).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SolidKind {
+    #[default]
+    ModelPart,
+    Modifier,
+    Negative,
+    SupportEnforcer,
+    SupportBlocker,
+}
+
+impl SolidKind {
+    pub fn is_translucent(self) -> bool {
+        !matches!(self, Self::ModelPart)
+    }
+}
+
+/// Visual presentation descriptor for a [`SceneSolid`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolidStyle {
+    pub color: [f32; 3],
+    pub selected: bool,
+    pub kind: SolidKind,
+}
+
+impl Default for SolidStyle {
+    fn default() -> Self {
+        Self {
+            color: PLASTIC,
+            selected: false,
+            kind: SolidKind::ModelPart,
+        }
+    }
+}
+
+/// 3D Measurement pins + connecting segment overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasureOverlay {
+    pub point_a: Vec3,
+    pub point_b: Option<Vec3>,
+}
+
+/// 3D Spherical paint brush cursor rendered at the hovered surface hit point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrushCursor {
+    pub center: Vec3,
+    pub normal: Vec3,
+    pub radius_mm: f32,
+    pub color: [f32; 3],
+}
+
+/// Continuous paint stroke phase emitted on left-drag when `paint_stroke_mode` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaintStrokePhase {
+    Start,
+    Move,
+    End,
+}
+
 /// One printable volume in world space, clustered for Fast raster.
 #[derive(Debug, Clone)]
 pub struct SceneSolid {
     pub mesh: TriangleMesh,
     pub meshlets: Vec<crate::meshlet::Meshlet>,
+    pub color: [f32; 3],
+    pub selected: bool,
+    pub kind: SolidKind,
+    /// Live GPU model matrix (updated during drag without rebuilding vertices).
+    pub transform: Mat4,
     gpu_chunks: Option<Arc<[(Arc<[Vertex]>, Aabb3)]>>,
 }
 
@@ -196,12 +333,46 @@ impl SceneSolid {
         Self {
             mesh,
             meshlets: Vec::new(),
+            color: PLASTIC,
+            selected: false,
+            kind: SolidKind::ModelPart,
+            transform: Mat4::IDENTITY,
             gpu_chunks: None,
         }
     }
 
+    pub fn with_color(mut self, color: [f32; 3]) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn with_kind(mut self, kind: SolidKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn with_transform(mut self, transform: Mat4) -> Self {
+        self.transform = transform;
+        self
+    }
+
     pub fn clusterize(&mut self) {
         self.meshlets = crate::meshlet::clusterize(&self.mesh);
+    }
+
+    fn effective_color(&self) -> [f32; 3] {
+        match self.kind {
+            SolidKind::ModelPart => self.color,
+            SolidKind::Modifier => MODIFIER_TINT,
+            SolidKind::Negative => NEGATIVE_TINT,
+            SolidKind::SupportEnforcer => SUPPORT_ENFORCER_TINT,
+            SolidKind::SupportBlocker => SUPPORT_BLOCKER_TINT,
+        }
     }
 }
 
@@ -228,10 +399,20 @@ pub struct ViewportScene {
     pub camera: OrbitCamera,
     pub mesh: TriangleMesh,
     pub toolpaths: ToolpathBuffer,
+    pub preview_min_layer: u32,
     pub preview_layer: u32,
     pub preview_vertices: u32,
+    pub preview_max_move_in_layer: Option<u32>,
+    pub preview_color_scheme: ColorScheme,
+    pub preview_visibility: PreviewVisibility,
     pub hide_infill: bool,
     pub hide_support: bool,
+    /// Toggle between 3D volumetric extruded tubes (`true`) and thin crisp lines (`false`).
+    pub volumetric_tubes: bool,
+    /// Render the 3D nozzle/toolhead indicator at the active playback move endpoint.
+    pub show_toolhead: bool,
+    /// Show the build-plate 10 mm grid lines.
+    pub show_grid: bool,
     pub bed_mm: f32,
     pub bed: BedShape,
     /// Keep the solid mesh visible (paint overlay / no toolpaths).
@@ -239,6 +420,18 @@ pub struct ViewportScene {
     pub paint_overlay: Vec<(usize, [f32; 3])>,
     pub tool: PlaterTool,
     pub gizmo: Option<AxisGizmo>,
+    /// Active or hovered gizmo axis highlighted in bright yellow-gold.
+    pub active_gizmo_axis: Option<GizmoAxis>,
+    /// Translucent horizontal cutting plane Z height (mm) when Cut tool is active.
+    pub cut_plane_z: Option<f32>,
+    /// 3D Measurement pin markers + connecting segment when Measure tool is active.
+    pub measure_overlay: Option<MeasureOverlay>,
+    /// 3D Spherical paint brush cursor at the hovered surface hit point.
+    pub paint_brush_cursor: Option<BrushCursor>,
+    /// When true, left-drag emits continuous `ViewportEvent::PaintStroke` instead of orbiting.
+    pub paint_stroke_mode: bool,
+    /// When true, left-click emits `ViewportEvent::Click` for Measure picking instead of object selection.
+    pub measure_mode: bool,
     /// Per-volume world meshes (not flattened).
     pub solids: Vec<SceneSolid>,
     /// Hardware `ray_query` shading when the iced device has RT.
@@ -246,6 +439,14 @@ pub struct ViewportScene {
     pub viewport_height: f32,
     pick_bvh: Option<Bvh>,
     gpu: Mutex<Option<CachedGpuMesh>>,
+    toolpath_gpu: Mutex<Option<CachedToolpathGpu>>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedToolpathGpu {
+    geom_key: u64,
+    color_key: u64,
+    mesh: Arc<ToolpathGpuMesh>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -253,6 +454,8 @@ struct MeshletDraw {
     start: u32,
     count: u32,
     aabb: Aabb3,
+    solid_index: usize,
+    translucent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -294,16 +497,29 @@ impl ViewportScene {
             ),
             mesh: TriangleMesh::cube(20.0),
             toolpaths: ToolpathBuffer::default(),
+            preview_min_layer: 0,
             preview_layer: 0,
             preview_vertices: 0,
+            preview_max_move_in_layer: None,
+            preview_color_scheme: ColorScheme::LineType,
+            preview_visibility: PreviewVisibility::default(),
             hide_infill: false,
             hide_support: false,
+            volumetric_tubes: true,
+            show_toolhead: true,
+            show_grid: true,
             bed_mm,
             bed,
             keep_solid: false,
             paint_overlay: Vec::new(),
             tool: PlaterTool::Orbit,
             gizmo: None,
+            active_gizmo_axis: None,
+            cut_plane_z: None,
+            measure_overlay: None,
+            paint_brush_cursor: None,
+            paint_stroke_mode: false,
+            measure_mode: false,
             solids: {
                 let mut solid = SceneSolid::from_mesh(TriangleMesh::cube(20.0));
                 solid.clusterize();
@@ -313,6 +529,7 @@ impl ViewportScene {
             viewport_height: 800.0,
             pick_bvh: None,
             gpu: Mutex::new(None),
+            toolpath_gpu: Mutex::new(None),
         };
         scene.pack_gpu();
         scene
@@ -328,21 +545,35 @@ impl ViewportScene {
             ),
             mesh: TriangleMesh::default(),
             toolpaths: ToolpathBuffer::default(),
+            preview_min_layer: 0,
             preview_layer: 0,
             preview_vertices: 0,
+            preview_max_move_in_layer: None,
+            preview_color_scheme: ColorScheme::LineType,
+            preview_visibility: PreviewVisibility::default(),
             hide_infill: false,
             hide_support: false,
+            volumetric_tubes: true,
+            show_toolhead: true,
+            show_grid: true,
             bed_mm,
             bed,
             keep_solid: true,
             paint_overlay: Vec::new(),
             tool: PlaterTool::Orbit,
             gizmo: None,
+            active_gizmo_axis: None,
+            cut_plane_z: None,
+            measure_overlay: None,
+            paint_brush_cursor: None,
+            paint_stroke_mode: false,
+            measure_mode: false,
             solids: Vec::new(),
             realistic: false,
             viewport_height: 800.0,
             pick_bvh: None,
             gpu: Mutex::new(None),
+            toolpath_gpu: Mutex::new(None),
         }
     }
 
@@ -363,11 +594,14 @@ impl ViewportScene {
         self.solids = vec![SceneSolid::from_mesh(mesh.clone())];
         self.mesh = mesh;
         self.toolpaths = ToolpathBuffer::default();
+        self.preview_min_layer = 0;
         self.preview_layer = 0;
         self.preview_vertices = 0;
+        self.preview_max_move_in_layer = None;
         self.paint_overlay.clear();
         self.pick_bvh = None;
         self.invalidate_gpu();
+        self.invalidate_toolpath_gpu();
     }
 
     /// Replace plate volumes without merging them into one GPU mesh.
@@ -378,11 +612,14 @@ impl ViewportScene {
             self.mesh.append(&solid.mesh);
         }
         self.toolpaths = ToolpathBuffer::default();
+        self.preview_min_layer = 0;
         self.preview_layer = 0;
         self.preview_vertices = 0;
+        self.preview_max_move_in_layer = None;
         self.paint_overlay.clear();
         self.pick_bvh = None;
         self.invalidate_gpu();
+        self.invalidate_toolpath_gpu();
     }
 
     /// Orbit so the loaded solids fill the view (Prepare after open).
@@ -409,6 +646,110 @@ impl ViewportScene {
             solid.meshlets = lets;
         }
         self.invalidate_gpu();
+    }
+
+    /// Update a solid's live GPU model matrix without rebuilding any vertex buffers.
+    /// Call on every pointer drag frame for instant 60+ FPS Move/Rotate/Scale feedback.
+    pub fn set_solid_transform(&mut self, solid_index: usize, transform: Mat4) {
+        if let Some(solid) = self.solids.get_mut(solid_index) {
+            solid.transform = transform;
+        }
+    }
+
+    /// Reset all live drag model matrices back to identity (typically after baking
+    /// the final instance transform into the display pack on `DragEnd`).
+    pub fn clear_solid_transforms(&mut self) {
+        for solid in &mut self.solids {
+            solid.transform = Mat4::IDENTITY;
+        }
+    }
+
+    /// Update a single solid's filament color, selection highlight, and volume kind.
+    pub fn set_solid_style(&mut self, solid_index: usize, style: SolidStyle) {
+        let Some(solid) = self.solids.get_mut(solid_index) else {
+            return;
+        };
+        let recolor = solid.color != style.color || solid.kind != style.kind;
+        solid.color = style.color;
+        solid.selected = style.selected;
+        solid.kind = style.kind;
+        if recolor {
+            solid.gpu_chunks = None;
+            self.invalidate_gpu();
+        }
+    }
+
+    /// Batch-update filament colors, selection highlight, and volume kinds for all solids.
+    pub fn set_solid_styles(&mut self, styles: &[SolidStyle]) {
+        let mut need_repack = false;
+        for (solid, &style) in self.solids.iter_mut().zip(styles.iter()) {
+            if solid.color != style.color || solid.kind != style.kind {
+                solid.color = style.color;
+                solid.kind = style.kind;
+                solid.gpu_chunks = None;
+                need_repack = true;
+            }
+            solid.selected = style.selected;
+        }
+        if need_repack {
+            self.invalidate_gpu();
+        }
+    }
+
+    /// Highlight one solid as selected (instant GPU highlight + wireframe outline).
+    pub fn set_selected_solid(&mut self, selected: Option<usize>) {
+        for (i, solid) in self.solids.iter_mut().enumerate() {
+            solid.selected = selected == Some(i);
+        }
+    }
+
+    /// Ray-pick the closest solid hit by `(origin, dir)`, honoring each solid's
+    /// live GPU `transform`.
+    pub fn pick_solid(&self, origin: Vec3, dir: Vec3) -> Option<usize> {
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 1e-12 {
+            return None;
+        }
+        let mut best_t = f32::MAX;
+        let mut best_idx = None;
+        for (idx, solid) in self.solids.iter().enumerate() {
+            if solid.mesh.indices.is_empty() {
+                continue;
+            }
+            let (local_o, local_d) = if solid.transform.abs_diff_eq(Mat4::IDENTITY, 1e-6) {
+                (origin, dir)
+            } else {
+                let inv = solid.transform.inverse();
+                let o = inv.transform_point3(origin);
+                let d = inv.transform_vector3(dir).normalize_or_zero();
+                if d.length_squared() < 1e-12 {
+                    continue;
+                }
+                (o, d)
+            };
+            let inv_d = Vec3::new(
+                if local_d.x.abs() > 1e-8 { 1.0 / local_d.x } else { f32::INFINITY },
+                if local_d.y.abs() > 1e-8 { 1.0 / local_d.y } else { f32::INFINITY },
+                if local_d.z.abs() > 1e-8 { 1.0 / local_d.z } else { f32::INFINITY },
+            );
+            if let Some(aabb) = solid_aabb(solid).or_else(|| solid.mesh.aabb()) {
+                if !aabb.intersects_ray(local_o, inv_d) {
+                    continue;
+                }
+            }
+            if let Some(tri_idx) = solid.mesh.pick_triangle_linear(local_o, local_d) {
+                let [a, b, c] = solid.mesh.triangle(solid.mesh.indices[tri_idx]);
+                if let Some(local_t) = ray_triangle_t(local_o, local_d, a, b, c) {
+                    let world_hit = solid.transform.transform_point3(local_o + local_d * local_t);
+                    let world_t = (world_hit - origin).dot(dir);
+                    if world_t > 0.0 && world_t < best_t {
+                        best_t = world_t;
+                        best_idx = Some(idx);
+                    }
+                }
+            }
+        }
+        best_idx
     }
 
     /// Cluster, shade, pack GPU buffers, and build a pick tree. Worker thread only.
@@ -474,10 +815,13 @@ impl ViewportScene {
         self.mesh = shaded.mesh;
         self.pick_bvh = shaded.pick_bvh;
         self.toolpaths = ToolpathBuffer::default();
+        self.preview_min_layer = 0;
         self.preview_layer = 0;
         self.preview_vertices = 0;
+        self.preview_max_move_in_layer = None;
         self.paint_overlay.clear();
         self.install_gpu(shaded.packed);
+        self.invalidate_toolpath_gpu();
     }
 
     /// Precompute GPU vertices. Must not run on the iced UI thread.
@@ -492,6 +836,13 @@ impl ViewportScene {
 
     fn invalidate_gpu(&self) {
         *self.gpu.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
+
+    fn invalidate_toolpath_gpu(&self) {
+        *self
+            .toolpath_gpu
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
     }
 
     pub fn pick_triangle(&mut self, origin: Vec3, dir: Vec3) -> Option<usize> {
@@ -523,13 +874,71 @@ impl ViewportScene {
     }
 
     pub fn set_toolpaths(&mut self, toolpaths: ToolpathBuffer) {
+        self.preview_min_layer = 0;
         self.preview_layer = toolpaths.layer_zs.len().saturating_sub(1) as u32;
         self.preview_vertices = toolpaths.vertices.len() as u32;
+        self.preview_max_move_in_layer = None;
         self.toolpaths = toolpaths;
         self.invalidate_gpu();
+        self.invalidate_toolpath_gpu();
     }
 
-    /// Camera is excluded: orbit/pan must not rebuild or re-upload vertex buffers.
+    pub fn effective_visibility(&self) -> PreviewVisibility {
+        self.preview_visibility
+            .with_legacy_flags(self.hide_infill, self.hide_support)
+    }
+
+    pub fn effective_slice_range(&self) -> SliceRange {
+        SliceRange {
+            min_layer: self.preview_min_layer as usize,
+            max_layer: self.preview_layer as usize,
+            max_move_in_layer: self.preview_max_move_in_layer.map(|m| m as usize),
+        }
+    }
+
+    /// Active contiguous move index range honoring `[preview_min_layer..=preview_layer]`,
+    /// `preview_max_move_in_layer`, and the legacy `preview_vertices` slider.
+    pub fn effective_move_range(&self) -> Range<usize> {
+        let mut span = self.toolpaths.moves_in_range(self.effective_slice_range());
+        if self.preview_max_move_in_layer.is_none() && self.preview_vertices > 0 {
+            let legacy_end = (self.preview_vertices as usize).div_ceil(2);
+            span.end = span.end.min(legacy_end).max(span.start);
+        }
+        span
+    }
+
+    pub fn set_preview_color_scheme(&mut self, scheme: ColorScheme) {
+        self.preview_color_scheme = scheme;
+    }
+
+    pub fn set_preview_visibility(&mut self, visibility: PreviewVisibility) {
+        self.preview_visibility = visibility;
+    }
+
+    pub fn set_preview_layer_range(&mut self, min_layer: u32, max_layer: u32) {
+        let last = self.toolpaths.layer_zs.len().saturating_sub(1) as u32;
+        let max_l = max_layer.min(last);
+        let min_l = min_layer.min(max_l);
+        self.preview_min_layer = min_l;
+        self.preview_layer = max_l;
+        self.preview_max_move_in_layer = None;
+        self.preview_vertices = self.toolpaths.vertices_for_layer(max_l as usize) as u32;
+    }
+
+    pub fn set_preview_move_in_layer(&mut self, max_move: Option<u32>) {
+        self.preview_max_move_in_layer = max_move;
+    }
+
+    pub fn preview_legend(&self) -> ColorLegend {
+        self.toolpaths.legend(self.preview_color_scheme)
+    }
+
+    pub fn preview_summary(&self) -> &SliceSummary {
+        self.toolpaths.summary()
+    }
+
+    /// Camera and preview layer/move sliders are excluded: orbit/pan and slider drags
+    /// must not rebuild or re-upload solid/bed vertex buffers.
     fn geom_key(&self) -> u64 {
         // `DefaultHasher` is randomly keyed on every `new()`, so the GPU cache
         // would miss (and re-tessellate / `write_buffer`) on every iced redraw.
@@ -537,18 +946,19 @@ impl ViewportScene {
         self.mesh.vertices.len().hash(&mut hasher);
         self.mesh.indices.len().hash(&mut hasher);
         hash_vec3_samples(&mut hasher, &self.mesh.vertices);
-        self.toolpaths.vertices.len().hash(&mut hasher);
-        self.preview_layer.hash(&mut hasher);
-        self.preview_vertices.hash(&mut hasher);
-        self.hide_infill.hash(&mut hasher);
-        self.hide_support.hash(&mut hasher);
-        self.keep_solid.hash(&mut hasher);
+        self.should_show_solids().hash(&mut hasher);
+        self.show_grid.hash(&mut hasher);
         self.solids.len().hash(&mut hasher);
         for solid in &self.solids {
             solid.mesh.vertices.len().hash(&mut hasher);
             solid.mesh.indices.len().hash(&mut hasher);
             hash_vec3_samples(&mut hasher, &solid.mesh.vertices);
             solid.meshlets.len().hash(&mut hasher);
+            let col = solid.effective_color();
+            col[0].to_bits().hash(&mut hasher);
+            col[1].to_bits().hash(&mut hasher);
+            col[2].to_bits().hash(&mut hasher);
+            solid.kind.hash(&mut hasher);
             solid
                 .gpu_chunks
                 .as_ref()
@@ -573,19 +983,135 @@ impl ViewportScene {
         hasher.finish()
     }
 
+    /// Cache key for volumetric toolpath geometry (positions + normals).
+    /// Excludes color scheme and layer/move sliders so neither triggers tube rebuilds.
+    fn toolpath_geom_key(&self) -> u64 {
+        let mut hasher = FnvHasher::default();
+        self.toolpaths.moves.len().hash(&mut hasher);
+        self.toolpaths.vertices.len().hash(&mut hasher);
+        self.toolpaths.layer_zs.len().hash(&mut hasher);
+        self.effective_visibility().bits().hash(&mut hasher);
+        self.volumetric_tubes.hash(&mut hasher);
+        if !self.toolpaths.moves.is_empty() {
+            let step = (self.toolpaths.moves.len() / 16).max(1);
+            for mv in self.toolpaths.moves.iter().step_by(step) {
+                hash_vec3(&mut hasher, mv.start);
+                hash_vec3(&mut hasher, mv.end);
+                (mv.role as u8).hash(&mut hasher);
+                mv.line_width_mm.to_bits().hash(&mut hasher);
+                mv.layer_height_mm.to_bits().hash(&mut hasher);
+            }
+            if let Some(last) = self.toolpaths.moves.last() {
+                hash_vec3(&mut hasher, last.start);
+                hash_vec3(&mut hasher, last.end);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Cache key for toolpath colors (adds active `ColorScheme` and palettes).
+    /// Still excludes layer/move sliders so slider drags perform ZERO GPU uploads!
+    fn toolpath_color_key(&self, geom_key: u64) -> u64 {
+        let mut hasher = FnvHasher::default();
+        geom_key.hash(&mut hasher);
+        self.preview_color_scheme.hash(&mut hasher);
+        for c in &self.toolpaths.filament_colors {
+            c[0].to_bits().hash(&mut hasher);
+            c[1].to_bits().hash(&mut hasher);
+            c[2].to_bits().hash(&mut hasher);
+        }
+        for c in &self.toolpaths.tool_colors {
+            c[0].to_bits().hash(&mut hasher);
+            c[1].to_bits().hash(&mut hasher);
+            c[2].to_bits().hash(&mut hasher);
+        }
+        self.toolpaths.summary.speed_range.0.to_bits().hash(&mut hasher);
+        self.toolpaths.summary.speed_range.1.to_bits().hash(&mut hasher);
+        self.toolpaths.summary.flow_range.0.to_bits().hash(&mut hasher);
+        self.toolpaths.summary.flow_range.1.to_bits().hash(&mut hasher);
+        self.toolpaths
+            .summary
+            .layer_time_range
+            .0
+            .to_bits()
+            .hash(&mut hasher);
+        self.toolpaths
+            .summary
+            .layer_time_range
+            .1
+            .to_bits()
+            .hash(&mut hasher);
+        self.toolpaths.summary.fan_range.0.to_bits().hash(&mut hasher);
+        self.toolpaths.summary.fan_range.1.to_bits().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn cached_toolpath_gpu(&self) -> CachedToolpathGpu {
+        if self.toolpaths.is_empty() {
+            return CachedToolpathGpu {
+                geom_key: 0,
+                color_key: 0,
+                mesh: Arc::new(ToolpathGpuMesh::default()),
+            };
+        }
+        let geom_key = self.toolpath_geom_key();
+        let color_key = self.toolpath_color_key(geom_key);
+        let existing = {
+            let cache = self
+                .toolpath_gpu
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(cached) = cache.as_ref() {
+                if cached.geom_key == geom_key && cached.color_key == color_key {
+                    return cached.clone();
+                }
+                if cached.geom_key == geom_key {
+                    Some(cached.mesh.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let mesh = if let Some(prev) = existing {
+            // ColorScheme / palette changed only: recolor vertices in-place without rebuilding tubes.
+            Arc::new(prev.recolored(&self.toolpaths, self.preview_color_scheme))
+        } else {
+            Arc::new(ToolpathGpuMesh::build_with_mode(
+                &self.toolpaths,
+                self.effective_visibility(),
+                self.preview_color_scheme,
+                self.volumetric_tubes,
+            ))
+        };
+        let next = CachedToolpathGpu {
+            geom_key,
+            color_key,
+            mesh,
+        };
+        *self
+            .toolpath_gpu
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(next.clone());
+        next
+    }
+
     fn cached_gpu_mesh(&self) -> CachedGpuMesh {
+        let key = self.geom_key();
         {
             let cache = self.gpu.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(cached) = cache.as_ref() {
-                if !self.chrome_cache_hides_solids(cached) {
+                if cached.key == key && !self.chrome_cache_hides_solids(cached) {
                     return cached.clone();
                 }
             }
         }
         let packed = if self.can_pack_on_draw() {
-            self.tessellate(self.geom_key())
+            self.tessellate(key)
         } else {
-            self.tessellate_chrome()
+            self.tessellate_chrome(key)
         };
         self.install_gpu(packed.clone());
         packed
@@ -612,14 +1138,18 @@ impl ViewportScene {
     }
 
     /// Bed / grid / labels only. Never shades model triangles or toolpaths.
-    fn tessellate_chrome(&self) -> CachedGpuMesh {
-        let lines = grid_vertices(&self.bed);
+    fn tessellate_chrome(&self, key: u64) -> CachedGpuMesh {
+        let lines = if self.show_grid {
+            grid_vertices(&self.bed)
+        } else {
+            Vec::new()
+        };
         let mut solid = VertexPack::new(CHUNK_VERTS);
         solid.extend(&bed_solids(&self.bed));
         let bed_verts = solid.len() as u32;
         let (rt_positions, rt_indices, rt_instances) = rt_bed_only(&self.bed);
         CachedGpuMesh {
-            key: 0,
+            key,
             solid: solid.freeze(),
             lines: Arc::from(lines),
             gizmos: Arc::from(Vec::new()),
@@ -635,25 +1165,30 @@ impl ViewportScene {
     }
 
     fn tessellate(&self, key: u64) -> CachedGpuMesh {
-        let mut lines = grid_vertices(&self.bed);
-        lines.extend(toolpath_vertices(
-            &self.toolpaths,
-            self.preview_z(),
-            self.preview_vertices as usize,
-            self.hide_infill,
-            self.hide_support,
-        ));
+        let lines = if self.show_grid {
+            grid_vertices(&self.bed)
+        } else {
+            Vec::new()
+        };
         let mut solid = VertexPack::new(CHUNK_VERTS);
         solid.extend(&bed_solids(&self.bed));
         let bed_verts = solid.len() as u32;
         let mut meshlets = Vec::new();
         let show_solids = self.toolpaths.is_empty() || self.keep_solid;
         if show_solids {
-            for s in &self.solids {
+            for (solid_index, s) in self.solids.iter().enumerate() {
+                let translucent = s.kind.is_translucent();
+                let color = s.effective_color();
                 if let Some(chunks) = &s.gpu_chunks {
                     if !chunks.is_empty() {
                         for (verts, aabb) in chunks.iter() {
-                            solid.push_arc(verts.clone(), *aabb, &mut meshlets);
+                            solid.push_arc(
+                                verts.clone(),
+                                *aabb,
+                                solid_index,
+                                translucent,
+                                &mut meshlets,
+                            );
                         }
                         continue;
                     }
@@ -677,7 +1212,7 @@ impl ViewportScene {
                     jobs.par_iter()
                         .map(|(first, count, aabb)| {
                             let verts =
-                                mesh_vertices_range(&s.mesh, *first, *count, PLASTIC, usize::MAX);
+                                mesh_vertices_range(&s.mesh, *first, *count, color, usize::MAX);
                             (verts, *aabb)
                         })
                         .collect()
@@ -685,13 +1220,13 @@ impl ViewportScene {
                     jobs.iter()
                         .map(|(first, count, aabb)| {
                             let verts =
-                                mesh_vertices_range(&s.mesh, *first, *count, PLASTIC, usize::MAX);
+                                mesh_vertices_range(&s.mesh, *first, *count, color, usize::MAX);
                             (verts, *aabb)
                         })
                         .collect()
                 };
                 for (verts, aabb) in batches {
-                    solid.push_span(verts, aabb, &mut meshlets);
+                    solid.push_span(verts, aabb, solid_index, translucent, &mut meshlets);
                 }
             }
         }
@@ -700,10 +1235,7 @@ impl ViewportScene {
             solid.extend(&overlay_vertices(&self.mesh, &self.paint_overlay));
         }
         let overlay_count = solid.len() as u32 - overlay_start;
-        let gizmos = self
-            .gizmo
-            .map(|g| gizmo_arrows(g.origin, g.axis_len))
-            .unwrap_or_default();
+        let gizmos = self.build_gizmo_vertices();
         let (rt_positions, rt_indices, rt_instances) = self.rt_geometry();
         CachedGpuMesh {
             key,
@@ -719,6 +1251,145 @@ impl ViewportScene {
             rt_indices: Arc::from(rt_indices),
             rt_instances: Arc::from(rt_instances),
         }
+    }
+
+    /// Build all dynamic 3D gizmo + overlay solid triangles (Move arrows, Rotate
+    /// rings, Scale handles, Measure pins/segment, Paint brush sphere, Preview
+    /// 3D nozzle/toolhead).
+    fn build_gizmo_vertices(&self) -> Vec<Vertex> {
+        let mut out = Vec::new();
+        if let Some(g) = self.gizmo {
+            match self.tool {
+                PlaterTool::Rotate => {
+                    gizmo_rotate_rings(&mut out, g.origin, g.axis_len, self.active_gizmo_axis);
+                }
+                PlaterTool::Scale => {
+                    gizmo_scale_handles(&mut out, g.origin, g.axis_len, self.active_gizmo_axis);
+                }
+                PlaterTool::Move | PlaterTool::LayOnFace | PlaterTool::Orbit => {
+                    gizmo_arrows_highlighted(
+                        &mut out,
+                        g.origin,
+                        g.axis_len,
+                        self.active_gizmo_axis,
+                    );
+                }
+            }
+        }
+        if let Some(measure) = self.measure_overlay {
+            let pin_r = screen_axis_len(self.camera.distance, self.viewport_height) * 0.09;
+            push_sphere_marker(&mut out, measure.point_a, pin_r.clamp(0.8, 3.0), MEASURE_COLOR);
+            if let Some(b) = measure.point_b {
+                push_sphere_marker(&mut out, b, pin_r.clamp(0.8, 3.0), MEASURE_COLOR);
+                let dir = (b - measure.point_a).normalize_or_zero();
+                if dir.length_squared() > 1e-6 {
+                    push_cylinder(
+                        &mut out,
+                        measure.point_a,
+                        b,
+                        dir,
+                        (pin_r * 0.35).clamp(0.3, 1.2),
+                        MEASURE_COLOR,
+                        8,
+                    );
+                }
+            }
+        }
+        if let Some(brush) = self.paint_brush_cursor {
+            let r = brush.radius_mm.clamp(0.5, 40.0);
+            push_brush_ring(&mut out, brush.center, brush.normal, r, brush.color);
+        }
+        out
+    }
+
+    /// Build depth-tested dynamic 3D toolhead/nozzle vertices in Preview mode.
+    fn build_toolhead_vertices(&self) -> Vec<Vertex> {
+        if self.toolpaths.is_empty() || !self.show_toolhead {
+            return Vec::new();
+        }
+        let range = self.effective_move_range();
+        let Some(tip) = self.toolpaths.active_move_endpoint(range) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        push_nozzle_toolhead(&mut out, tip);
+        out
+    }
+
+    /// Build translucent 3D overlay triangles (horizontal Cut plane at `cut_plane_z`).
+    fn build_translucent_overlay_vertices(&self) -> Vec<Vertex> {
+        let Some(cut_z) = self.cut_plane_z else {
+            return Vec::new();
+        };
+        let (x0, y0, x1, y1) = self.cut_plane_bounds();
+        let mut out = Vec::new();
+        let n = [0.0, 0.0, 1.0];
+        let pts = [
+            [x0, y0, cut_z],
+            [x1, y0, cut_z],
+            [x1, y1, cut_z],
+            [x0, y1, cut_z],
+        ];
+        for idx in [[0, 1, 2], [0, 2, 3]] {
+            for k in idx {
+                out.push(Vertex {
+                    position: pts[k],
+                    normal: n,
+                    color: CUT_PLANE_COLOR,
+                });
+            }
+        }
+        out
+    }
+
+    /// Build dynamic wireframe lines (selected solid bounding box, translucent
+    /// modifier/negative outlines, and Cut plane crisp border).
+    fn build_overlay_line_vertices(&self) -> Vec<Vertex> {
+        let mut out = Vec::new();
+        let show_solids = self.toolpaths.is_empty() || self.keep_solid;
+        if show_solids {
+            for solid in &self.solids {
+                if !solid.selected && !solid.kind.is_translucent() {
+                    continue;
+                }
+                let Some(aabb) = solid_aabb(solid).or_else(|| solid.mesh.aabb()) else {
+                    continue;
+                };
+                let color = if solid.selected {
+                    SELECT_OUTLINE
+                } else {
+                    solid.effective_color()
+                };
+                push_transformed_aabb_wireframe(&mut out, aabb, solid.transform, color);
+            }
+        }
+        if let Some(cut_z) = self.cut_plane_z {
+            let (x0, y0, x1, y1) = self.cut_plane_bounds();
+            let n = [0.0, 0.0, 1.0];
+            let c = [0.35, 1.0, 0.88];
+            push_line(&mut out, [x0, y0, cut_z], [x1, y0, cut_z], n, c);
+            push_line(&mut out, [x1, y0, cut_z], [x1, y1, cut_z], n, c);
+            push_line(&mut out, [x1, y1, cut_z], [x0, y1, cut_z], n, c);
+            push_line(&mut out, [x0, y1, cut_z], [x0, y0, cut_z], n, c);
+        }
+        out
+    }
+
+    fn cut_plane_bounds(&self) -> (f32, f32, f32, f32) {
+        // Span the selected solid (with generous margin) or fallback to bed bounds.
+        if let Some(solid) = self.solids.iter().find(|s| s.selected).or_else(|| self.solids.first()) {
+            if let Some(local) = solid_aabb(solid).or_else(|| solid.mesh.aabb()) {
+                let aabb = transform_aabb(local, solid.transform);
+                let margin = (aabb.size().x.max(aabb.size().y) * 0.25).clamp(12.0, 40.0);
+                return (
+                    aabb.min.x - margin,
+                    aabb.min.y - margin,
+                    aabb.max.x + margin,
+                    aabb.max.y + margin,
+                );
+            }
+        }
+        self.bed.printable_aabb()
     }
 
     fn rt_geometry(&self) -> (Vec<[f32; 4]>, Vec<u32>, Vec<crate::rt::RtInstance>) {
@@ -838,6 +1509,7 @@ pub struct ViewportState {
     dragging: Option<DragKind>,
     last: Option<iced::Point>,
     press: Option<iced::Point>,
+    press_button: Option<mouse::Button>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -845,6 +1517,7 @@ enum DragKind {
     Orbit,
     Pan,
     Tool,
+    Paint,
 }
 
 #[derive(Debug, Clone)]
@@ -868,6 +1541,26 @@ pub enum ViewportEvent {
         ndc_x: f32,
         ndc_y: f32,
         aspect: f32,
+    },
+    /// Left-click object selection in `Select` (`Orbit`) mode (`hit_object` is
+    /// the ray-picked solid index, or `None` when clicking empty bed).
+    SelectObject {
+        hit_object: Option<usize>,
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+    },
+    /// Short right-click (`<4px` movement) opening an object/bed context menu.
+    ContextMenu {
+        screen_pos: (f32, f32),
+        hit_object: Option<usize>,
+    },
+    /// Continuous left-drag paint stroke when `paint_stroke_mode` is enabled.
+    PaintStroke {
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+        phase: PaintStrokePhase,
     },
     DragStart {
         ndc_x: f32,
@@ -923,35 +1616,55 @@ where
                 let pos = cursor.position_over(bounds)?;
                 let kind = if is_pan_button(*button) {
                     DragKind::Pan
-                } else if *button == mouse::Button::Right
-                    || (*button == mouse::Button::Left && !self.tool.is_transform_drag())
-                {
+                } else if *button == mouse::Button::Right {
                     DragKind::Orbit
-                } else if *button == mouse::Button::Left {
+                } else if *button == mouse::Button::Left && self.paint_stroke_mode {
+                    DragKind::Paint
+                } else if *button == mouse::Button::Left && self.tool.is_transform_drag() {
                     DragKind::Tool
+                } else if *button == mouse::Button::Left {
+                    DragKind::Orbit
                 } else {
                     return None;
                 };
                 state.dragging = Some(kind);
                 state.last = Some(pos);
                 state.press = Some(pos);
-                if matches!(kind, DragKind::Tool) {
-                    let (ndc_x, ndc_y, aspect) = cursor_ndc(bounds, pos);
-                    Some(shader::Action::publish(
-                        ViewportEvent::DragStart {
-                            ndc_x,
-                            ndc_y,
-                            aspect,
-                        }
-                        .into(),
-                    ))
-                } else {
-                    Some(shader::Action::request_redraw())
+                state.press_button = Some(*button);
+                match kind {
+                    DragKind::Tool => {
+                        let (ndc_x, ndc_y, aspect) = cursor_ndc(bounds, pos);
+                        Some(shader::Action::publish(
+                            ViewportEvent::DragStart {
+                                ndc_x,
+                                ndc_y,
+                                aspect,
+                            }
+                            .into(),
+                        ))
+                    }
+                    DragKind::Paint => {
+                        let (ndc_x, ndc_y, aspect) = cursor_ndc(bounds, pos);
+                        Some(
+                            shader::Action::publish(
+                                ViewportEvent::PaintStroke {
+                                    ndc_x,
+                                    ndc_y,
+                                    aspect,
+                                    phase: PaintStrokePhase::Start,
+                                }
+                                .into(),
+                            )
+                            .and_capture(),
+                        )
+                    }
+                    DragKind::Orbit | DragKind::Pan => Some(shader::Action::request_redraw()),
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(button)) => {
                 let kind = state.dragging.take();
                 let press = state.press.take();
+                let press_button = state.press_button.take();
                 state.last = None;
                 let click = if let (Some(press), Some(pos)) = (press, cursor.position()) {
                     let dx = pos.x - press.x;
@@ -963,9 +1676,54 @@ where
                 if matches!(kind, Some(DragKind::Tool)) {
                     return Some(shader::Action::publish(ViewportEvent::DragEnd.into()));
                 }
+                if matches!(kind, Some(DragKind::Paint)) {
+                    let pos = cursor.position_over(bounds).or(cursor.position()).or(press);
+                    let (ndc_x, ndc_y, aspect) = pos
+                        .map(|p| cursor_ndc(bounds, p))
+                        .unwrap_or((0.0, 0.0, pane_aspect(bounds)));
+                    return Some(shader::Action::publish(
+                        ViewportEvent::PaintStroke {
+                            ndc_x,
+                            ndc_y,
+                            aspect,
+                            phase: PaintStrokePhase::End,
+                        }
+                        .into(),
+                    ));
+                }
+                if click && *button == mouse::Button::Right && press_button == Some(mouse::Button::Right) {
+                    if let Some(pos) = cursor.position_over(bounds).or(cursor.position()) {
+                        let (ndc_x, ndc_y, aspect) = cursor_ndc(bounds, pos);
+                        let (origin, dir) = self.camera.ray_from_ndc(ndc_x, ndc_y, aspect);
+                        let hit_object = self.pick_solid(origin, dir);
+                        return Some(shader::Action::publish(
+                            ViewportEvent::ContextMenu {
+                                screen_pos: (pos.x, pos.y),
+                                hit_object,
+                            }
+                            .into(),
+                        ));
+                    }
+                }
                 if click && *button == mouse::Button::Left {
                     if let Some(pos) = cursor.position_over(bounds).or(cursor.position()) {
                         let (ndc_x, ndc_y, aspect) = cursor_ndc(bounds, pos);
+                        if self.tool == PlaterTool::Orbit
+                            && !self.paint_stroke_mode
+                            && !self.measure_mode
+                        {
+                            let (origin, dir) = self.camera.ray_from_ndc(ndc_x, ndc_y, aspect);
+                            let hit_object = self.pick_solid(origin, dir);
+                            return Some(shader::Action::publish(
+                                ViewportEvent::SelectObject {
+                                    hit_object,
+                                    ndc_x,
+                                    ndc_y,
+                                    aspect,
+                                }
+                                .into(),
+                            ));
+                        }
                         return Some(shader::Action::publish(
                             ViewportEvent::Click {
                                 ndc_x,
@@ -1025,6 +1783,23 @@ where
                         .and_capture(),
                     )
                 }
+                Some(DragKind::Paint) => {
+                    let pos = cursor.position()?;
+                    state.last = Some(pos);
+                    let (ndc_x, ndc_y, aspect) = cursor_ndc(bounds, pos);
+                    Some(
+                        shader::Action::publish(
+                            ViewportEvent::PaintStroke {
+                                ndc_x,
+                                ndc_y,
+                                aspect,
+                                phase: PaintStrokePhase::Move,
+                            }
+                            .into(),
+                        )
+                        .and_capture(),
+                    )
+                }
                 None => {
                     if let Some(pos) = cursor.position_over(bounds) {
                         let (ndc_x, ndc_y, aspect) = cursor_ndc(bounds, pos);
@@ -1060,9 +1835,14 @@ where
         _bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if state.dragging.is_some() {
+        if matches!(state.dragging, Some(DragKind::Paint)) || self.paint_stroke_mode {
+            mouse::Interaction::Crosshair
+        } else if state.dragging.is_some() {
             mouse::Interaction::Grabbing
-        } else if self.tool.is_transform_drag() || self.tool == PlaterTool::LayOnFace {
+        } else if self.tool.is_transform_drag()
+            || self.tool == PlaterTool::LayOnFace
+            || self.measure_mode
+        {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::Grab
@@ -1076,16 +1856,43 @@ where
         _bounds: Rectangle,
     ) -> Self::Primitive {
         let mesh = self.cached_gpu_mesh();
-        let gizmos = self
-            .gizmo
-            .map(|g| gizmo_arrows(g.origin, g.axis_len))
-            .unwrap_or_default();
+        let tp = self.cached_toolpath_gpu();
+        let tp_ranges = if self.toolpaths.is_empty() {
+            ToolpathDrawRanges::default()
+        } else {
+            tp.mesh.draw_ranges_for_moves(self.effective_move_range())
+        };
+        let gizmos = self.build_gizmo_vertices();
+        let toolhead = self.build_toolhead_vertices();
+        let translucent_overlays = self.build_translucent_overlay_vertices();
+        let overlay_lines = self.build_overlay_line_vertices();
+        let solid_transforms: Arc<[Mat4]> = self.solids.iter().map(|s| s.transform).collect();
+        let solid_highlights: Arc<[f32]> = self
+            .solids
+            .iter()
+            .map(|s| if s.selected { 0.09 } else { 0.0 })
+            .collect();
+        let solid_alphas: Arc<[f32]> = self
+            .solids
+            .iter()
+            .map(|s| if s.kind.is_translucent() { 0.40 } else { 1.0 })
+            .collect();
         ScenePrimitive {
             camera: self.camera,
             geom_key: mesh.key,
             solid: mesh.solid,
             lines: mesh.lines,
+            toolpath_upload_key: tp.color_key,
+            toolpath_tubes: tp.mesh.tube_chunks.clone(),
+            toolpath_lines: tp.mesh.line_verts.clone(),
+            toolpath_ranges: tp_ranges,
             gizmos: Arc::from(gizmos),
+            toolhead: Arc::from(toolhead),
+            translucent_overlays: Arc::from(translucent_overlays),
+            overlay_lines: Arc::from(overlay_lines),
+            solid_transforms,
+            solid_highlights,
+            solid_alphas,
             labels: mesh.labels,
             meshlets: mesh.meshlets,
             bed_verts: mesh.bed_verts,
@@ -1105,7 +1912,17 @@ pub struct ScenePrimitive {
     geom_key: u64,
     solid: Arc<[Arc<[Vertex]>]>,
     lines: Arc<[Vertex]>,
+    toolpath_upload_key: u64,
+    toolpath_tubes: Arc<[Arc<[Vertex]>]>,
+    toolpath_lines: Arc<[Vertex]>,
+    toolpath_ranges: ToolpathDrawRanges,
     gizmos: Arc<[Vertex]>,
+    toolhead: Arc<[Vertex]>,
+    translucent_overlays: Arc<[Vertex]>,
+    overlay_lines: Arc<[Vertex]>,
+    solid_transforms: Arc<[Mat4]>,
+    solid_highlights: Arc<[f32]>,
+    solid_alphas: Arc<[f32]>,
     labels: Arc<[crate::label::LabelVertex]>,
     meshlets: Arc<[MeshletDraw]>,
     bed_verts: u32,
@@ -1123,14 +1940,15 @@ struct Uniforms {
     mvp: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
     light_dir: [f32; 4],
+    tint_alpha: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct Vertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    color: [f32; 3],
+pub(crate) struct Vertex {
+    pub(crate) position: [f32; 3],
+    pub(crate) normal: [f32; 3],
+    pub(crate) color: [f32; 3],
 }
 
 const _: () = assert!(std::mem::size_of::<Vertex>() == VERTEX_STRIDE as usize);
@@ -1142,24 +1960,24 @@ struct GpuVertBuf {
 }
 
 /// CPU-side packing so each chunk fits in one `max_buffer_size` allocation.
-struct VertexPack {
+pub(crate) struct VertexPack {
     chunks: Vec<Vec<Vertex>>,
     chunk_limit: usize,
 }
 
 impl VertexPack {
-    fn new(chunk_limit: usize) -> Self {
+    pub(crate) fn new(chunk_limit: usize) -> Self {
         Self {
             chunks: Vec::new(),
             chunk_limit: (chunk_limit / 3 * 3).max(3),
         }
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.chunks.iter().map(Vec::len).sum()
     }
 
-    fn extend(&mut self, verts: &[Vertex]) {
+    pub(crate) fn extend(&mut self, verts: &[Vertex]) {
         let mut offset = 0;
         while offset < verts.len() {
             if self
@@ -1184,7 +2002,14 @@ impl VertexPack {
         }
     }
 
-    fn push_span(&mut self, verts: Vec<Vertex>, aabb: Aabb3, meshlets: &mut Vec<MeshletDraw>) {
+    fn push_span(
+        &mut self,
+        verts: Vec<Vertex>,
+        aabb: Aabb3,
+        solid_index: usize,
+        translucent: bool,
+        meshlets: &mut Vec<MeshletDraw>,
+    ) {
         if verts.is_empty() {
             return;
         }
@@ -1194,10 +2019,23 @@ impl VertexPack {
         if count == 0 {
             return;
         }
-        meshlets.push(MeshletDraw { start, count, aabb });
+        meshlets.push(MeshletDraw {
+            start,
+            count,
+            aabb,
+            solid_index,
+            translucent,
+        });
     }
 
-    fn push_arc(&mut self, verts: Arc<[Vertex]>, aabb: Aabb3, meshlets: &mut Vec<MeshletDraw>) {
+    fn push_arc(
+        &mut self,
+        verts: Arc<[Vertex]>,
+        aabb: Aabb3,
+        solid_index: usize,
+        translucent: bool,
+        meshlets: &mut Vec<MeshletDraw>,
+    ) {
         if verts.is_empty() {
             return;
         }
@@ -1207,10 +2045,16 @@ impl VertexPack {
         if count == 0 {
             return;
         }
-        meshlets.push(MeshletDraw { start, count, aabb });
+        meshlets.push(MeshletDraw {
+            start,
+            count,
+            aabb,
+            solid_index,
+            translucent,
+        });
     }
 
-    fn freeze(self) -> Arc<[Arc<[Vertex]>]> {
+    pub(crate) fn freeze(self) -> Arc<[Arc<[Vertex]>]> {
         self.chunks
             .into_iter()
             .filter(|c| !c.is_empty())
@@ -1221,19 +2065,35 @@ impl VertexPack {
 
 pub struct ScenePipeline {
     pipeline: wgpu::RenderPipeline,
+    alpha_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     gizmo_pipeline: wgpu::RenderPipeline,
     label_pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     label_bind_group: wgpu::BindGroup,
     uniform_buf: wgpu::Buffer,
+    uniform_stride: u32,
+    uniform_slots: usize,
+    label_uniform_buf: wgpu::Buffer,
     solid_bufs: Vec<GpuVertBuf>,
     line_bufs: Vec<GpuVertBuf>,
+    toolpath_tube_bufs: Vec<GpuVertBuf>,
+    toolpath_line_bufs: Vec<GpuVertBuf>,
     gizmo_buf: wgpu::Buffer,
     gizmo_capacity: u64,
+    toolhead_buf: wgpu::Buffer,
+    toolhead_capacity: u64,
+    translucent_buf: wgpu::Buffer,
+    translucent_capacity: u64,
+    overlay_line_buf: wgpu::Buffer,
+    overlay_line_capacity: u64,
     label_buf: wgpu::Buffer,
     label_capacity: u64,
     gizmo_count: u32,
+    toolhead_count: u32,
+    translucent_count: u32,
+    overlay_line_count: u32,
     label_count: u32,
     color_format: wgpu::TextureFormat,
     msaa_view: Option<wgpu::TextureView>,
@@ -1243,6 +2103,7 @@ pub struct ScenePipeline {
     _depth: Option<wgpu::Texture>,
     _atlas: wgpu::Texture,
     uploaded_key: u64,
+    uploaded_toolpath_key: u64,
     rt: Mutex<Option<crate::rt::RtGpu>>,
 }
 
@@ -1259,9 +2120,24 @@ impl ScenePipeline {
             source: wgpu::ShaderSource::Wgsl(include_str!("solid.wgsl").into()),
         });
 
+        let align = device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(256);
+        let uniform_size = std::mem::size_of::<Uniforms>() as u32;
+        let uniform_stride = uniform_size.div_ceil(align) * align;
+        let uniform_slots = 64usize;
+
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("elysian-gpu-uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
+            size: u64::from(uniform_stride) * uniform_slots as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let label_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("elysian-gpu-label-uniforms"),
+            size: u64::from(uniform_size),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1273,21 +2149,14 @@ impl ScenePipeline {
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(u64::from(uniform_size)),
                 },
                 count: None,
             }],
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("elysian-gpu-bg"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
-        });
+        let bind_group = create_dynamic_uniform_bind_group(device, &layout, &uniform_buf);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("elysian-gpu-pl"),
@@ -1346,6 +2215,42 @@ impl ScenePipeline {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: msaa_state(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("elysian-gpu-alpha-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &vertex_buffers,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
@@ -1433,25 +2338,54 @@ impl ScenePipeline {
             capacity: 4096,
             count: 0,
         }];
+        let toolpath_tube_bufs = vec![GpuVertBuf {
+            buffer: empty_vertex_buffer(device, 4096, "elysian-gpu-toolpath-tubes"),
+            capacity: 4096,
+            count: 0,
+        }];
+        let toolpath_line_bufs = vec![GpuVertBuf {
+            buffer: empty_vertex_buffer(device, 1024, "elysian-gpu-toolpath-lines"),
+            capacity: 1024,
+            count: 0,
+        }];
         let gizmo_buf = empty_vertex_buffer(device, 1024, "elysian-gpu-gizmo-verts");
+        let toolhead_buf = empty_vertex_buffer(device, 512, "elysian-gpu-toolhead-verts");
+        let translucent_buf = empty_vertex_buffer(device, 64, "elysian-gpu-translucent-verts");
+        let overlay_line_buf = empty_vertex_buffer(device, 256, "elysian-gpu-overlay-lines");
         let (label_pipeline, label_bind_group, label_buf, atlas_texture) =
-            label_gpu(device, queue, format, &uniform_buf);
+            label_gpu(device, queue, format, &label_uniform_buf);
 
         Self {
             pipeline,
+            alpha_pipeline,
             line_pipeline,
             gizmo_pipeline,
             label_pipeline,
+            bind_group_layout: layout,
             bind_group,
             label_bind_group,
             uniform_buf,
+            uniform_stride,
+            uniform_slots,
+            label_uniform_buf,
             solid_bufs,
             line_bufs,
+            toolpath_tube_bufs,
+            toolpath_line_bufs,
             gizmo_buf,
             gizmo_capacity: 1024,
+            toolhead_buf,
+            toolhead_capacity: 512,
+            translucent_buf,
+            translucent_capacity: 64,
+            overlay_line_buf,
+            overlay_line_capacity: 256,
             label_buf,
             label_capacity: 256,
             gizmo_count: 0,
+            toolhead_count: 0,
+            translucent_count: 0,
+            overlay_line_count: 0,
             label_count: 0,
             color_format: format,
             msaa_view: None,
@@ -1461,8 +2395,25 @@ impl ScenePipeline {
             _depth: None,
             _atlas: atlas_texture,
             uploaded_key: u64::MAX,
+            uploaded_toolpath_key: u64::MAX,
             rt: Mutex::new(crate::rt::RtGpu::try_new(device, format, SAMPLE_COUNT)),
         }
+    }
+
+    fn ensure_uniform_slots(&mut self, device: &wgpu::Device, needed: usize) {
+        if needed <= self.uniform_slots {
+            return;
+        }
+        let next = needed.next_power_of_two().max(64);
+        self.uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("elysian-gpu-uniforms"),
+            size: u64::from(self.uniform_stride) * next as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.bind_group =
+            create_dynamic_uniform_bind_group(device, &self.bind_group_layout, &self.uniform_buf);
+        self.uniform_slots = next;
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -1525,18 +2476,55 @@ impl shader::Primitive for ScenePrimitive {
         let aspect = pane_aspect(*bounds);
         let proj = self.camera.perspective(aspect);
         let view = self.camera.view_matrix();
-        let model = Mat4::IDENTITY;
-        let mvp = proj * view * model;
+        let vp = proj * view;
         let light = (self.camera.eye() - self.camera.target).normalize();
+
+        let needed_slots = 2 + self.solid_transforms.len();
+        pipeline.ensure_uniform_slots(device, needed_slots);
+        let stride = u64::from(pipeline.uniform_stride);
+
+        let identity_uniform = Uniforms {
+            mvp: vp.to_cols_array_2d(),
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            light_dir: [light.x, light.y, light.z, 0.0],
+            tint_alpha: [0.0, 0.0, 0.0, 1.0],
+        };
+        queue.write_buffer(&pipeline.uniform_buf, 0, bytemuck::bytes_of(&identity_uniform));
+        queue.write_buffer(
+            &pipeline.label_uniform_buf,
+            0,
+            bytemuck::bytes_of(&identity_uniform),
+        );
+
+        // Slot 1: identity translucent overlay (Cut plane).
+        let cut_uniform = Uniforms {
+            mvp: vp.to_cols_array_2d(),
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            light_dir: [light.x, light.y, light.z, 0.0],
+            tint_alpha: [0.0, 0.0, 0.0, 0.35],
+        };
         queue.write_buffer(
             &pipeline.uniform_buf,
-            0,
-            bytemuck::bytes_of(&Uniforms {
-                mvp: mvp.to_cols_array_2d(),
+            stride,
+            bytemuck::bytes_of(&cut_uniform),
+        );
+
+        // Slots 2..: per-solid live GPU model matrix + selection highlight + translucency.
+        for (i, &model) in self.solid_transforms.iter().enumerate() {
+            let hi = self.solid_highlights.get(i).copied().unwrap_or(0.0);
+            let alpha = self.solid_alphas.get(i).copied().unwrap_or(1.0);
+            let u = Uniforms {
+                mvp: (vp * model).to_cols_array_2d(),
                 model: model.to_cols_array_2d(),
                 light_dir: [light.x, light.y, light.z, 0.0],
-            }),
-        );
+                tint_alpha: [hi, hi, hi, alpha],
+            };
+            queue.write_buffer(
+                &pipeline.uniform_buf,
+                (2 + i) as u64 * stride,
+                bytemuck::bytes_of(&u),
+            );
+        }
 
         if pipeline.uploaded_key != self.geom_key {
             upload_vert_chunks(
@@ -1564,6 +2552,25 @@ impl shader::Primitive for ScenePrimitive {
             );
             pipeline.uploaded_key = self.geom_key;
         }
+        if pipeline.uploaded_toolpath_key != self.toolpath_upload_key {
+            upload_vert_chunks(
+                device,
+                queue,
+                &mut pipeline.toolpath_tube_bufs,
+                self.toolpath_tubes.iter().map(|c| c.as_ref()),
+                3,
+                "elysian-gpu-toolpath-tubes",
+            );
+            upload_vert_chunks(
+                device,
+                queue,
+                &mut pipeline.toolpath_line_bufs,
+                std::iter::once(self.toolpath_lines.as_ref()),
+                2,
+                "elysian-gpu-toolpath-lines",
+            );
+            pipeline.uploaded_toolpath_key = self.toolpath_upload_key;
+        }
         pipeline.gizmo_count = upload_vertices(
             device,
             queue,
@@ -1571,6 +2578,30 @@ impl shader::Primitive for ScenePrimitive {
             &mut pipeline.gizmo_capacity,
             &self.gizmos,
             "elysian-gpu-gizmo-verts",
+        );
+        pipeline.toolhead_count = upload_vertices(
+            device,
+            queue,
+            &mut pipeline.toolhead_buf,
+            &mut pipeline.toolhead_capacity,
+            &self.toolhead,
+            "elysian-gpu-toolhead-verts",
+        );
+        pipeline.translucent_count = upload_vertices(
+            device,
+            queue,
+            &mut pipeline.translucent_buf,
+            &mut pipeline.translucent_capacity,
+            &self.translucent_overlays,
+            "elysian-gpu-translucent-verts",
+        );
+        pipeline.overlay_line_count = upload_vertices(
+            device,
+            queue,
+            &mut pipeline.overlay_line_buf,
+            &mut pipeline.overlay_line_capacity,
+            &self.overlay_lines,
+            "elysian-gpu-overlay-lines",
         );
 
         if self.realistic {
@@ -1616,7 +2647,10 @@ impl shader::Primitive for ScenePrimitive {
         let pane_h = clip_bounds.height.max(1);
         let mut rt = pipeline.rt.lock().unwrap_or_else(|err| err.into_inner());
         let meshlet_verts: u32 = self.meshlets.iter().map(|m| m.count).sum();
-        if self.realistic && meshlet_verts == 0 {
+        let raster_verts = meshlet_verts
+            .saturating_add(self.toolpath_ranges.tube_count)
+            .saturating_add(self.toolpath_ranges.line_count);
+        if self.realistic && raster_verts == 0 {
             if let Some(gpu) = rt.as_mut() {
                 gpu.build_and_trace(encoder, &self.rt_instances);
             }
@@ -1625,7 +2659,7 @@ impl shader::Primitive for ScenePrimitive {
             self.realistic,
             rt.as_ref().is_some_and(|gpu| gpu.is_ready()),
             self.rt_instances.len(),
-            meshlet_verts,
+            raster_verts,
         );
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1657,8 +2691,6 @@ impl shader::Primitive for ScenePrimitive {
             multiview_mask: None,
         });
 
-        // iced's `draw()` path already sets this; our depth pass does not.
-        // Without it, NDC maps to the full window and the cube looks stretched.
         let vp_w = pane_w as f32;
         let vp_h = pane_h as f32;
         pass.set_viewport(
@@ -1671,19 +2703,20 @@ impl shader::Primitive for ScenePrimitive {
         );
         pass.set_scissor_rect(clip_bounds.x, clip_bounds.y, pane_w, pane_h);
 
+        let stride = pipeline.uniform_stride;
         if do_rt {
             if let Some(gpu) = rt.as_ref() {
                 gpu.blit(&mut pass);
             }
         } else if pipeline.solid_bufs.iter().any(|b| b.count > 0) {
             pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0, &pipeline.bind_group, &[]);
+            pass.set_bind_group(0, &pipeline.bind_group, &[0]);
             draw_vert_span(&mut pass, &pipeline.solid_bufs, 0, self.bed_verts);
         }
         // Grid under the model so PEI lines cannot punch through the cube.
         if pipeline.line_bufs.iter().any(|b| b.count > 0) {
             pass.set_pipeline(&pipeline.line_pipeline);
-            pass.set_bind_group(0, &pipeline.bind_group, &[]);
+            pass.set_bind_group(0, &pipeline.bind_group, &[0]);
             for buf in &pipeline.line_bufs {
                 if buf.count == 0 {
                     continue;
@@ -1693,14 +2726,39 @@ impl shader::Primitive for ScenePrimitive {
             }
         }
         if !do_rt && pipeline.solid_bufs.iter().any(|b| b.count > 0) {
-            pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0, &pipeline.bind_group, &[]);
             let aspect = (vp_w / vp_h.max(1.0)).max(0.1);
             let proj = self.camera.perspective(aspect);
             let planes = crate::meshlet::frustum_planes(proj * self.camera.view_matrix());
+
+            // 1) Opaque model solids (with per-solid live GPU model matrix & selection highlight).
+            pass.set_pipeline(&pipeline.pipeline);
+            let mut bound_slot: Option<usize> = None;
+            let mut has_translucent = false;
             for meshlet in self.meshlets.iter() {
-                if meshlet.count == 0 || !crate::meshlet::aabb_in_frustum(meshlet.aabb, &planes) {
+                if meshlet.count == 0 {
                     continue;
+                }
+                if meshlet.translucent {
+                    has_translucent = true;
+                    continue;
+                }
+                let xf = self
+                    .solid_transforms
+                    .get(meshlet.solid_index)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let world_aabb = transform_aabb(meshlet.aabb, xf);
+                if !crate::meshlet::aabb_in_frustum(world_aabb, &planes) {
+                    continue;
+                }
+                let slot = if meshlet.solid_index < self.solid_transforms.len() {
+                    2 + meshlet.solid_index
+                } else {
+                    0
+                };
+                if bound_slot != Some(slot) {
+                    pass.set_bind_group(0, &pipeline.bind_group, &[slot as u32 * stride]);
+                    bound_slot = Some(slot);
                 }
                 draw_vert_span(
                     &mut pass,
@@ -1709,15 +2767,53 @@ impl shader::Primitive for ScenePrimitive {
                     meshlet.count,
                 );
             }
-            draw_vert_span(
-                &mut pass,
-                &pipeline.solid_bufs,
-                self.overlay_start,
-                self.overlay_count,
-            );
+            if self.overlay_count > 0 {
+                pass.set_bind_group(0, &pipeline.bind_group, &[0]);
+                draw_vert_span(
+                    &mut pass,
+                    &pipeline.solid_bufs,
+                    self.overlay_start,
+                    self.overlay_count,
+                );
+            }
+
+            // 2) Translucent modifier / negative / support-modifier volumes.
+            if has_translucent {
+                pass.set_pipeline(&pipeline.alpha_pipeline);
+                let mut bound_alpha: Option<usize> = None;
+                for meshlet in self.meshlets.iter() {
+                    if meshlet.count == 0 || !meshlet.translucent {
+                        continue;
+                    }
+                    let xf = self
+                        .solid_transforms
+                        .get(meshlet.solid_index)
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY);
+                    let world_aabb = transform_aabb(meshlet.aabb, xf);
+                    if !crate::meshlet::aabb_in_frustum(world_aabb, &planes) {
+                        continue;
+                    }
+                    let slot = if meshlet.solid_index < self.solid_transforms.len() {
+                        2 + meshlet.solid_index
+                    } else {
+                        0
+                    };
+                    if bound_alpha != Some(slot) {
+                        pass.set_bind_group(0, &pipeline.bind_group, &[slot as u32 * stride]);
+                        bound_alpha = Some(slot);
+                    }
+                    draw_vert_span(
+                        &mut pass,
+                        &pipeline.solid_bufs,
+                        meshlet.start,
+                        meshlet.count,
+                    );
+                }
+            }
         } else if do_rt && self.overlay_count > 0 {
             pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0, &pipeline.bind_group, &[]);
+            pass.set_bind_group(0, &pipeline.bind_group, &[0]);
             draw_vert_span(
                 &mut pass,
                 &pipeline.solid_bufs,
@@ -1725,9 +2821,56 @@ impl shader::Primitive for ScenePrimitive {
                 self.overlay_count,
             );
         }
+        // 3D volumetric extruded toolpath tubes & markers (O(1) range-sliced per layer/move).
+        if self.toolpath_ranges.tube_count > 0
+            && pipeline.toolpath_tube_bufs.iter().any(|b| b.count > 0)
+        {
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &pipeline.bind_group, &[0]);
+            draw_vert_span(
+                &mut pass,
+                &pipeline.toolpath_tube_bufs,
+                self.toolpath_ranges.tube_start,
+                self.toolpath_ranges.tube_count,
+            );
+        }
+        // Crisp thin travel & thin-mode extrusion lines (O(1) range-sliced per layer/move).
+        if self.toolpath_ranges.line_count > 0
+            && pipeline.toolpath_line_bufs.iter().any(|b| b.count > 0)
+        {
+            pass.set_pipeline(&pipeline.line_pipeline);
+            pass.set_bind_group(0, &pipeline.bind_group, &[0]);
+            draw_vert_span(
+                &mut pass,
+                &pipeline.toolpath_line_bufs,
+                self.toolpath_ranges.line_start,
+                self.toolpath_ranges.line_count,
+            );
+        }
+        // Preview Playback 3D Nozzle / Toolhead indicator at active move endpoint.
+        if pipeline.toolhead_count > 0 {
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &pipeline.bind_group, &[0]);
+            pass.set_vertex_buffer(0, pipeline.toolhead_buf.slice(..));
+            pass.draw(0..pipeline.toolhead_count, 0..1);
+        }
+        // Dynamic wireframe overlays (selection bounding box, modifier outlines, Cut border).
+        if pipeline.overlay_line_count > 0 {
+            pass.set_pipeline(&pipeline.line_pipeline);
+            pass.set_bind_group(0, &pipeline.bind_group, &[0]);
+            pass.set_vertex_buffer(0, pipeline.overlay_line_buf.slice(..));
+            pass.draw(0..pipeline.overlay_line_count, 0..1);
+        }
+        // Translucent 3D Cut plane.
+        if pipeline.translucent_count > 0 {
+            pass.set_pipeline(&pipeline.alpha_pipeline);
+            pass.set_bind_group(0, &pipeline.bind_group, &[stride]);
+            pass.set_vertex_buffer(0, pipeline.translucent_buf.slice(..));
+            pass.draw(0..pipeline.translucent_count, 0..1);
+        }
         if pipeline.gizmo_count > 0 {
             pass.set_pipeline(&pipeline.gizmo_pipeline);
-            pass.set_bind_group(0, &pipeline.bind_group, &[]);
+            pass.set_bind_group(0, &pipeline.bind_group, &[0]);
             pass.set_vertex_buffer(0, pipeline.gizmo_buf.slice(..));
             pass.draw(0..pipeline.gizmo_count, 0..1);
         }
@@ -1738,6 +2881,25 @@ impl shader::Primitive for ScenePrimitive {
             pass.draw(0..pipeline.label_count, 0..1);
         }
     }
+}
+
+fn create_dynamic_uniform_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("elysian-gpu-bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: std::num::NonZeroU64::new(std::mem::size_of::<Uniforms>() as u64),
+            }),
+        }],
+    })
 }
 
 fn aligned_chunk_verts(max_buffer_size: u64, stride: u64, align: u64) -> usize {
@@ -2117,13 +3279,14 @@ fn shade_solid_chunks(solid: &mut SceneSolid, mut progress: impl FnMut(usize, us
         return;
     }
     const BATCH: usize = 256;
+    let color = solid.effective_color();
     let mut out = Vec::with_capacity(total);
     for chunk in solid.meshlets.chunks(BATCH) {
         let part: Vec<(Arc<[Vertex]>, Aabb3)> = chunk
             .par_iter()
             .map(|m| {
                 let verts =
-                    mesh_vertices_range(&solid.mesh, m.first_tri, m.tri_count, PLASTIC, usize::MAX);
+                    mesh_vertices_range(&solid.mesh, m.first_tri, m.tri_count, color, usize::MAX);
                 (Arc::<[Vertex]>::from(verts), m.aabb)
             })
             .collect();
@@ -2284,12 +3447,282 @@ fn grid_vertices(bed: &BedShape) -> Vec<Vertex> {
     out
 }
 
+#[cfg(test)]
 fn gizmo_arrows(origin: Vec3, len: f32) -> Vec<Vertex> {
     let mut out = Vec::new();
-    axis_arrow(&mut out, origin, Vec3::X, len, AXIS_X);
-    axis_arrow(&mut out, origin, Vec3::Y, len, AXIS_Y);
-    axis_arrow(&mut out, origin, Vec3::Z, len, AXIS_Z);
+    gizmo_arrows_highlighted(&mut out, origin, len, None);
     out
+}
+
+fn gizmo_arrows_highlighted(
+    out: &mut Vec<Vertex>,
+    origin: Vec3,
+    len: f32,
+    active: Option<GizmoAxis>,
+) {
+    for (axis, dir, base_color) in [
+        (GizmoAxis::X, Vec3::X, AXIS_X),
+        (GizmoAxis::Y, Vec3::Y, AXIS_Y),
+        (GizmoAxis::Z, Vec3::Z, AXIS_Z),
+    ] {
+        let is_active = active == Some(axis);
+        let color = if is_active { AXIS_ACTIVE } else { base_color };
+        let scale = if is_active { 1.12 } else { 1.0 };
+        axis_arrow(out, origin, dir, len * scale, color);
+    }
+}
+
+/// Rotate gizmo: 3 orthogonal 3D circular torus rings + active-axis highlight.
+fn gizmo_rotate_rings(
+    out: &mut Vec<Vertex>,
+    origin: Vec3,
+    len: f32,
+    active: Option<GizmoAxis>,
+) {
+    let radius = (len * 0.88).clamp(8.0, 44.0);
+    let base_tube = (len * 0.038).clamp(0.65, 3.2);
+    for (axis, normal, base_color) in [
+        (GizmoAxis::X, Vec3::X, AXIS_X),
+        (GizmoAxis::Y, Vec3::Y, AXIS_Y),
+        (GizmoAxis::Z, Vec3::Z, AXIS_Z),
+    ] {
+        let is_active = active == Some(axis);
+        let color = if is_active { AXIS_ACTIVE } else { base_color };
+        let tube = if is_active { base_tube * 1.45 } else { base_tube };
+        push_torus_ring(out, origin, normal, radius, tube, color, 28, 8);
+    }
+}
+
+/// Scale gizmo: 3 colored axis shafts ending in 3D cube handles + center uniform cube.
+fn gizmo_scale_handles(
+    out: &mut Vec<Vertex>,
+    origin: Vec3,
+    len: f32,
+    active: Option<GizmoAxis>,
+) {
+    let cube_half = (len * 0.11).clamp(1.8, 7.5);
+    push_cube_handle(
+        out,
+        origin,
+        cube_half * 0.85,
+        if active.is_none() {
+            [0.92, 0.94, 0.98]
+        } else {
+            [0.62, 0.66, 0.72]
+        },
+    );
+    for (axis, dir, base_color) in [
+        (GizmoAxis::X, Vec3::X, AXIS_X),
+        (GizmoAxis::Y, Vec3::Y, AXIS_Y),
+        (GizmoAxis::Z, Vec3::Z, AXIS_Z),
+    ] {
+        let is_active = active == Some(axis);
+        let color = if is_active { AXIS_ACTIVE } else { base_color };
+        let scale = if is_active { 1.1 } else { 1.0 };
+        let shaft_len = (len * scale - cube_half).max(len * 0.55);
+        let shaft_r = (len * 0.032).clamp(0.55, 3.5) * if is_active { 1.35 } else { 1.0 };
+        let end = origin + dir * shaft_len;
+        push_cylinder(out, origin, end, dir, shaft_r, color, 10);
+        push_cube_handle(
+            out,
+            origin + dir * (len * scale),
+            cube_half * if is_active { 1.25 } else { 1.0 },
+            color,
+        );
+    }
+}
+
+fn push_torus_ring(
+    out: &mut Vec<Vertex>,
+    center: Vec3,
+    normal: Vec3,
+    major_r: f32,
+    minor_r: f32,
+    color: [f32; 3],
+    ring_segs: usize,
+    tube_segs: usize,
+) {
+    let (u, v) = axis_basis(normal.normalize_or_zero());
+    let ring_segs = ring_segs.max(12);
+    let tube_segs = tube_segs.max(6);
+    for i in 0..ring_segs {
+        let a0 = i as f32 / ring_segs as f32 * std::f32::consts::TAU;
+        let a1 = (i + 1) as f32 / ring_segs as f32 * std::f32::consts::TAU;
+        let r0 = u * a0.cos() + v * a0.sin();
+        let r1 = u * a1.cos() + v * a1.sin();
+        let c0 = center + r0 * major_r;
+        let c1 = center + r1 * major_r;
+        for j in 0..tube_segs {
+            let b0 = j as f32 / tube_segs as f32 * std::f32::consts::TAU;
+            let b1 = (j + 1) as f32 / tube_segs as f32 * std::f32::consts::TAU;
+            let n00 = r0 * b0.cos() + normal * b0.sin();
+            let n01 = r0 * b1.cos() + normal * b1.sin();
+            let n10 = r1 * b0.cos() + normal * b0.sin();
+            let n11 = r1 * b1.cos() + normal * b1.sin();
+            let p00 = c0 + n00 * minor_r;
+            let p01 = c0 + n01 * minor_r;
+            let p10 = c1 + n10 * minor_r;
+            let p11 = c1 + n11 * minor_r;
+            let out_n = n00 + n01 + n10 + n11;
+            push_lit_tri(out, p00, p10, p11, color, out_n);
+            push_lit_tri(out, p00, p11, p01, color, out_n);
+        }
+    }
+}
+
+fn push_cube_handle(out: &mut Vec<Vertex>, center: Vec3, half: f32, color: [f32; 3]) {
+    let min = center - Vec3::splat(half);
+    let max = center + Vec3::splat(half);
+    let corners = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+    ];
+    let faces: [([usize; 4], Vec3); 6] = [
+        ([0, 3, 2, 1], Vec3::NEG_Z),
+        ([4, 5, 6, 7], Vec3::Z),
+        ([0, 1, 5, 4], Vec3::NEG_Y),
+        ([2, 3, 7, 6], Vec3::Y),
+        ([0, 4, 7, 3], Vec3::NEG_X),
+        ([1, 2, 6, 5], Vec3::X),
+    ];
+    for (idx, normal) in faces {
+        push_lit_tri(out, corners[idx[0]], corners[idx[1]], corners[idx[2]], color, normal);
+        push_lit_tri(out, corners[idx[0]], corners[idx[2]], corners[idx[3]], color, normal);
+    }
+}
+
+fn push_sphere_marker(out: &mut Vec<Vertex>, center: Vec3, radius: f32, color: [f32; 3]) {
+    // Low-poly 3D octahedron/bipyramid sphere pin marker.
+    let top = center + Vec3::Z * radius;
+    let bot = center - Vec3::Z * radius;
+    let segs = 10;
+    for i in 0..segs {
+        let a0 = i as f32 / segs as f32 * std::f32::consts::TAU;
+        let a1 = (i + 1) as f32 / segs as f32 * std::f32::consts::TAU;
+        let p0 = center + Vec3::new(a0.cos() * radius, a0.sin() * radius, 0.0);
+        let p1 = center + Vec3::new(a1.cos() * radius, a1.sin() * radius, 0.0);
+        let mid = (p0 + p1) * 0.5 - center;
+        push_lit_tri(out, p0, p1, top, color, mid + Vec3::Z * radius);
+        push_lit_tri(out, p1, p0, bot, color, mid - Vec3::Z * radius);
+    }
+}
+
+fn push_brush_ring(
+    out: &mut Vec<Vertex>,
+    center: Vec3,
+    normal: Vec3,
+    radius: f32,
+    color: [f32; 3],
+) {
+    let n = if normal.length_squared() > 1e-6 {
+        normal.normalize()
+    } else {
+        Vec3::Z
+    };
+    let lifted = center + n * 0.25;
+    let tube = (radius * 0.10).clamp(0.25, 1.4);
+    push_torus_ring(out, lifted, n, radius, tube, color, 24, 6);
+    push_sphere_marker(out, lifted, (tube * 1.1).clamp(0.35, 1.6), color);
+}
+
+/// Crisp 3D Bambu-style brass nozzle cone + heater block / toolhead shroud with
+/// nozzle tip positioned at exact world `(tip.x, tip.y, tip.z)`.
+fn push_nozzle_toolhead(out: &mut Vec<Vertex>, tip: Vec3) {
+    let cone_h = 4.5_f32;
+    let cone_base = tip + Vec3::Z * cone_h;
+    // Inverted brass nozzle cone: base at Z + cone_h, sharp tip down at `tip`.
+    push_cone(out, cone_base, tip, Vec3::NEG_Z, 2.2, NOZZLE_BRASS, 14);
+    // Hex brass nut collar above the cone.
+    let collar_top = cone_base + Vec3::Z * 2.4;
+    push_cylinder(out, cone_base, collar_top, Vec3::Z, 3.0, NOZZLE_BRASS, 6);
+    // Compact dark metallic toolhead block above the collar.
+    let head_center = collar_top + Vec3::Z * 5.0;
+    push_cube_handle(out, head_center, 5.0, TOOLHEAD_BODY);
+}
+
+fn transform_aabb(aabb: Aabb3, m: Mat4) -> Aabb3 {
+    if m.abs_diff_eq(Mat4::IDENTITY, 1e-6) {
+        return aabb;
+    }
+    let [x0, y0, z0] = [aabb.min.x, aabb.min.y, aabb.min.z];
+    let [x1, y1, z1] = [aabb.max.x, aabb.max.y, aabb.max.z];
+    let pts = [
+        Vec3::new(x0, y0, z0),
+        Vec3::new(x1, y0, z0),
+        Vec3::new(x0, y1, z0),
+        Vec3::new(x1, y1, z0),
+        Vec3::new(x0, y0, z1),
+        Vec3::new(x1, y0, z1),
+        Vec3::new(x0, y1, z1),
+        Vec3::new(x1, y1, z1),
+    ]
+    .map(|p| m.transform_point3(p));
+    Aabb3::from_points(pts).unwrap_or(aabb)
+}
+
+fn push_transformed_aabb_wireframe(
+    out: &mut Vec<Vertex>,
+    aabb: Aabb3,
+    m: Mat4,
+    color: [f32; 3],
+) {
+    let [x0, y0, z0] = [aabb.min.x, aabb.min.y, aabb.min.z];
+    let [x1, y1, z1] = [aabb.max.x, aabb.max.y, aabb.max.z];
+    let c = [
+        m.transform_point3(Vec3::new(x0, y0, z0)),
+        m.transform_point3(Vec3::new(x1, y0, z0)),
+        m.transform_point3(Vec3::new(x1, y1, z0)),
+        m.transform_point3(Vec3::new(x0, y1, z0)),
+        m.transform_point3(Vec3::new(x0, y0, z1)),
+        m.transform_point3(Vec3::new(x1, y0, z1)),
+        m.transform_point3(Vec3::new(x1, y1, z1)),
+        m.transform_point3(Vec3::new(x0, y1, z1)),
+    ];
+    let edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    let n = [0.0, 0.0, 1.0];
+    for (a, b) in edges {
+        push_line(
+            out,
+            [c[a].x, c[a].y, c[a].z],
+            [c[b].x, c[b].y, c[b].z],
+            n,
+            color,
+        );
+    }
+}
+
+/// Möller–Trumbore ray/triangle distance `t` (> 0).
+fn ray_triangle_t(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let e1 = b - a;
+    let e2 = c - a;
+    let h = dir.cross(e2);
+    let det = e1.dot(h);
+    if det.abs() < 1e-7 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = origin - a;
+    let u = inv * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = inv * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = inv * e2.dot(q);
+    (t > 1e-5).then_some(t)
 }
 
 /// World length for ~18 px grabbers. Clamped so a large AABB cannot dwarf the mesh.
@@ -2387,42 +3820,6 @@ fn push_lit_tri(out: &mut Vec<Vertex>, a: Vec3, b: Vec3, c: Vec3, color: [f32; 3
             color,
         });
     }
-}
-
-fn toolpath_vertices(
-    buf: &ToolpathBuffer,
-    max_z: f32,
-    max_vertices: usize,
-    hide_infill: bool,
-    hide_support: bool,
-) -> Vec<Vertex> {
-    let n = [0.0, 0.0, 1.0];
-    buf.visible(max_z, max_vertices, |role| match role {
-        ExtrusionRole::Infill | ExtrusionRole::SolidInfill if hide_infill => true,
-        ExtrusionRole::Support | ExtrusionRole::SupportInterface if hide_support => true,
-        _ => false,
-    })
-    .map(|v| Vertex {
-        position: [v.position.x, v.position.y, v.position.z + 0.08],
-        normal: n,
-        color: match v.role {
-            ExtrusionRole::OuterWall => OUTER_WALL,
-            ExtrusionRole::InnerWall => INNER_WALL,
-            ExtrusionRole::Infill => INFILL,
-            ExtrusionRole::SolidInfill => SOLID_INFILL,
-            ExtrusionRole::FloatingVerticalShell => FLOATING_VERTICAL_SHELL,
-            ExtrusionRole::TopSurface => TOP_SURFACE,
-            ExtrusionRole::BottomSurface => BOTTOM_SURFACE,
-            ExtrusionRole::Bridge => BRIDGE,
-            ExtrusionRole::Skirt => SKIRT,
-            ExtrusionRole::Brim => BRIM,
-            ExtrusionRole::PrimeTower => PRIME_TOWER,
-            ExtrusionRole::Support => SUPPORT,
-            ExtrusionRole::SupportInterface => SUPPORT_INTERFACE,
-            ExtrusionRole::Ironing => IRONING,
-        },
-    })
-    .collect()
 }
 
 fn push_line(out: &mut Vec<Vertex>, a: [f32; 3], b: [f32; 3], normal: [f32; 3], color: [f32; 3]) {
@@ -2847,5 +4244,330 @@ mod tests {
                 m.aabb
             );
         }
+    }
+
+    #[test]
+    fn sliced_cube_toolpaths_render_volumetric_and_slice_without_rebuild() {
+        let mesh = TriangleMesh::cube(10.0);
+        let settings = elysian_config::SliceSettings::default();
+        let sliced = elysian_slicer::slice_mesh(&mesh, &settings).expect("slice cube");
+        let buf = ToolpathBuffer::from_slice(&sliced);
+        assert!(buf.layer_count() > 2);
+
+        let mut scene = ViewportScene::with_cube("volumetric".into());
+        scene.set_toolpaths(buf);
+
+        let full_cache = scene.cached_toolpath_gpu();
+        assert!(full_cache.mesh.tube_vertex_count() > 0);
+        assert_eq!(full_cache.mesh.tube_vertex_count() % 3, 0);
+        let full_ranges = full_cache
+            .mesh
+            .draw_ranges_for_moves(scene.effective_move_range());
+        assert_eq!(full_ranges.tube_start, 0);
+        assert_eq!(full_ranges.tube_count, full_cache.mesh.tube_vertex_count());
+
+        // Dragging layer range and single-layer move cutoff must reuse the exact same Arc mesh!
+        scene.set_preview_layer_range(1, 2);
+        let after_layer = scene.cached_toolpath_gpu();
+        assert!(
+            Arc::ptr_eq(&full_cache.mesh, &after_layer.mesh),
+            "layer range slider must not rebuild volumetric tube mesh"
+        );
+        assert_eq!(full_cache.color_key, after_layer.color_key);
+        let range_1_2 = after_layer
+            .mesh
+            .draw_ranges_for_moves(scene.effective_move_range());
+        assert!(range_1_2.tube_start > 0);
+        assert!(range_1_2.tube_count > 0);
+        assert!(range_1_2.tube_count < full_ranges.tube_count);
+
+        scene.set_preview_move_in_layer(Some(2));
+        let after_move = scene.cached_toolpath_gpu();
+        assert!(
+            Arc::ptr_eq(&full_cache.mesh, &after_move.mesh),
+            "move-in-layer slider must not rebuild volumetric tube mesh"
+        );
+        let range_partial = after_move
+            .mesh
+            .draw_ranges_for_moves(scene.effective_move_range());
+        assert!(range_partial.tube_count < range_1_2.tube_count);
+    }
+
+    #[test]
+    fn switching_color_scheme_recolors_without_rebuilding_geometry() {
+        let mesh = TriangleMesh::cube(10.0);
+        let settings = elysian_config::SliceSettings::default();
+        let sliced = elysian_slicer::slice_mesh(&mesh, &settings).expect("slice cube");
+        let buf = ToolpathBuffer::from_slice(&sliced);
+
+        let mut scene = ViewportScene::with_cube("schemes".into());
+        scene.set_toolpaths(buf);
+        let initial = scene.cached_toolpath_gpu();
+
+        for &scheme in &[
+            ColorScheme::Speed,
+            ColorScheme::Flow,
+            ColorScheme::LayerTime,
+            ColorScheme::FanSpeed,
+            ColorScheme::Filament,
+            ColorScheme::Tool,
+            ColorScheme::LineType,
+        ] {
+            scene.set_preview_color_scheme(scheme);
+            let next = scene.cached_toolpath_gpu();
+            assert_eq!(next.geom_key, initial.geom_key);
+            assert!(
+                Arc::ptr_eq(&next.mesh.tube_vert_ends, &initial.mesh.tube_vert_ends),
+                "recoloring for {scheme:?} must preserve per-move index table without retessellating"
+            );
+            assert_eq!(next.mesh.tube_vertex_count(), initial.mesh.tube_vertex_count());
+            assert_eq!(scene.preview_legend().scheme(), scheme);
+        }
+    }
+
+    #[test]
+    fn visibility_toggles_update_toolpath_mesh() {
+        let mesh = TriangleMesh::cube(10.0);
+        let settings = elysian_config::SliceSettings::default();
+        let sliced = elysian_slicer::slice_mesh(&mesh, &settings).expect("slice cube");
+        let buf = ToolpathBuffer::from_slice(&sliced);
+
+        let mut scene = ViewportScene::with_cube("vis".into());
+        scene.set_toolpaths(buf);
+        let all_verts = scene.cached_toolpath_gpu().mesh.tube_vertex_count();
+
+        scene.hide_infill = true;
+        let no_infill_verts = scene.cached_toolpath_gpu().mesh.tube_vertex_count();
+        assert!(
+            no_infill_verts < all_verts,
+            "hiding infill must reduce rendered tube count ({no_infill_verts} vs {all_verts})"
+        );
+
+        scene.hide_infill = false;
+        let mut vis = PreviewVisibility::default();
+        vis.set_visible(elysian_preview::ExtrusionRole::OuterWall, false);
+        scene.set_preview_visibility(vis);
+        let no_outer_verts = scene.cached_toolpath_gpu().mesh.tube_vertex_count();
+        assert!(no_outer_verts < all_verts);
+    }
+
+    #[test]
+    fn live_gpu_drag_transform_updates_without_rebuilding_vertex_cache() {
+        let mut scene = ViewportScene::with_cube("live-drag".into());
+        let before = scene.cached_gpu_mesh();
+        let before_key = scene.geom_key();
+        scene.set_solid_transform(0, Mat4::from_translation(Vec3::new(30.0, 15.0, 0.0)));
+        assert_eq!(
+            scene.geom_key(),
+            before_key,
+            "live GPU drag transform must not invalidate vertex buffers"
+        );
+        let after = scene.cached_gpu_mesh();
+        assert!(Arc::ptr_eq(&before.solid, &after.solid));
+        // Ray picking must honor the live GPU transform!
+        assert_eq!(
+            scene.pick_solid(Vec3::new(40.0, 25.0, 50.0), Vec3::NEG_Z),
+            Some(0)
+        );
+        assert_eq!(
+            scene.pick_solid(Vec3::new(5.0, 5.0, 50.0), Vec3::NEG_Z),
+            None
+        );
+    }
+
+    #[test]
+    fn distinct_gizmos_overlays_and_toolhead_generate_geometry() {
+        let mut scene = ViewportScene::with_cube("gizmos".into());
+        scene.gizmo = Some(AxisGizmo {
+            origin: Vec3::new(10.0, 10.0, 10.0),
+            half: Vec3::splat(10.0),
+            axis_len: 24.0,
+        });
+        scene.active_gizmo_axis = Some(GizmoAxis::Y);
+
+        scene.tool = PlaterTool::Move;
+        let move_verts = scene.build_gizmo_vertices();
+        scene.tool = PlaterTool::Rotate;
+        let rotate_verts = scene.build_gizmo_vertices();
+        scene.tool = PlaterTool::Scale;
+        let scale_verts = scene.build_gizmo_vertices();
+
+        assert!(move_verts.len() > 100);
+        assert!(rotate_verts.len() > 500);
+        assert!(scale_verts.len() > 100);
+        assert_ne!(move_verts.len(), rotate_verts.len());
+        assert_ne!(move_verts.len(), scale_verts.len());
+        assert!(move_verts.iter().any(|v| v.color == AXIS_ACTIVE));
+
+        // Rotate ring picking hits Z ring on XY plane.
+        let g = scene.gizmo.unwrap();
+        let r = g.axis_len * 0.88;
+        assert_eq!(
+            g.pick_axis_for_tool(
+                PlaterTool::Rotate,
+                Vec3::new(10.0 + r, 10.0, 60.0),
+                Vec3::NEG_Z
+            ),
+            Some(GizmoAxis::Z)
+        );
+
+        // Cut plane, Measure pins, Paint brush cursor, and show_grid toggle.
+        scene.cut_plane_z = Some(10.0);
+        assert_eq!(scene.build_translucent_overlay_vertices().len(), 6);
+        assert!(!scene.build_overlay_line_vertices().is_empty());
+
+        scene.measure_overlay = Some(MeasureOverlay {
+            point_a: Vec3::new(0.0, 0.0, 0.0),
+            point_b: Some(Vec3::new(20.0, 0.0, 0.0)),
+        });
+        scene.paint_brush_cursor = Some(BrushCursor {
+            center: Vec3::new(10.0, 10.0, 20.0),
+            normal: Vec3::Z,
+            radius_mm: 4.0,
+            color: [0.1, 0.8, 0.4],
+        });
+        assert!(scene.build_gizmo_vertices().len() > scale_verts.len());
+
+        scene.show_grid = false;
+        assert!(scene.cached_gpu_mesh().lines.is_empty());
+        scene.show_grid = true;
+        assert!(!scene.cached_gpu_mesh().lines.is_empty());
+
+        // Filament solid coloring + translucent modifier + selection highlight.
+        let blue = [0.12, 0.45, 0.92];
+        scene.set_solid_style(
+            0,
+            SolidStyle {
+                color: blue,
+                selected: true,
+                kind: SolidKind::ModelPart,
+            },
+        );
+        let packed = scene.cached_gpu_mesh();
+        assert!(packed.solid[0].iter().any(|v| v.color == blue));
+        assert!(!scene.build_overlay_line_vertices().is_empty());
+    }
+
+    #[test]
+    fn preview_volumetric_toggle_toolhead_and_fan_color_key() {
+        let mesh = TriangleMesh::cube(10.0);
+        let settings = elysian_config::SliceSettings::default();
+        let sliced = elysian_slicer::slice_mesh(&mesh, &settings).expect("slice cube");
+        let buf = ToolpathBuffer::from_slice(&sliced);
+
+        let mut scene = ViewportScene::with_cube("preview-parity".into());
+        scene.set_toolpaths(buf);
+        assert!(!scene.build_toolhead_vertices().is_empty());
+
+        let vol_mesh = scene.cached_toolpath_gpu();
+        assert!(vol_mesh.mesh.tube_vertex_count() > 0);
+
+        scene.volumetric_tubes = false;
+        let line_mesh = scene.cached_toolpath_gpu();
+        assert!(line_mesh.mesh.tube_vertex_count() < vol_mesh.mesh.tube_vertex_count());
+        assert!(line_mesh.mesh.line_vertex_count() > vol_mesh.mesh.line_vertex_count());
+
+        // FanSpeed color key must change when fan_range changes.
+        scene.set_preview_color_scheme(ColorScheme::FanSpeed);
+        let gk = scene.toolpath_geom_key();
+        let k1 = scene.toolpath_color_key(gk);
+        scene.toolpaths.summary.fan_range = (10.0, 90.0);
+        let k2 = scene.toolpath_color_key(gk);
+        assert_ne!(k1, k2, "fan_range must be included in toolpath_color_key");
+    }
+
+    #[test]
+    fn scale_drag_factor_projects_y_and_z_axes() {
+        let cam = OrbitCamera::looking_at_center(Vec3::ZERO, 200.0);
+        let f_z_up = scale_drag_factor(&cam, Vec3::ZERO, Some(GizmoAxis::Z), (0.0, 0.0), (0.0, 0.2), 1.5);
+        assert!(f_z_up > 1.05, "dragging up along +Z should scale up, got {f_z_up}");
+        let f_z_dn = scale_drag_factor(&cam, Vec3::ZERO, Some(GizmoAxis::Z), (0.0, 0.0), (0.0, -0.2), 1.5);
+        assert!(f_z_dn < 0.95, "dragging down along +Z should scale down, got {f_z_dn}");
+    }
+
+    #[test]
+    fn solid_wgsl_parses_and_validates_with_naga() {
+        let src = include_str!("solid.wgsl");
+        let module = naga::front::wgsl::parse_str(src).expect("solid.wgsl parse");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("solid.wgsl validate");
+    }
+
+    #[test]
+    fn viewport_events_distinguish_select_context_menu_and_paint_stroke() {
+        use iced::widget::shader::Program;
+
+        let mut scene = ViewportScene::with_cube("events".into());
+        scene.frame_contents();
+        let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(800.0, 600.0));
+        let center = iced::Point::new(400.0, 300.0);
+        let cursor = mouse::Cursor::Available(center);
+
+        // 1. Short left-click in Orbit mode -> SelectObject
+        let mut st = ViewportState::default();
+        let _ = Program::<ViewportEvent>::update(
+            &scene,
+            &mut st,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            cursor,
+        );
+        let act = Program::<ViewportEvent>::update(
+            &scene,
+            &mut st,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            cursor,
+        );
+        assert!(act.is_some(), "left-click in Orbit mode must emit SelectObject");
+
+        // 2. Short right-click -> ContextMenu (not orbit!)
+        let _ = Program::<ViewportEvent>::update(
+            &scene,
+            &mut st,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            bounds,
+            cursor,
+        );
+        let act = Program::<ViewportEvent>::update(
+            &scene,
+            &mut st,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            bounds,
+            cursor,
+        );
+        assert!(act.is_some(), "short right-click must emit ContextMenu");
+
+        // 3. Left-drag in paint_stroke_mode -> PaintStroke (Start, Move, End)
+        scene.paint_stroke_mode = true;
+        let p_act = Program::<ViewportEvent>::update(
+            &scene,
+            &mut st,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            cursor,
+        );
+        assert!(p_act.is_some(), "paint press emits PaintStroke::Start");
+        let m_act = Program::<ViewportEvent>::update(
+            &scene,
+            &mut st,
+            &Event::Mouse(mouse::Event::CursorMoved {
+                position: iced::Point::new(415.0, 305.0),
+            }),
+            bounds,
+            mouse::Cursor::Available(iced::Point::new(415.0, 305.0)),
+        );
+        assert!(m_act.is_some(), "paint drag emits PaintStroke::Move");
+        let r_act = Program::<ViewportEvent>::update(
+            &scene,
+            &mut st,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(iced::Point::new(415.0, 305.0)),
+        );
+        assert!(r_act.is_some(), "paint release emits PaintStroke::End");
     }
 }

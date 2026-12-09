@@ -322,6 +322,9 @@ impl crate::App {
                 self.gizmo_hover = false;
                 self.sync_gizmo();
             }
+            ViewportEvent::SelectObject { .. }
+            | ViewportEvent::ContextMenu { .. }
+            | ViewportEvent::PaintStroke { .. } => {}
         }
     }
 
