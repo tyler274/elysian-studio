@@ -24,6 +24,25 @@ pub fn slice_at_z(mesh: &TriangleMesh, z: f32) -> Vec<Polygon> {
     loops_from_segments(&collect_segments(mesh, z))
 }
 
+/// Intersect a list of `(triangle, filament_1based)` facets with horizontal plane `z`.
+pub(crate) fn slice_colored_facets(
+    facets: &[([Vec3; 3], i32)],
+    z: f32,
+) -> Vec<(Point, Point, i32)> {
+    let mut out = Vec::new();
+    for &(tri, fil) in facets {
+        if !triangle_overlaps_z(tri, z) {
+            continue;
+        }
+        if let Some((p0, p1)) = triangle_plane_segment(tri[0], tri[1], tri[2], z) {
+            if p0 != p1 {
+                out.push((p0, p1, fil.max(1)));
+            }
+        }
+    }
+    out
+}
+
 /// Convert plane-hit segments into closed contours. Used by the CPU slicer and
 /// by the Vulkan compute readback path.
 pub fn loops_from_segments(segments: &[(Point, Point)]) -> Vec<Polygon> {

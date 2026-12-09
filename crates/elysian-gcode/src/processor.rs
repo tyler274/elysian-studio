@@ -321,6 +321,8 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
     let mut f_mm_min = 0.0_f64;
     let mut filament_mm = 0.0_f64;
     let mut wiping = false;
+    let mut flushing = false;
+    let mut seen_layer = false;
     let mut blocks = Vec::new();
     let mut prev_state: Option<PrevMove> = None;
     let mut print_accel = settings.default_acceleration_mm_s2.max(1.0);
@@ -328,10 +330,20 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
     let mut retract_accel = settings.retract_acceleration_or_default().max(1.0);
 
     for line in gcode.lines() {
+        if line.contains("CHANGE_LAYER") {
+            seen_layer = true;
+        }
         if line.contains("WIPE_START") {
             wiping = true;
         } else if line.contains("WIPE_END") {
             wiping = false;
+        }
+        if let Some(note) = line.trim().strip_prefix(';').map(str::trim) {
+            if note == "FLUSH_START" {
+                flushing = true;
+            } else if note == "FLUSH_END" {
+                flushing = false;
+            }
         }
         let trimmed = strip_comment(line).trim();
         if trimmed.is_empty() {
@@ -427,7 +439,7 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
         };
         let e_only = xyz < 1e-9 && de.abs() > 1e-9;
         let distance = if e_only { de.abs() } else { xyz };
-        if de > 0.0 && !wiping && xyz > 1e-9 {
+        if de > 0.0 && !wiping && (xyz > 1e-9 || (seen_layer && flushing)) {
             filament_mm += de;
         }
         x = nx;
@@ -506,6 +518,7 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
     let mut f_mm_min = 0.0_f64;
     let mut filament_mm = 0.0_f64;
     let mut wiping = false;
+    let mut flushing = false;
     let mut overhang_active = false;
     let mut current_feature = MoveRole::Custom;
     let mut line_width_mm = settings.line_width_mm.max(0.05) as f32;
@@ -577,6 +590,10 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
                 wiping = true;
             } else if note.contains("WIPE_END") {
                 wiping = false;
+            } else if note == "FLUSH_START" {
+                flushing = true;
+            } else if note == "FLUSH_END" {
+                flushing = false;
             } else if note.contains("_OVERHANG_FAN_START") {
                 overhang_active = true;
             } else if note.contains("_OVERHANG_FAN_END") {
@@ -791,7 +808,7 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
             current_feature
         };
 
-        if de > 0.0 && !wiping && xyz > 1e-9 {
+        if de > 0.0 && !wiping && (xyz > 1e-9 || (seen_layer && flushing)) {
             filament_mm += de;
             *filament_mm_by_slot.entry(filament_id).or_insert(0.0) += de;
             filament_extruder_seen.entry(filament_id).or_insert(extruder_id);

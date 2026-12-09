@@ -477,6 +477,11 @@ pub fn write_gcode_and_process(
     w.emit_start(custom_ctx.as_ref())?;
 
     let (object_min, object_max) = crate::timelapse::object_xy_bbox(sliced);
+    let layer_active_tools: Vec<Vec<(i32, i32)>> = sliced
+        .layers
+        .iter()
+        .map(|l| active_layer_region_tools(l, settings))
+        .collect();
     for (layer_i, layer) in sliced.layers.iter().enumerate() {
         let first = layer_i == 0;
         w.state.layer_index = layer_i;
@@ -770,14 +775,18 @@ pub fn write_gcode_and_process(
             && layer.region_inner_walls.len() == layer.region_settings.len();
         let per_region_fills = !layer.region_fills.is_empty()
             && layer.region_fills.len() == layer.region_settings.len();
+        let future_tools = &layer_active_tools[(layer_i + 1).min(layer_active_tools.len())..];
         if per_region_walls && per_region_fills && layer.region_settings.len() > 1 {
             // C++ `ToolOrdering`: group walls + fills per tool on multi-region layers
-            // so each filament prints all its geometry before switching to the next tool.
+            // with layer-to-layer continuity, next-layer look-ahead, and flush-cost
+            // minimization so each filament prints all its geometry contiguously.
             let order = order_layer_regions(
-                &layer.region_settings,
+                layer,
                 w.state.current_tool,
+                future_tools,
                 settings,
                 |cfg| cfg.wall_filament,
+                |r| region_has_walls(layer, r) || region_has_fills(layer, r),
             );
             for r in order {
                 let cfg = &layer.region_settings[r];
@@ -790,13 +799,7 @@ pub fn write_gcode_and_process(
                     .unwrap_or(&[]);
                 let fills = &layer.region_fills[r];
                 let has_walls = !outer.is_empty() || !inner.is_empty() || !gap.is_empty();
-                let has_fills = !fills.sparse.is_empty()
-                    || !fills.combined.is_empty()
-                    || !fills.solid.is_empty()
-                    || !fills.floating.is_empty()
-                    || !fills.bridge.is_empty()
-                    || !fills.bottom.is_empty()
-                    || !fills.top.is_empty();
+                let has_fills = fills.has_sparse() || fills.has_solid();
                 if !has_walls && !has_fills {
                     continue;
                 }
@@ -832,10 +835,12 @@ pub fn write_gcode_and_process(
                 if walls_now {
                     if per_region_walls {
                         let order = order_layer_regions(
-                            &layer.region_settings,
+                            layer,
                             w.state.current_tool,
+                            future_tools,
                             settings,
                             |cfg| cfg.wall_filament,
+                            |r| region_has_walls(layer, r),
                         );
                         for r in order {
                             let cfg = &layer.region_settings[r];
@@ -862,10 +867,12 @@ pub fn write_gcode_and_process(
                     }
                 } else if per_region_fills {
                     let order = order_layer_regions(
-                        &layer.region_settings,
+                        layer,
                         w.state.current_tool,
+                        future_tools,
                         settings,
                         |cfg| cfg.sparse_infill_filament,
+                        |r| region_has_fills(layer, r),
                     );
                     for r in order {
                         let cfg = &layer.region_settings[r];
@@ -910,7 +917,9 @@ pub fn write_gcode_and_process(
             }
         }
         if !layer.ironing.is_empty() {
-            w.emit_region_toolchange(settings.solid_infill_filament)?;
+            if settings.solid_infill_filament > 0 || w.state.current_tool.is_none() {
+                w.emit_region_toolchange(settings.solid_infill_filament)?;
+            }
             w.set_print_role(PrintAccel::Default);
             let iron_flow = Flow::for_ironing(settings, layer.height_mm);
             // C++ `erIroning` is not top solid, so first-layer ironing still
@@ -942,39 +951,180 @@ pub fn write_gcode_and_process(
     Ok(w.finish_processed(sliced.layers.len()))
 }
 
-/// C++ `ToolOrdering` layer tool-order minimization: keep the currently active
-/// tool first on the new layer when present, and group regions that share the
-/// same tool contiguously to avoid back-and-forth toolchanges.
+fn region_has_walls(layer: &Layer, r: usize) -> bool {
+    layer
+        .region_outer_walls
+        .get(r)
+        .is_some_and(|p| !p.is_empty())
+        || layer
+            .region_inner_walls
+            .get(r)
+            .is_some_and(|p| !p.is_empty())
+        || layer
+            .region_gap_infill
+            .get(r)
+            .is_some_and(|p| !p.is_empty())
+}
+
+fn region_has_fills(layer: &Layer, r: usize) -> bool {
+    layer
+        .region_fills
+        .get(r)
+        .is_some_and(|f| f.has_sparse() || f.has_solid())
+}
+
+/// Distinct `(tool_cmd, filament_1based)` pairs that actually extrude on `layer`.
+fn active_layer_region_tools(layer: &Layer, settings: &SliceSettings) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    for (r, cfg) in layer.region_settings.iter().enumerate() {
+        if !region_has_walls(layer, r) && !region_has_fills(layer, r) {
+            continue;
+        }
+        let fil = cfg.wall_filament.max(1);
+        let t = settings.tool_command_for_filament(fil);
+        if !out.iter().any(|&(et, _)| et == t) {
+            out.push((t, fil));
+        }
+    }
+    out
+}
+
+/// C++ `ToolOrdering` layer tool-order minimization:
+/// 1. Filter to non-empty regions only.
+/// 2. Keep the currently active tool (or implicit initial tool on layer 0) first
+///    when present on the new layer.
+/// 3. Look ahead to upcoming layers so the LAST tool of this layer matches a
+///    tool used on the next layer (preferring single-tool continuation layers).
+/// 4. Order any middle tools greedily by minimum flush volume.
+/// 5. Group all regions sharing the same tool contiguously.
 fn order_layer_regions(
-    regions: &[SliceSettings],
+    layer: &Layer,
     active_tool: Option<i32>,
+    future_layer_tools: &[Vec<(i32, i32)>],
     settings: &SliceSettings,
     filament_of: impl Fn(&SliceSettings) -> i32,
+    region_non_empty: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
-    let tools: Vec<i32> = regions
+    let regions = &layer.region_settings;
+    let region_pairs: Vec<Option<(i32, i32)>> = regions
         .iter()
-        .map(|cfg| settings.tool_command_for_filament(filament_of(cfg).max(1)))
+        .enumerate()
+        .map(|(r, cfg)| {
+            if !region_non_empty(r) {
+                return None;
+            }
+            let fil = filament_of(cfg).max(1);
+            Some((settings.tool_command_for_filament(fil), fil))
+        })
         .collect();
-    let mut tool_groups: Vec<i32> = Vec::new();
-    if let Some(cur) = active_tool {
-        if tools.contains(&cur) {
-            tool_groups.push(cur);
+
+    let mut distinct: Vec<(i32, i32)> = Vec::new();
+    for pair in region_pairs.iter().flatten() {
+        if !distinct.iter().any(|&(t, _)| t == pair.0) {
+            distinct.push(*pair);
         }
     }
-    for &t in &tools {
-        if !tool_groups.contains(&t) {
-            tool_groups.push(t);
+    if distinct.len() <= 1 {
+        return region_pairs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.map(|_| i))
+            .collect();
+    }
+
+    let start_tool = active_tool
+        .unwrap_or_else(|| settings.tool_command_for_filament(settings.wall_filament.max(1)));
+    let mut ordered_tools: Vec<(i32, i32)> = Vec::with_capacity(distinct.len());
+    let mut remaining: Vec<(i32, i32)> = Vec::with_capacity(distinct.len());
+    if let Some(pos) = distinct.iter().position(|&(t, _)| t == start_tool) {
+        ordered_tools.push(distinct[pos]);
+        for (i, &pair) in distinct.iter().enumerate() {
+            if i != pos {
+                remaining.push(pair);
+            }
+        }
+    } else {
+        remaining.extend(distinct);
+    }
+
+    // Look ahead to pick the best finishing tool (one that continues onto the next
+    // non-empty layer, strongly preferring a single-tool continuation layer).
+    let end_pair = if remaining.len() >= 2 {
+        pick_lookahead_end_tool(&remaining, future_layer_tools)
+    } else {
+        None
+    };
+    if let Some(end_p) = end_pair {
+        if let Some(pos) = remaining.iter().position(|&(t, _)| t == end_p.0) {
+            remaining.remove(pos);
         }
     }
+
+    // Greedily order middle tools by minimum flush volume from the previous filament.
+    while !remaining.is_empty() {
+        let next_idx = if let Some(&(_, prev_fil)) = ordered_tools.last() {
+            remaining
+                .iter()
+                .enumerate()
+                .min_by(|(_, &(_, fa)), (_, &(_, fb))| {
+                    settings
+                        .flush_volume_mm3(prev_fil, fa)
+                        .total_cmp(&settings.flush_volume_mm3(prev_fil, fb))
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        ordered_tools.push(remaining.remove(next_idx));
+    }
+    if let Some(end_p) = end_pair {
+        ordered_tools.push(end_p);
+    }
+
     let mut order = Vec::with_capacity(regions.len());
-    for t in tool_groups {
-        for (i, &rt) in tools.iter().enumerate() {
-            if rt == t {
+    for (t, _) in ordered_tools {
+        for (i, pair) in region_pairs.iter().enumerate() {
+            if pair.is_some_and(|(rt, _)| rt == t) {
                 order.push(i);
             }
         }
     }
     order
+}
+
+fn pick_lookahead_end_tool(
+    candidates: &[(i32, i32)],
+    future_layer_tools: &[Vec<(i32, i32)>],
+) -> Option<(i32, i32)> {
+    for future in future_layer_tools {
+        if future.is_empty() {
+            continue;
+        }
+        // Only the very next non-empty layer matters for immediate handoff continuity.
+        let mut best: Option<((i32, i32), usize)> = None;
+        for &cand in candidates {
+            if !future.iter().any(|&(ft, _)| ft == cand.0) {
+                continue;
+            }
+            // Score: bonus if future layer is single-tool (eliminates toolchange on next layer),
+            // plus consecutive run length of this tool across upcoming layers.
+            let run_len = future_layer_tools
+                .iter()
+                .take_while(|lt| lt.iter().any(|&(ft, _)| ft == cand.0))
+                .count();
+            let score = if future.len() == 1 {
+                100_000 + run_len
+            } else {
+                run_len
+            };
+            if best.is_none_or(|(_, bs)| score > bs) {
+                best = Some((cand, score));
+            }
+        }
+        return best.map(|(pair, _)| pair);
+    }
+    None
 }
 
 struct InfillCtx<'a> {
@@ -1178,6 +1328,7 @@ impl Writer<'_> {
         self.emit_feature(feature, job.width_mm)?;
         self.set_print_role(role);
         self.state.dest_is_support = feature == "Support";
+        self.state.dest_is_prime_tower = feature == "Prime tower";
         self.emit_paths(job)
     }
 

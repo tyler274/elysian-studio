@@ -5,7 +5,10 @@
 //! `tree_support_branch_diameter_angle`. This is not the full 3D organic solver.
 
 use elysian_config::{SliceSettings, SupportBasePattern, LOOP_CLIPPING_OVER_NOZZLE};
-use elysian_geom::{offset_polygons, scale, union_polygons, Point, Polygon, Polyline};
+use elysian_geom::{
+    difference_polygons, intersect_polygons, offset_polygons, scale, union_polygons, Point,
+    Polygon, Polyline,
+};
 use rayon::prelude::*;
 
 use crate::clip::point_in_polygons;
@@ -174,15 +177,37 @@ fn draw(
                 settings.support_interface_loop_pattern,
             );
         } else if is_roof {
-            let fill = offset_polygons(&unioned, -inset);
-            if !fill.is_empty() {
-                layer.support_interface =
-                    super::fill_support_interface(&fill, interface_spacing, i, settings, false);
+            let upcoming: Vec<Polygon> = (1..=interface_n)
+                .filter_map(|d| overhangs.get(i + top_gap + d as usize))
+                .flatten()
+                .cloned()
+                .collect();
+            let roof_zone = intersect_polygons(&unioned, &union_polygons(&upcoming));
+            let trunk_zone = if roof_zone.is_empty() {
+                unioned.clone()
+            } else {
+                difference_polygons(&unioned, &roof_zone)
+            };
+            if !roof_zone.is_empty() {
+                let fill = offset_polygons(&roof_zone, -inset);
+                if !fill.is_empty() {
+                    layer.support_interface = super::fill_support_interface(
+                        &fill,
+                        interface_spacing,
+                        i,
+                        settings,
+                        false,
+                    );
+                }
+            }
+            if !trunk_zone.is_empty() {
+                layer.support = tree_trunk_paths(&trunk_zone, i, settings, support_w);
             }
         } else if i == 0 {
             let pads = offset_polygons(&unioned, radius.max(0.4));
             let pads = if pads.is_empty() { unioned } else { pads };
-            layer.support = infill::rectilinear(&pads, pad_spacing, i, settings.support_angle_deg);
+            layer.support =
+                infill::rectilinear_connected(&pads, pad_spacing, i, settings.support_angle_deg);
             layer.support_region = pads;
         } else {
             layer.support = tree_trunk_paths(&unioned, i, settings, support_w);

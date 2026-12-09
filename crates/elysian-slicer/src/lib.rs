@@ -1044,7 +1044,9 @@ where
     });
     let zs: Vec<f64> = plan.iter().map(|s| s.slice_z_mm).collect();
     let mut cache: HashMap<usize, Vec<Vec<Polygon>>> = HashMap::new();
-    let color_meshes = paint_color_meshes(&part_vols);
+    let part_paint_fils = decode_part_paint_filaments(&part_vols, settings);
+    let global_region_cfgs =
+        build_global_region_cfgs(&part_cfgs, &modifiers, &part_paint_fils, settings);
     for mesh in parts
         .iter()
         .copied()
@@ -1053,7 +1055,6 @@ where
         .chain(blockers.iter().copied())
         .chain(part_vols.iter().map(|v| &v.mesh))
         .chain(modifiers.iter().map(|v| &v.mesh))
-        .chain(color_meshes.iter().map(|(_, m)| m))
     {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(SlicerError::Cancelled);
@@ -1082,9 +1083,11 @@ where
                 &negatives,
                 &modifiers,
                 &part_cfgs,
+                &global_region_cfgs,
+                &part_paint_fils,
                 &cache,
                 zi,
-                &color_meshes,
+                spec.slice_z_mm as f32,
                 settings,
             );
             let contours = if regions.is_empty() {
@@ -1267,8 +1270,211 @@ fn part_region_settings(vol: &ModelVolume, settings: &SliceSettings) -> SliceSet
     cfg
 }
 
-/// Split printable contours by model-part extruders and parameter modifiers
-/// (C++ `slices_to_regions` + `clip_multipart_objects`).
+/// Per-part expanded leaf facets with exact 1-based filament IDs from Bambu
+/// Studio's `TriangleSelector` subdivision tree (`paint_color`).
+struct PartPaintFilaments {
+    base_filament: i32,
+    /// `(tri_verts, filament_1based)` after subdividing painted triangles.
+    /// Empty when the part has no `paint_color`.
+    facets: Vec<([glam::Vec3; 3], i32)>,
+    distinct_painted: Vec<i32>,
+}
+
+/// Expand one source triangle according to Bambu Studio `TriangleSelector::deserialize`
+/// & `perform_split` so each leaf sub-triangle gets its exact 3D coordinates and
+/// 1-based filament ID at every Z height.
+fn expand_bambu_paint_triangle(
+    tri: [glam::Vec3; 3],
+    hex: &str,
+    base_filament: i32,
+    out: &mut Vec<([glam::Vec3; 3], i32)>,
+    distinct: &mut std::collections::BTreeSet<i32>,
+) {
+    let trimmed = hex.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        out.push((tri, base_filament));
+        return;
+    }
+    let Some(nibbles): Option<Vec<u8>> = trimmed
+        .chars()
+        .rev()
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect()
+    else {
+        out.push((tri, base_filament));
+        return;
+    };
+    if nibbles.is_empty() {
+        out.push((tri, base_filament));
+        return;
+    }
+
+    fn walk(
+        tri: [glam::Vec3; 3],
+        nibbles: &[u8],
+        pos: &mut usize,
+        base_filament: i32,
+        out: &mut Vec<([glam::Vec3; 3], i32)>,
+        distinct: &mut std::collections::BTreeSet<i32>,
+        depth: usize,
+    ) {
+        if *pos >= nibbles.len() || depth > 24 {
+            out.push((tri, base_filament));
+            return;
+        }
+        let code = nibbles[*pos];
+        *pos += 1;
+        let split_sides = code & 0b11;
+        if split_sides == 0 {
+            let state2 = (code >> 2) & 0b11;
+            let state = if state2 < 3 {
+                i32::from(state2)
+            } else {
+                let mut total = 3i32;
+                while *pos < nibbles.len() {
+                    let ext = nibbles[*pos];
+                    *pos += 1;
+                    total += i32::from(ext);
+                    if ext < 15 {
+                        break;
+                    }
+                }
+                total
+            };
+            let fil = if state > 0 {
+                distinct.insert(state);
+                state
+            } else {
+                base_filament
+            };
+            out.push((tri, fil));
+            return;
+        }
+        let special = ((code >> 2) as usize) % 3;
+        let a = tri[special];
+        let b = tri[(special + 1) % 3];
+        let c = tri[(special + 2) % 3];
+        let mab = (a + b) * 0.5;
+        let mbc = (b + c) * 0.5;
+        let mca = (c + a) * 0.5;
+        // C++ `TriangleSelector::perform_split` child layout; `deserialize` reads
+        // children in reverse index order (`total_children - 1` down to `0`).
+        match split_sides {
+            1 => {
+                let children = [[a, b, mbc], [mbc, c, a]];
+                for ch in children.into_iter().rev() {
+                    walk(ch, nibbles, pos, base_filament, out, distinct, depth + 1);
+                }
+            }
+            2 => {
+                let children = [[a, mab, mca], [mab, b, mca], [b, c, mca]];
+                for ch in children.into_iter().rev() {
+                    walk(ch, nibbles, pos, base_filament, out, distinct, depth + 1);
+                }
+            }
+            _ => {
+                let children = [
+                    [a, mab, mca],
+                    [mab, b, mbc],
+                    [mbc, c, mca],
+                    [mab, mbc, mca],
+                ];
+                for ch in children.into_iter().rev() {
+                    walk(ch, nibbles, pos, base_filament, out, distinct, depth + 1);
+                }
+            }
+        }
+    }
+
+    let mut pos = 0usize;
+    walk(tri, &nibbles, &mut pos, base_filament, out, distinct, 0);
+}
+
+fn decode_part_paint_filaments(
+    part_vols: &[&ModelVolume],
+    settings: &SliceSettings,
+) -> Vec<PartPaintFilaments> {
+    part_vols
+        .iter()
+        .map(|vol| {
+            let base_cfg = part_region_settings(vol, settings);
+            let base_filament = base_cfg.wall_filament.max(1);
+            if vol.triangle_color.is_empty()
+                || !vol.triangle_color.iter().any(|c| !c.is_empty() && c != "0")
+            {
+                return PartPaintFilaments {
+                    base_filament,
+                    facets: Vec::new(),
+                    distinct_painted: Vec::new(),
+                };
+            }
+            let mut distinct = std::collections::BTreeSet::new();
+            let mut facets = Vec::with_capacity(vol.mesh.indices.len() * 2);
+            for (i, idx) in vol.mesh.indices.iter().enumerate() {
+                let tri = vol.mesh.triangle(*idx);
+                let hex = vol.triangle_color.get(i).map(String::as_str).unwrap_or("");
+                expand_bambu_paint_triangle(tri, hex, base_filament, &mut facets, &mut distinct);
+            }
+            PartPaintFilaments {
+                base_filament,
+                facets,
+                distinct_painted: distinct.into_iter().collect(),
+            }
+        })
+        .collect()
+}
+
+fn paint_region_cfg(base: &SliceSettings, filament: i32) -> SliceSettings {
+    let mut cfg = base.clone();
+    let f = filament.max(1);
+    cfg.wall_filament = f;
+    cfg.sparse_infill_filament = f;
+    cfg.solid_infill_filament = f;
+    cfg.clamp_print_filaments();
+    cfg
+}
+
+/// Precompute a single uniform region-config table across all layers so that
+/// every layer shares identical `region_settings` indices for `prepare_infill`
+/// and `elysian-gcode`'s per-region `ToolOrdering`.
+fn build_global_region_cfgs(
+    part_cfgs: &[SliceSettings],
+    modifiers: &[&ModelVolume],
+    part_paint_fils: &[PartPaintFilaments],
+    settings: &SliceSettings,
+) -> Vec<SliceSettings> {
+    let any_paint = part_paint_fils
+        .iter()
+        .any(|p| !p.distinct_painted.is_empty());
+    if part_cfgs.is_empty() && modifiers.is_empty() && !any_paint {
+        return Vec::new();
+    }
+    let mut cfgs = if !part_cfgs.is_empty() {
+        part_cfgs.to_vec()
+    } else {
+        vec![settings.clone()]
+    };
+    for vol in modifiers {
+        cfgs.push(vol.region_settings(settings));
+    }
+    let mut painted_fils = std::collections::BTreeSet::new();
+    for p in part_paint_fils {
+        for &f in &p.distinct_painted {
+            painted_fils.insert(f);
+        }
+    }
+    for filament in painted_fils {
+        let cfg = paint_region_cfg(settings, filament);
+        if !cfgs.iter().any(|c| c == &cfg) {
+            cfgs.push(cfg);
+        }
+    }
+    cfgs
+}
+
+/// Split printable contours by model-part extruders, parameter modifiers, and
+/// per-triangle `paint_color` MMU segmentation (C++ `slices_to_regions` +
+/// `clip_multipart_objects` + `multi_material_segmentation_by_painting`).
 #[allow(clippy::too_many_arguments)]
 fn split_volume_regions(
     contours: &[Polygon],
@@ -1276,94 +1482,293 @@ fn split_volume_regions(
     negatives: &[&TriangleMesh],
     modifiers: &[&ModelVolume],
     part_cfgs: &[SliceSettings],
+    global_cfgs: &[SliceSettings],
+    part_paint_fils: &[PartPaintFilaments],
     cache: &HashMap<usize, Vec<Vec<Polygon>>>,
     zi: usize,
-    color_meshes: &[(String, TriangleMesh)],
+    slice_z: f32,
     settings: &SliceSettings,
 ) -> (Vec<Vec<Polygon>>, Vec<SliceSettings>) {
-    let (mut slots, mut cfgs) = if !part_cfgs.is_empty() {
-        split_model_part_regions(part_vols, negatives, part_cfgs, cache, zi, settings)
-    } else if modifiers.is_empty()
-        && !part_vols
-            .iter()
-            .any(|v| v.triangle_color.iter().any(|c| !c.is_empty() && c != "0"))
-    {
+    if global_cfgs.is_empty() {
         return (Vec::new(), Vec::new());
+    }
+    let any_paint = part_paint_fils
+        .iter()
+        .any(|p| !p.distinct_painted.is_empty());
+    let (mut slots, mut cfgs, part_slices) = if !part_cfgs.is_empty() {
+        let (s, c, ps) =
+            split_model_part_regions(part_vols, negatives, part_cfgs, cache, zi, settings);
+        (s, c, Some(ps))
+    } else if any_paint {
+        let neg = union_cached(cache, negatives, zi);
+        let ps: Vec<(usize, Vec<Polygon>)> = part_vols
+            .iter()
+            .map(|vol| {
+                let mut sliced = union_polygons(&cached_mesh(cache, &vol.mesh, zi));
+                if !neg.is_empty() {
+                    sliced = difference_polygons(&sliced, &neg);
+                }
+                (0usize, sliced)
+            })
+            .collect();
+        (vec![contours.to_vec()], vec![settings.clone()], Some(ps))
     } else {
-        (vec![contours.to_vec()], vec![settings.clone()])
+        (vec![contours.to_vec()], vec![settings.clone()], None)
     };
     apply_modifiers(&mut slots, &mut cfgs, modifiers, cache, zi, settings);
-    apply_paint_color_regions(&mut slots, &mut cfgs, color_meshes, cache, zi, settings);
+    while cfgs.len() < global_cfgs.len() {
+        cfgs.push(global_cfgs[cfgs.len()].clone());
+        slots.push(Vec::new());
+    }
+    if let Some(ps) = part_slices {
+        apply_paint_color_segmentation(
+            &mut slots,
+            &cfgs,
+            &ps,
+            part_paint_fils,
+            slice_z,
+            settings,
+        );
+    }
     (slots, cfgs)
 }
 
-fn paint_color_meshes(part_vols: &[&ModelVolume]) -> Vec<(String, TriangleMesh)> {
-    let mut by_color: BTreeMap<String, TriangleMesh> = BTreeMap::new();
-    for vol in part_vols {
-        if vol.triangle_color.is_empty() {
-            continue;
-        }
-        for (i, idx) in vol.mesh.indices.iter().enumerate() {
-            let hex = vol.triangle_color.get(i).cloned().unwrap_or_default();
-            if hex.is_empty() || hex == "0" {
-                continue;
-            }
-            let [a, b, c] = vol.mesh.triangle(*idx);
-            let mesh = by_color.entry(hex).or_default();
-            let base = mesh.vertices.len() as u32;
-            mesh.vertices.extend([a, b, c]);
-            mesh.indices.push([base, base + 1, base + 2]);
-        }
-    }
-    by_color.into_iter().collect()
-}
-
-fn apply_paint_color_regions(
-    slots: &mut Vec<Vec<Polygon>>,
-    cfgs: &mut Vec<SliceSettings>,
-    color_meshes: &[(String, TriangleMesh)],
-    cache: &HashMap<usize, Vec<Vec<Polygon>>>,
-    zi: usize,
+/// Segment each painted part's cross-section directly from its cut triangle
+/// segments (`slice_colored_segments`), matching Bambu Studio's MMU painting
+/// behavior: uniform painted bands transfer 100% of their polygon to the painted
+/// filament (no stray `T0` base leftover), while multi-color mixed cross-sections
+/// assign the dominant boundary filament to the core and inward-stroked strips to
+/// secondary painted filaments.
+fn apply_paint_color_segmentation(
+    slots: &mut [Vec<Polygon>],
+    cfgs: &[SliceSettings],
+    part_slices: &[(usize, Vec<Polygon>)],
+    part_paint_fils: &[PartPaintFilaments],
+    slice_z: f32,
     settings: &SliceSettings,
 ) {
-    if color_meshes.is_empty() {
-        return;
-    }
-    if slots.is_empty() {
-        slots.push(Vec::new());
-        cfgs.push(settings.clone());
-    }
-    let mut by_filament: BTreeMap<i32, Vec<Polygon>> = BTreeMap::new();
-    for (hex, mesh) in color_meshes {
-        let Some(filament) = decode_bambu_paint_color(hex) else {
+    let shell_w = (f64::from(settings.wall_loops.max(1)) * settings.line_width_mm).max(0.6);
+    for (pi, (base_slot_idx, owner_polys)) in part_slices.iter().enumerate() {
+        if owner_polys.is_empty() {
+            continue;
+        }
+        let Some(paint) = part_paint_fils.get(pi) else {
             continue;
         };
-        let painted = union_polygons(&cached_mesh(cache, mesh, zi));
-        if painted.is_empty() {
+        if paint.facets.is_empty() {
             continue;
         }
-        by_filament.entry(filament).or_default().extend(painted);
-    }
-    for (filament, raw_painted) in by_filament {
-        let painted = union_polygons(&raw_painted);
-        if painted.is_empty() {
+        let segs = slice_plane::slice_colored_facets(&paint.facets, slice_z);
+        if segs.is_empty() {
             continue;
         }
-        // Subtract painted polygons from existing slots so painted regions
-        // never double-extrude on top of the base model region.
-        for slot in slots.iter_mut() {
-            if !slot.is_empty() {
-                *slot = difference_polygons(slot, &painted);
+        // Group owner_polys into connected outer+hole islands so disconnected
+        // features at the same Z each receive their own exact painted filament(s).
+        let islands = group_polygon_islands(owner_polys);
+        let mut by_target_slot: BTreeMap<usize, Vec<Polygon>> = BTreeMap::new();
+        let mut reassigned_from_base: Vec<Polygon> = Vec::new();
+        for island in islands {
+            let Some((min_p, max_p)) = infill::bbox(&island) else {
+                continue;
+            };
+            let pad = elysian_geom::scale(0.25);
+            let mut seg_by_fil: BTreeMap<i32, Vec<(Point, Point)>> = BTreeMap::new();
+            let mut len_by_fil: BTreeMap<i32, f64> = BTreeMap::new();
+            for &(a, b, fil) in &segs {
+                let mx = (a.x + b.x) / 2;
+                let my = (a.y + b.y) / 2;
+                if mx < min_p.x - pad
+                    || mx > max_p.x + pad
+                    || my < min_p.y - pad
+                    || my > max_p.y + pad
+                {
+                    continue;
+                }
+                let mid = Point::new(mx, my);
+                if !point_near_or_in_polygons(mid, &island, 0.25) {
+                    continue;
+                }
+                let len = a.distance_mm(b);
+                if len < 1e-6 {
+                    continue;
+                }
+                seg_by_fil.entry(fil).or_default().push((a, b));
+                *len_by_fil.entry(fil).or_insert(0.0) += len;
+            }
+            if len_by_fil.is_empty() {
+                continue;
+            }
+            let dom_fil = len_by_fil
+                .iter()
+                .max_by(|(fa, la), (fb, lb)| la.total_cmp(lb).then_with(|| fb.cmp(fa)))
+                .map(|(&f, _)| f)
+                .unwrap_or(paint.base_filament);
+            let mut core = island.clone();
+            let mut any_change = dom_fil != paint.base_filament;
+            let min_strip_len = settings.line_width_mm.max(0.4) * 0.5;
+            for (&fil, fil_segs) in &seg_by_fil {
+                if fil == dom_fil {
+                    continue;
+                }
+                if len_by_fil.get(&fil).copied().unwrap_or(0.0) < min_strip_len {
+                    continue;
+                }
+                let strokes: Vec<Polygon> = fil_segs
+                    .iter()
+                    .filter_map(|&(a, b)| stroke_segment_quad(a, b, shell_w))
+                    .collect();
+                if strokes.is_empty() {
+                    continue;
+                }
+                let strip = intersect_polygons(&union_polygons(&strokes), &core);
+                if strip.is_empty() {
+                    continue;
+                }
+                if let Some(target_idx) = find_filament_slot(cfgs, settings, fil) {
+                    core = difference_polygons(&core, &strip);
+                    by_target_slot.entry(target_idx).or_default().extend(strip);
+                    any_change = true;
+                }
+            }
+            if any_change {
+                reassigned_from_base.extend(island);
+                if !core.is_empty() {
+                    let dom_idx = find_filament_slot(cfgs, settings, dom_fil)
+                        .unwrap_or(*base_slot_idx);
+                    by_target_slot.entry(dom_idx).or_default().extend(core);
+                }
             }
         }
-        let mut cfg = settings.clone();
-        cfg.wall_filament = filament.max(1);
-        cfg.sparse_infill_filament = filament.max(1);
-        cfg.solid_infill_filament = filament.max(1);
-        cfg.clamp_print_filaments();
-        slots.push(painted);
-        cfgs.push(cfg);
+        if reassigned_from_base.is_empty() {
+            continue;
+        }
+        let sub = union_polygons(&reassigned_from_base);
+        if !slots[*base_slot_idx].is_empty() {
+            slots[*base_slot_idx] = difference_polygons(&slots[*base_slot_idx], &sub);
+        }
+        for (target_idx, polys) in by_target_slot {
+            let mut acc = std::mem::take(&mut slots[target_idx]);
+            acc.extend(polys);
+            slots[target_idx] = union_polygons(&acc);
+        }
     }
+}
+
+fn find_filament_slot(
+    cfgs: &[SliceSettings],
+    settings: &SliceSettings,
+    filament: i32,
+) -> Option<usize> {
+    let target = paint_region_cfg(settings, filament);
+    cfgs.iter().position(|c| c == &target).or_else(|| {
+        let f = filament.max(1);
+        cfgs.iter().position(|c| {
+            c.wall_filament.max(1) == f
+                && c.sparse_infill_filament.max(1) == f
+                && c.solid_infill_filament.max(1) == f
+        })
+    })
+}
+
+fn signed_area_i128(poly: &[Point]) -> i128 {
+    let n = poly.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut acc: i128 = 0;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        acc += i128::from(a.x) * i128::from(b.y) - i128::from(b.x) * i128::from(a.y);
+    }
+    acc
+}
+
+fn group_polygon_islands(polys: &[Polygon]) -> Vec<Vec<Polygon>> {
+    let mut outers: Vec<Vec<Polygon>> = Vec::new();
+    let mut holes: Vec<Polygon> = Vec::new();
+    for p in polys {
+        if p.len() < 3 {
+            continue;
+        }
+        if signed_area_i128(p) >= 0 {
+            outers.push(vec![p.clone()]);
+        } else {
+            holes.push(p.clone());
+        }
+    }
+    if outers.is_empty() {
+        return if polys.is_empty() {
+            Vec::new()
+        } else {
+            vec![polys.to_vec()]
+        };
+    }
+    for hole in holes {
+        let probe = hole[0];
+        if let Some(parent) = outers
+            .iter_mut()
+            .find(|group| point_in_polygons(probe, &group[..1]))
+        {
+            parent.push(hole);
+        } else {
+            outers[0].push(hole);
+        }
+    }
+    outers
+}
+
+fn point_near_or_in_polygons(p: Point, polys: &[Polygon], tol_mm: f64) -> bool {
+    if point_in_polygons(p, polys) {
+        return true;
+    }
+    let (px, py) = p.to_mm();
+    let tol2 = tol_mm * tol_mm;
+    for poly in polys {
+        let n = poly.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n {
+            let (ax, ay) = poly[i].to_mm();
+            let (bx, by) = poly[(i + 1) % n].to_mm();
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 1e-12 {
+                (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = ax + dx * t - px;
+            let cy = ay + dy * t - py;
+            if cx * cx + cy * cy <= tol2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn stroke_segment_quad(a: Point, b: Point, half_width_mm: f64) -> Option<Polygon> {
+    let (ax, ay) = a.to_mm();
+    let (bx, by) = b.to_mm();
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len = dx.hypot(dy);
+    if len < 1e-6 {
+        return None;
+    }
+    let nx = -dy / len * half_width_mm;
+    let ny = dx / len * half_width_mm;
+    let ex = dx / len * (half_width_mm * 0.25);
+    let ey = dy / len * (half_width_mm * 0.25);
+    Some(vec![
+        Point::from_mm(ax - ex + nx, ay - ey + ny),
+        Point::from_mm(bx + ex + nx, by + ey + ny),
+        Point::from_mm(bx + ex - nx, by + ey - ny),
+        Point::from_mm(ax - ex - nx, ay - ey - ny),
+    ])
 }
 
 fn split_model_part_regions(
@@ -1373,7 +1778,7 @@ fn split_model_part_regions(
     cache: &HashMap<usize, Vec<Vec<Polygon>>>,
     zi: usize,
     settings: &SliceSettings,
-) -> (Vec<Vec<Polygon>>, Vec<SliceSettings>) {
+) -> (Vec<Vec<Polygon>>, Vec<SliceSettings>, Vec<(usize, Vec<Polygon>)>) {
     let neg = union_cached(cache, negatives, zi);
     let mut part_slices: Vec<(usize, Vec<Polygon>)> = part_vols
         .iter()
@@ -1400,15 +1805,15 @@ fn split_model_part_regions(
         }
     }
     let mut slots = vec![Vec::new(); part_cfgs.len()];
-    for (idx, polys) in part_slices {
+    for (idx, polys) in &part_slices {
         if polys.is_empty() {
             continue;
         }
-        let mut acc = std::mem::take(&mut slots[idx]);
-        acc.extend(polys);
-        slots[idx] = union_polygons(&acc);
+        let mut acc = std::mem::take(&mut slots[*idx]);
+        acc.extend(polys.iter().cloned());
+        slots[*idx] = union_polygons(&acc);
     }
-    (slots, part_cfgs.to_vec())
+    (slots, part_cfgs.to_vec(), part_slices)
 }
 
 fn apply_modifiers(
@@ -5455,5 +5860,28 @@ mod tests {
             "larger filament_prime_volume should increase prime tower hatch length: high={tl_high:.1} low={tl_low:.1}"
         );
         let _ = (&mut layers_low, &mut layers_high);
+    }
+
+    #[test]
+    fn triangle_selector_subdivision_separates_vertical_paint_bands() {
+        // Vertical triangle spanning Z=0..20mm split on all 3 sides (code 0x3):
+        //   child 0: [a(z=0), mab(z=0), mca(z=10)]  -> F1 ("4")
+        //   child 1: [mab(z=0), b(z=0), mbc(z=10)]  -> F1 ("4")
+        //   child 2: [mbc(z=10), c(z=20), mca(z=10)] -> F2 ("8") (upper Z=10..20 only)
+        //   child 3: [mab(z=0), mbc(z=10), mca(z=10)] -> F1 ("4")
+        // Deserialized right-to-left (root, child3, child2, child1, child0): "44843".
+        let tri = [
+            glam::Vec3::new(0.0, 0.0, 0.0),
+            glam::Vec3::new(10.0, 0.0, 0.0),
+            glam::Vec3::new(5.0, 0.0, 20.0),
+        ];
+        let mut facets = Vec::new();
+        let mut distinct = std::collections::BTreeSet::new();
+        expand_bambu_paint_triangle(tri, "44843", 1, &mut facets, &mut distinct);
+        assert_eq!(facets.len(), 4);
+        let low = slice_plane::slice_colored_facets(&facets, 2.0);
+        let high = slice_plane::slice_colored_facets(&facets, 15.0);
+        assert!(!low.is_empty() && low.iter().all(|s| s.2 == 1));
+        assert!(!high.is_empty() && high.iter().all(|s| s.2 == 2));
     }
 }
