@@ -44,16 +44,31 @@ pub fn find_gcode(outdir: &Path) -> Option<PathBuf> {
     find_gcode_for_plate(outdir, 1)
 }
 
-pub fn find_gcode_for_plate(outdir: &Path, plate: u32) -> Option<PathBuf> {
-    let preferred = outdir.join(format!("plate_{plate}.gcode"));
-    if preferred.is_file() {
-        return Some(preferred);
-    }
-    let entries = std::fs::read_dir(outdir).ok()?;
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("gcode"))
+mod oracle;
+pub use oracle::{find_gcode_for_plate, OracleRunDir};
+
+#[cfg(unix)]
+#[test]
+fn successful_oracle_with_wrong_plate_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run = OracleRunDir::new("wrong-plate-command");
+    let bin = run.path().join("fake-oracle");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\nfor arg in \"$@\"; do\ncase \"$arg\" in\n--outputdir=*) out=${arg#--outputdir=};;\nesac\ndone\nprintf 'wrong plate' > \"$out/plate_1.gcode\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = run_cpp_slice_3mf(
+        &bin,
+        &run.path().join("out"),
+        &run.path().join("data"),
+        &run.path().join("input.3mf"),
+        2,
+    );
+    let error = result.expect_err("successful exit must not validate the wrong plate");
+    assert!(error.contains("plate_2.gcode"), "{error}");
 }
 
 pub fn find_bambu_studio() -> Option<PathBuf> {
@@ -199,7 +214,7 @@ pub fn run_cpp_slice_3mf(
 
     let gcode_path = find_gcode_for_plate(outdir, plate).ok_or_else(|| {
         format!(
-            "{} succeeded but no .gcode under {}. {captured}",
+            "{} succeeded but missing plate_{plate}.gcode under {}. {captured}",
             bin.display(),
             outdir.display()
         )

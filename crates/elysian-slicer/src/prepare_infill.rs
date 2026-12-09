@@ -63,32 +63,33 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings, mesh: Option<&Trian
     let n = layers.len();
     let zs: Vec<f64> = layers.iter().map(|l| l.print_z_mm).collect();
     let union_infill: Vec<Vec<Polygon>> = layers.iter().map(|l| l.infill_region.clone()).collect();
-    let mut shells = Vec::with_capacity(nreg);
-    let mut cfgs = Vec::with_capacity(nreg);
-    for r in 0..nreg {
-        let regions: Vec<Vec<Polygon>> = layers
-            .iter()
-            .map(|layer| layer.region_infill.get(r).cloned().unwrap_or_default())
-            .collect();
-        let cfg = layers
-            .iter()
-            .find_map(|layer| layer.region_settings.get(r).cloned())
-            .unwrap_or_else(|| settings.clone());
-        let neighbors = if cfg.interface_shells {
-            &regions
-        } else {
-            &union_infill
-        };
-        shells.push(detect_shells(&regions, neighbors, &zs, &contours, &cfg));
-        cfgs.push((cfg, regions));
-    }
+    let region_data: Vec<(SliceSettings, Vec<Vec<Polygon>>, ShellMap)> = (0..nreg)
+        .into_par_iter()
+        .map(|r| {
+            let regions: Vec<Vec<Polygon>> = layers
+                .iter()
+                .map(|layer| layer.region_infill.get(r).cloned().unwrap_or_default())
+                .collect();
+            let cfg = layers
+                .iter()
+                .find_map(|layer| layer.region_settings.get(r).cloned())
+                .unwrap_or_else(|| settings.clone());
+            let neighbors = if cfg.interface_shells {
+                &regions
+            } else {
+                &union_infill
+            };
+            let shell = detect_shells(&regions, neighbors, &zs, &contours, &cfg);
+            (cfg, regions, shell)
+        })
+        .collect();
     let mut shared_sparse = vec![Vec::new(); n];
-    for map in &shells {
+    for (_, _, map) in &region_data {
         for (i, polys) in map.sparse.iter().enumerate() {
             append_union(&mut shared_sparse[i], polys.clone());
         }
     }
-    for (r, (cfg, regions)) in cfgs.into_iter().enumerate() {
+    for (r, (cfg, regions, shell)) in region_data.into_iter().enumerate() {
         for (layer, region) in layers.iter_mut().zip(&regions) {
             layer.infill_region = region.clone();
         }
@@ -96,7 +97,7 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings, mesh: Option<&Trian
             layers,
             &cfg,
             mesh,
-            &shells[r],
+            &shell,
             Some(r),
             Some(&shared_sparse),
         );

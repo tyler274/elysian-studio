@@ -9,8 +9,8 @@ use elysian_geom::{
 };
 use elysian_slicer::{point_in_polygons, Layer};
 
-use crate::cooling::{apply_layer_cooling_slowdown, apply_part_cooling};
-use crate::processor::process_gcode;
+use crate::cooling::apply_cooling_pipeline;
+use crate::processor::{process_gcode_moves, ProcessedToolpath};
 use crate::GcodeError;
 
 pub(crate) const TRAVEL_EPS_MM: f64 = 1e-4;
@@ -25,6 +25,10 @@ const TRAVEL_HIT_HALF_WIDTH_MM: f64 = 0.02;
 pub(crate) struct Writer<'a> {
     pub(crate) settings: &'a SliceSettings,
     pub(crate) out: String,
+    pub(crate) preamble: String,
+    pub(crate) layer_chunks: Vec<String>,
+    pub(crate) in_layers: bool,
+    pub(crate) change_filament_gcode: Option<&'a str>,
     pub(crate) state: WriterState,
     pub(crate) travel_f: f64,
 }
@@ -54,14 +58,27 @@ pub(crate) struct WriterState {
     pub(crate) dest_is_support: bool,
     /// Last `T` command (C++ current extruder), if we emitted one.
     pub(crate) current_tool: Option<i32>,
+    /// Last 1-based filament selected.
+    pub(crate) current_filament: Option<i32>,
+    /// Number of toolchanges emitted during this export.
+    pub(crate) toolchange_count: usize,
+    /// Current 0-based layer index for placeholder contexts.
+    pub(crate) layer_index: usize,
+    /// Total layer count for placeholder contexts.
+    pub(crate) total_layers: usize,
+    /// Maximum Z height of the print for placeholder contexts.
+    pub(crate) max_z: f64,
     /// C++ `is_perimeter(last) && last != erPerimeter` after the previous extrusion.
     pub(crate) last_leave_forces_retract: bool,
     /// Last `; LINE_WIDTH:` value (C++ `m_last_width`).
     pub(crate) last_line_width: Option<f64>,
     /// C++ internal infill islands for `travel_inside_internal_regions`.
     pub(crate) internal_islands: Vec<Polygon>,
-    /// Current-layer wall polylines for `travel_cross_perimeters`.
+    /// Current-layer wall polylines for `reduce_crossing_wall` detours.
     pub(crate) wall_paths: Vec<Polyline>,
+    /// Current-layer outer wall polylines for `skip_infill_retract` (internal
+    /// infill overlaps inner walls intentionally, so only outer walls block it).
+    pub(crate) outer_wall_paths: Vec<Polyline>,
     /// C++ `Layer::lslices` stand-in for `reduce_crossing_wall` detours.
     pub(crate) layer_contours: Vec<Polygon>,
     /// C++ `SupportLayer::support_islands` for support-island travel.
@@ -77,6 +94,10 @@ impl<'a> Writer<'a> {
         Self {
             settings,
             out: String::new(),
+            preamble: String::new(),
+            layer_chunks: Vec::new(),
+            in_layers: false,
+            change_filament_gcode: None,
             state: WriterState {
                 print_accel: settings.print_acceleration_mm_s2(true, PrintAccel::Default),
                 ..WriterState::default()
@@ -85,13 +106,27 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub(crate) fn finish(mut self, layer_count: usize) -> String {
-        self.out = apply_layer_cooling_slowdown(&self.out, self.settings);
-        self.out = apply_part_cooling(&self.out, self.settings);
-        let stats = process_gcode(&self.out, self.settings);
-        stats.fill_placeholders(&mut self.out, layer_count);
-        self.out.push_str(&stats.footer_lines());
-        self.out
+    /// Flush the previous buffer (preamble or prior layer) and start a new layer buffer.
+    pub(crate) fn begin_layer(&mut self) {
+        if !self.in_layers {
+            self.preamble = std::mem::take(&mut self.out);
+            self.in_layers = true;
+        } else {
+            self.layer_chunks.push(std::mem::take(&mut self.out));
+        }
+    }
+
+    pub(crate) fn finish_processed(mut self, layer_count: usize) -> (String, ProcessedToolpath) {
+        if self.in_layers {
+            self.layer_chunks.push(std::mem::take(&mut self.out));
+        } else {
+            self.preamble = std::mem::take(&mut self.out);
+        }
+        let mut gcode = apply_cooling_pipeline(&self.preamble, self.layer_chunks, self.settings);
+        let toolpath = process_gcode_moves(&gcode, self.settings);
+        toolpath.fill_placeholders(&mut gcode, layer_count);
+        gcode.push_str(&toolpath.footer_lines());
+        (gcode, toolpath)
     }
 
     pub(crate) fn set_print_role(&mut self, kind: PrintAccel) {
@@ -363,11 +398,18 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        self.emit_accel(self.settings.travel_acceleration_for_move(
-            self.state.first_layer,
-            self.state.short_travel_role,
-            hops_length(from, &hops),
-        ))?;
+        let final_len = hops_length(from, &hops);
+        let skip_travel_accel = !self.state.short_travel_role
+            && !self.state.dest_is_perimeter
+            && self.state.retracted <= 1e-9
+            && final_len < 3.0;
+        if !skip_travel_accel {
+            self.emit_accel(self.settings.travel_acceleration_for_move(
+                self.state.first_layer,
+                self.state.short_travel_role,
+                final_len,
+            ))?;
+        }
         self.apply_lazy_lift(dest)?;
         for hop in hops {
             if let Some(prev) = self.state.last {
@@ -464,13 +506,12 @@ impl<'a> Writer<'a> {
     fn skip_infill_retract(&self, from: (f64, f64), dest: (f64, f64)) -> bool {
         if self.state.dest_is_perimeter
             || !self.settings.should_reduce_infill_retraction()
-            || self.settings.infill_density <= 0.0
             || self.state.internal_islands.is_empty()
         {
             return false;
         }
         travel_inside_islands(from, dest, &self.state.internal_islands)
-            && !travel_crosses_polylines(from, dest, &self.state.wall_paths)
+            && !travel_crosses_polylines(from, dest, &self.state.outer_wall_paths)
     }
 
     pub(crate) fn emit_one_path(

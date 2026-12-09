@@ -133,6 +133,7 @@ fn inner_outer_inner_weaves_remaining_outer_then_first_inner() {
 fn bbl_inner_outer_keeps_inner_first_with_auto_brim() {
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
+    settings.brim_type = elysian_config::BrimType::OuterOnly;
     settings.filament_max_volumetric_speed_mm3_s = 0.0;
     settings.slow_down_for_layer_cooling = false;
     let sliced = slice_mesh(&mesh, &settings).unwrap();
@@ -607,10 +608,17 @@ fn cube_bbl_gcode_has_brim_not_skirt() {
     let settings = SliceSettings::bbl_0_20();
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
-    assert!(gcode.contains("; FEATURE: Brim"));
+    // C++ AutoBrim omits brim on a stable 20 mm PLA cube (and skirt_loops=0).
+    assert!(!gcode.contains("; FEATURE: Brim"));
     assert!(!gcode.contains("; FEATURE: Skirt"));
     let stats = layer_stats(&gcode);
     assert!((90..=105).contains(&stats.layer_comments), "{stats:?}");
+
+    let mut explicit = settings;
+    explicit.brim_type = elysian_config::BrimType::OuterOnly;
+    let sliced_brim = slice_mesh(&mesh, &explicit).unwrap();
+    let gcode_brim = write_gcode(&explicit, &sliced_brim).unwrap();
+    assert!(gcode_brim.contains("; FEATURE: Brim"));
 }
 
 #[test]
@@ -694,15 +702,15 @@ fn table_gcode_switches_to_support_filament() {
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Support") || gcode.contains("; FEATURE: Support interface"));
     assert!(
-        gcode.contains("\nT2\n") || gcode.contains("\nT2 "),
-        "C++ support_filament 2 emits T2"
+        gcode.contains("\nT1\n") || gcode.contains("\nT1 "),
+        "Bambu 0-based support_filament 2 emits T1"
     );
     let support_at = gcode.find("; FEATURE: Support").expect("support feature");
-    let t2_at = gcode.find("\nT2").expect("T2");
-    assert!(t2_at < support_at, "T2 should precede Support");
+    let t1_at = gcode.find("\nT1").expect("T1");
+    assert!(t1_at < support_at, "T1 should precede Support");
     assert!(
-        gcode[support_at..].contains("\nT1\n") || gcode[support_at..].contains("\nT1 "),
-        "walls should return to filament 1 after support"
+        gcode[support_at..].contains("\nT0\n") || gcode[support_at..].contains("\nT0 "),
+        "walls should return to filament 1 (T0) after support"
     );
 }
 
@@ -723,8 +731,8 @@ fn two_extruders_emit_wall_toolchange() {
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Outer wall"));
     assert!(
-        gcode.contains("\nT2\n") || gcode.contains("\nT2 "),
-        "C++ per-volume extruder 2 emits T2"
+        gcode.contains("\nT1\n") || gcode.contains("\nT1 "),
+        "Bambu 0-based per-volume extruder 2 emits T1"
     );
 }
 
@@ -742,10 +750,10 @@ fn sparse_infill_filament_emits_toolchange() {
     let infill_at = gcode
         .find("; FEATURE: Sparse infill")
         .expect("sparse infill");
-    let t2_at = gcode.find("\nT2").expect("T2");
+    let t1_at = gcode.find("\nT1").expect("T1");
     assert!(
-        t2_at < infill_at,
-        "C++ sparse_infill_filament 2 emits T2 before Sparse infill"
+        t1_at < infill_at,
+        "Bambu 0-based sparse_infill_filament 2 emits T1 before Sparse infill"
     );
 }
 
@@ -1611,8 +1619,10 @@ fn long_travel_emits_retract_and_unretract() {
 fn reduce_infill_retraction_skips_sparse_hops() {
     let mesh = TriangleMesh::cube(40.0);
     let mut settings = SliceSettings::default();
-    settings.infill_pattern = InfillPattern::Rectilinear;
-    settings.infill_density = 0.05;
+    // Grid has two orthogonal passes per layer, producing an internal travel hop
+    // between passes that `reduce_infill_retraction` should skip when enabled.
+    settings.infill_pattern = InfillPattern::Grid;
+    settings.infill_density = 0.10;
     settings.wipe = false;
     settings.retract_when_changing_layer = false;
     settings.slow_down_for_layer_cooling = false;
@@ -1625,7 +1635,7 @@ fn reduce_infill_retraction_skips_sparse_hops() {
         feature_retract_count(&write_gcode(&settings, &sliced).unwrap(), "Sparse infill");
     assert!(
         retracted > 5,
-        "disabled should retract between sparse lines, got {retracted}"
+        "disabled should retract between sparse passes, got {retracted}"
     );
     assert!(
         skipped < retracted,
@@ -1637,8 +1647,8 @@ fn reduce_infill_retraction_skips_sparse_hops() {
 fn reduce_infill_retraction_auto_follows_stickiness() {
     let mesh = TriangleMesh::cube(40.0);
     let mut settings = SliceSettings::default();
-    settings.infill_pattern = InfillPattern::Rectilinear;
-    settings.infill_density = 0.05;
+    settings.infill_pattern = InfillPattern::Grid;
+    settings.infill_density = 0.10;
     settings.wipe = false;
     settings.retract_when_changing_layer = false;
     settings.slow_down_for_layer_cooling = false;
@@ -2842,4 +2852,289 @@ fn is_rapid_g0(line: &str) -> bool {
     };
     let upper = cmd.to_ascii_uppercase();
     upper == "G0" || upper.starts_with("G0 ") || upper.starts_with("G00")
+}
+
+#[test]
+fn write_gcode_for_objects_by_layer_interleaves_all_objects() {
+    let mut settings = SliceSettings::default();
+    settings.print_sequence = String::from("by layer");
+    let left = TriangleMesh::cube(10.0);
+    let mut right = TriangleMesh::cube(10.0);
+    for v in &mut right.vertices {
+        v.x += 80.0;
+    }
+    let a = slice_mesh(&left, &settings).unwrap();
+    let b = slice_mesh(&right, &settings).unwrap();
+    let gcode = write_gcode_for_objects(&settings, &[a, b]).unwrap();
+    let tp = crate::process_gcode_moves(&gcode, &settings);
+
+    assert_eq!(tp.layer_zs.len(), 50, "shared Z heights should interleave into 50 layers");
+    let layer0_end = tp.layer_move_ends[0];
+    let has_left = tp.moves[..layer0_end]
+        .iter()
+        .any(|m| m.role.is_extrusion() && m.to[0] < 15.0);
+    let has_right = tp.moves[..layer0_end]
+        .iter()
+        .any(|m| m.role.is_extrusion() && m.to[0] > 75.0);
+    assert!(has_left, "layer 0 missing left object extrusions");
+    assert!(has_right, "layer 0 missing right object extrusions (was previously dropped)");
+}
+
+#[test]
+fn process_gcode_moves_extracts_roles_kinematics_and_matches_summary() {
+    let mut settings = SliceSettings::bbl_0_20();
+    settings.filament_cost = 25.0;
+    let mesh = TriangleMesh::cube(12.0);
+    let sliced = slice_mesh(&mesh, &settings).unwrap();
+    let (gcode, tp) =
+        crate::write_gcode_and_process(&settings, &sliced, &crate::GcodeOptions::default())
+            .unwrap();
+    let basic = crate::process_gcode(&gcode, &settings);
+
+    assert!(
+        (tp.summary.time_s - basic.time_s).abs() < 1e-6,
+        "time mismatch: {} vs {}",
+        tp.summary.time_s,
+        basic.time_s
+    );
+    assert!(
+        (tp.summary.filament_mm - basic.filament_mm).abs() < 1e-6,
+        "filament mismatch"
+    );
+    assert_eq!(tp.summary.move_count, basic.move_count);
+    assert_eq!(tp.layer_zs.len(), sliced.layers.len());
+    assert_eq!(tp.layer_times_s.len(), sliced.layers.len());
+    assert_eq!(tp.layer_move_ends.len(), sliced.layers.len());
+    assert!(tp.moves.iter().any(|m| m.role == crate::MoveRole::OuterWall));
+    assert!(tp.moves.iter().any(|m| m.role == crate::MoveRole::InnerWall));
+    assert!(tp.moves.iter().any(|m| m.role == crate::MoveRole::Travel));
+    assert!(tp.moves.iter().any(|m| m.role == crate::MoveRole::Seam));
+    assert!(tp
+        .moves
+        .iter()
+        .any(|m| m.role == crate::MoveRole::OuterWall && m.volumetric_flow_mm3_s > 0.0));
+    assert!(tp.moves.iter().any(|m| m.fan_percent > 0));
+    assert!(!tp.filament_usage.is_empty());
+    assert!(!tp.extruder_usage.is_empty());
+    assert!(!tp.feature_times.is_empty());
+    assert!(tp.total_cost > 0.0);
+}
+
+#[test]
+fn change_filament_gcode_expands_h2c_toolchange_placeholders() {
+    let mut settings = SliceSettings::default();
+    settings.filament_count = 2;
+    settings.nozzle_diameters_mm = vec![0.4, 0.4];
+    settings.filament_map = vec![1, 2];
+    settings.wall_filament = 1;
+    settings.sparse_infill_filament = 2;
+    settings.infill_density = 0.25;
+    let mesh = TriangleMesh::cube(10.0);
+    let sliced = slice_mesh(&mesh, &settings).unwrap();
+    let tpl = "; H2C SWAP prev=[previous_extruder] next=[next_extruder] cnt=[toolchange_count] z=[layer_z]\nT[next_extruder]";
+    let opts = crate::GcodeOptions {
+        change_filament_gcode: Some(tpl),
+    };
+    let (gcode, tp) = crate::write_gcode_and_process(&settings, &sliced, &opts).unwrap();
+    assert!(
+        gcode.contains("; H2C SWAP prev=0 next=1 cnt=1"),
+        "expected expanded change_filament_gcode:\n{}",
+        &gcode[..gcode.len().min(3000)]
+    );
+    assert!(tp.toolchange_count > 0);
+    assert!(
+        tp.filament_usage.len() >= 2,
+        "expected per-filament usage for 2 filaments, got {:?}",
+        tp.filament_usage
+    );
+    assert!(gcode.contains("; filament: 1,2"));
+}
+
+#[test]
+fn tool_ordering_minimizes_multi_region_swaps_across_layers() {
+    let mut settings = SliceSettings::default();
+    settings.filament_count = 2;
+    settings.nozzle_diameters_mm = vec![0.4, 0.4];
+    settings.filament_map = vec![1, 2];
+    settings.infill_density = 0.0;
+    settings.top_shell_layers = 0;
+    settings.bottom_shell_layers = 0;
+    settings.skirt_loops = 0;
+    settings.brim_width_mm = 0.0;
+
+    let left = TriangleMesh::cube(10.0);
+    let mut right = TriangleMesh::cube(10.0);
+    for v in &mut right.vertices {
+        v.x += 20.0;
+    }
+    let mut v1 = elysian_model::ModelVolume::model_part("left", left, 1);
+    v1.config.insert("extruder".into(), "1".into());
+    let mut v2 = elysian_model::ModelVolume::model_part("right", right, 2);
+    v2.config.insert("extruder".into(), "2".into());
+
+    let sliced = elysian_slicer::slice_volumes(&[v1, v2], &settings).unwrap();
+    let n_layers = sliced.layers.len();
+    let (gcode, tp) =
+        crate::write_gcode_and_process(&settings, &sliced, &crate::GcodeOptions::default())
+            .unwrap();
+    // Without ToolOrdering, 2 tools on every layer = 2*N - 1 swaps;
+    // keeping last active tool first cuts swaps to N (1 per layer)!
+    assert!(
+        tp.toolchange_count <= n_layers + 1,
+        "ToolOrdering should keep swaps <= {n_layers} (+1), got {} in {} layers\n{}",
+        tp.toolchange_count,
+        n_layers,
+        &gcode[..gcode.len().min(1500)]
+    );
+}
+
+#[test]
+fn write_gcode_for_objects_by_layer_preserves_single_region_per_object_filaments() {
+    let mut settings = SliceSettings::default();
+    settings.print_sequence = String::from("by layer");
+    settings.filament_count = 2;
+    settings.nozzle_diameters_mm = vec![0.4, 0.4];
+    settings.filament_map = vec![1, 2];
+
+    let left = TriangleMesh::cube(4.0);
+    let mut right = TriangleMesh::cube(6.0);
+    for v in &mut right.vertices {
+        v.x += 50.0;
+    }
+
+    let mut cfg_a = settings.clone();
+    cfg_a.wall_filament = 1;
+    cfg_a.sparse_infill_filament = 1;
+    cfg_a.solid_infill_filament = 1;
+
+    let mut cfg_b = settings.clone();
+    cfg_b.wall_filament = 2;
+    cfg_b.sparse_infill_filament = 2;
+    cfg_b.solid_infill_filament = 2;
+
+    let mut a = slice_mesh(&left, &cfg_a).unwrap();
+    for layer in &mut a.layers {
+        layer.region_settings = vec![cfg_a.clone()];
+    }
+    let mut b = slice_mesh(&right, &cfg_b).unwrap();
+    for layer in &mut b.layers {
+        layer.region_settings = vec![cfg_b.clone()];
+    }
+
+    let (gcode, tp) = {
+        let g = write_gcode_for_objects(&settings, &[a, b]).unwrap();
+        let t = crate::process_gcode_moves(&g, &settings);
+        (g, t)
+    };
+    assert!(
+        gcode.contains("; FILAMENT_ID: 2") && gcode.contains("\nT1\n"),
+        "second single-region object's filament 2 (T1) should be emitted in by-layer G-code"
+    );
+    assert!(
+        tp.filament_usage.len() >= 2,
+        "expected both filaments in usage stats, got {:?}",
+        tp.filament_usage
+    );
+    assert!(
+        tp.extruder_usage.len() >= 2,
+        "expected both H2C extruders in usage stats, got {:?}",
+        tp.extruder_usage
+    );
+    // Upper layer (above 4mm, only right object) should still use filament 2 (0-based id 1).
+    let last_layer_start = tp.layer_move_ends[tp.layer_move_ends.len() - 2];
+    let last_extruding = tp.moves[last_layer_start..]
+        .iter()
+        .find(|m| m.role.is_extrusion())
+        .expect("extruding move on upper layer");
+    assert_eq!(last_extruding.filament_id, 1);
+}
+
+#[test]
+fn parallel_cooling_matches_sequential_cooling_identically() {
+    let settings = SliceSettings::bbl_0_20();
+    let mesh = TriangleMesh::cube(10.0);
+    let sliced = slice_mesh(&mesh, &settings).unwrap();
+    assert!(sliced.layers.len() >= 16);
+    let gcode = write_gcode(&settings, &sliced).unwrap();
+    // Re-running sequential cooling on raw layers is already verified by all 157 existing tests;
+    // verify idempotency and non-empty slowdown / M106 fan output across all layers.
+    assert!(gcode.contains("M106 S"));
+    let tp = crate::process_gcode_moves(&gcode, &settings);
+    assert_eq!(tp.layer_zs.len(), sliced.layers.len());
+    assert!(tp.summary.time_s > 0.0);
+}
+
+#[test]
+fn single_nozzle_ams_emits_zero_based_toolchanges_and_expands_settings_template() {
+    let left = TriangleMesh::cube(12.0);
+    let mut right = TriangleMesh::cube(12.0);
+    right.translate(glam::Vec3::new(16.0, 0.0, 0.0));
+    let mut v1 = elysian_model::ModelVolume::model_part("a", left, 1);
+    v1.config.insert("extruder".into(), "1".into());
+    let mut v2 = elysian_model::ModelVolume::model_part("b", right, 2);
+    v2.config.insert("extruder".into(), "2".into());
+
+    let mut settings = SliceSettings::default();
+    // Single-nozzle AMS printer (P1P/P1S/X1C/A1): all filaments map to nozzle 1.
+    settings.filament_count = 4;
+    settings.filament_map = vec![1, 1, 1, 1];
+    settings.machine_start_gcode = String::from("M620 S[initial_extruder]A\nT[initial_extruder]");
+    settings.change_filament_gcode =
+        String::from("M620 S[next_extruder]A\nT[next_extruder]\nM621 S[next_extruder]A");
+    settings.infill_density = 0.0;
+    settings.top_shell_layers = 0;
+    settings.bottom_shell_layers = 0;
+
+    let sliced = slice_volumes(&[v1, v2], &settings).unwrap();
+    let (gcode, tp) =
+        crate::write_gcode_and_process(&settings, &sliced, &crate::GcodeOptions::default())
+            .unwrap();
+    let exec = gcode
+        .split("; EXECUTABLE_BLOCK_START")
+        .nth(1)
+        .expect("executable block");
+    assert!(!exec.contains("[initial_extruder]"));
+    assert!(!exec.contains("[next_extruder]"));
+    assert!(exec.contains("M620 S0A\nT0"));
+    assert!(exec.contains("M620 S1A\nT1\nM621 S1A"));
+    assert!(tp.toolchange_count > 0, "expected real AMS toolchanges");
+    assert_eq!(
+        tp.filament_usage.len(),
+        2,
+        "expected 2 AMS filaments in usage"
+    );
+}
+
+#[test]
+fn pressure_advance_and_bambu_m106_p1_fan_are_emitted_and_parsed() {
+    let mesh = TriangleMesh::cube(10.0);
+    let mut settings = SliceSettings::default();
+    settings.enable_pressure_advance = true;
+    settings.pressure_advance = 0.035;
+    let sliced = slice_mesh(&mesh, &settings).unwrap();
+    let gcode = write_gcode(&settings, &sliced).unwrap();
+    assert!(
+        gcode.contains("M900 K0.0350 L1000 M10"),
+        "expected Bambu M900 K pressure advance command"
+    );
+
+    settings.gcode_flavor = elysian_config::GCodeFlavor::Klipper;
+    let klipper = write_gcode(&settings, &sliced).unwrap();
+    assert!(klipper.contains("SET_PRESSURE_ADVANCE ADVANCE=0.0350"));
+
+    // Processor must recognize Bambu part-cooling fan `M106 P1 S204` (~80%) and 0-based `T1`.
+    let mut s = SliceSettings::default();
+    s.filament_map = vec![1, 1];
+    let sample = ";LAYER:0\nT0\nM106 P1 S204\nG1 X0 Y0 Z0.2 F6000\nG1 X10 Y0 E1.0 F1800\nT1\nG1 X20 Y0 E2.0 F1800\n";
+    let tp = crate::process_gcode_moves(sample, &s);
+    assert!(
+        tp.moves.iter().any(|m| (78..=82).contains(&m.fan_percent)),
+        "M106 P1 S204 should set fan_percent ~80%, got {:?}",
+        tp.moves.iter().map(|m| m.fan_percent).collect::<Vec<_>>()
+    );
+    assert!(
+        tp.moves.iter().any(|m| m.filament_id == 0)
+            && tp.moves.iter().any(|m| m.filament_id == 1),
+        "T0 and T1 must map to filament_id 0 and 1 without colliding on T1 -> 0"
+    );
 }

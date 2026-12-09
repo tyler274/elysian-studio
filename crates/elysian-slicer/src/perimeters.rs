@@ -30,24 +30,40 @@ const COVER_MM: f64 = 0.15;
 struct WallSpacing {
     outer: f64,
     inner: f64,
+    /// Extra inward clearance between outer wall and first inner wall when
+    /// `precise_outer_wall` is enabled (eliminating outer/inner bead overlap).
+    precise_clearance: f64,
 }
 
 impl WallSpacing {
     fn from_settings(settings: &SliceSettings, first_layer: bool) -> Self {
+        let outer = settings.line_width_for(FlowRole::ExternalPerimeter, first_layer);
+        let inner = settings.line_width_for(FlowRole::Perimeter, first_layer);
+        let layer_h = if first_layer {
+            settings.first_layer_height_mm
+        } else {
+            settings.layer_height_mm
+        };
+        // C++ `PerimeterGenerator`: `precise_outer_wall` pushes the first inner
+        // wall inward by the classic capsule overlap `h * (1 - pi/4)` so the
+        // inner wall never deforms the outer wall outward.
+        let precise_clearance = if settings.precise_outer_wall {
+            (layer_h * (1.0 - std::f64::consts::FRAC_PI_4)).clamp(0.0, outer * 0.4)
+        } else {
+            0.0
+        };
         Self {
-            outer: settings.line_width_for(FlowRole::ExternalPerimeter, first_layer),
-            inner: settings.line_width_for(FlowRole::Perimeter, first_layer),
+            outer,
+            inner,
+            precise_clearance,
         }
     }
 
     fn loop_offset(self, i: u32) -> f64 {
-        // Width stack matches C++ `precise_outer_wall` ON + InnerOuter.
-        // `precise_outer_wall` false uses `Flow::spacing`; that is a no-op
-        // while spacing equals width, so BBL default gaps stay here.
         if i == 0 {
             self.outer * 0.5
         } else {
-            self.outer + self.inner * (f64::from(i) - 0.5)
+            (self.outer + self.precise_clearance) + self.inner * (f64::from(i) - 0.5)
         }
     }
 
@@ -55,7 +71,7 @@ impl WallSpacing {
         if n <= 1 {
             self.outer * 1.5
         } else {
-            self.outer + self.inner * (f64::from(n) - 0.5)
+            (self.outer + self.precise_clearance) + self.inner * (f64::from(n) - 0.5)
         }
     }
 }
@@ -284,6 +300,7 @@ fn apply_all_top(
     let extra_walls = WallSpacing {
         outer: walls.inner,
         inner: walls.inner,
+        precise_clearance: 0.0,
     };
     if arachne {
         let (more_outer, more_inner) = arachne_split(&not_top, extra, extra_walls, settings, hint);

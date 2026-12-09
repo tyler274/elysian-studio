@@ -24,8 +24,15 @@ pub use parse::{
     assert_matches_cpp, assert_matches_cpp_with, layer_stats, parse_config_comments, parse_gcode,
     GcodeReport, LayerStats,
 };
-pub use processor::{format_time_dhms, process_gcode, ProcessorResult};
-pub use writer::{write_gcode, write_gcode_for_objects};
+pub use processor::{
+    format_time_dhms, process_gcode, process_gcode_moves, ExtruderUsage, FeatureTime,
+    FilamentUsage, MoveRole, ProcessedMove, ProcessedToolpath, ProcessorResult,
+};
+pub use writer::{
+    expand_change_filament_gcode, write_gcode, write_gcode_and_process, write_gcode_for_objects,
+    write_gcode_for_objects_with_options, write_gcode_with_options, GcodeOptions,
+    ToolchangeContext,
+};
 
 #[derive(Debug, Error)]
 pub enum GcodeError {

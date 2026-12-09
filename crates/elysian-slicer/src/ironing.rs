@@ -42,7 +42,12 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
     });
 }
 
-fn ironing_area(kind: IroningType, i: usize, n: usize, layer: &Layer) -> Vec<elysian_geom::Polygon> {
+fn ironing_area(
+    kind: IroningType,
+    i: usize,
+    n: usize,
+    layer: &Layer,
+) -> Vec<elysian_geom::Polygon> {
     match kind {
         IroningType::NoIroning => Vec::new(),
         IroningType::TopSurfaces => layer.top_region.clone(),

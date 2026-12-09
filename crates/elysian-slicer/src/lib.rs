@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod clip;
 mod filament_group;
@@ -34,7 +35,7 @@ mod steps;
 mod support;
 mod wipe_tower;
 
-use elysian_config::{FuzzySkinType, SliceSettings};
+use elysian_config::{FuzzySkinType, SeamPosition, SliceSettings};
 use elysian_geom::{
     difference_polygons, intersect_polygons, offset_polygons, union_polygons, Point, Polygon,
     Polyline, TriangleMesh,
@@ -49,8 +50,42 @@ pub use clip::{
 };
 pub use filament_group::{apply_filament_group, compute_filament_map, GroupSlot, GroupTray};
 pub use slice_plane::{loops_from_segments, point_from_xy_mm, slice_at_z};
-pub use slicing::{generate_object_layers, layer_plan, layer_z_values, LayerSpec};
+pub use slicing::{
+    generate_object_layers, generate_object_layers_with_profile, layer_plan,
+    layer_plan_with_profile, layer_z_values, LayerHeightKnot, LayerHeightProfile, LayerSpec,
+};
 pub use steps::{PrintObjectStep, PrintStep};
+
+/// High-level pipeline stage reported during background slicing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceStage {
+    Contours,
+    Perimeters,
+    Infill,
+    Supports,
+    Complete,
+}
+
+impl SliceStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Contours => "Slicing contours…",
+            Self::Perimeters => "Generating walls & seams…",
+            Self::Infill => "Generating infill & shells…",
+            Self::Supports => "Generating supports & brim…",
+            Self::Complete => "Slice complete",
+        }
+    }
+}
+
+/// Thread-safe progress snapshot delivered from parallel slicing workers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliceProgress {
+    pub stage: SliceStage,
+    pub current: usize,
+    pub total: usize,
+    pub fraction: f32,
+}
 
 #[derive(Debug, Error)]
 pub enum SlicerError {
@@ -60,6 +95,8 @@ pub enum SlicerError {
     EmptyBounds,
     #[error("print objects collide on the plate")]
     ObjectConflict,
+    #[error("slice cancelled")]
+    Cancelled,
 }
 
 /// Conservative XY/Z AABB overlap (C++ `ConflictCheck`).
@@ -112,11 +149,202 @@ fn extrusion_piles_conflict(a: &SliceResult, b: &SliceResult) -> bool {
                 continue;
             };
             if amin.x <= bmax.x && bmin.x <= amax.x && amin.y <= bmax.y && bmin.y <= amax.y {
-                return true;
+                if conflict_layer_segments(la, lb).0 {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+fn conflict_paths(layer: &Layer) -> impl Iterator<Item = (&Polyline, bool)> {
+    [
+        (&layer.outer_walls, false),
+        (&layer.inner_walls, false),
+        (&layer.gap_infill, false),
+        (&layer.infill, false),
+        (&layer.combined_infill, false),
+        (&layer.solid_infill, false),
+        (&layer.floating_vertical_shell, false),
+        (&layer.top_surface, false),
+        (&layer.bottom_surface, false),
+        (&layer.bridge, false),
+        (&layer.support, true),
+        (&layer.support_interface, true),
+        (&layer.support_ironing, false),
+        (&layer.ironing, false),
+        (&layer.prime_tower, false),
+        (&layer.skirt, false),
+        (&layer.brim, false),
+    ]
+    .into_iter()
+    .flat_map(|(paths, support)| paths.iter().map(move |path| (path, support)))
+}
+
+#[derive(Clone, Copy)]
+struct ConflictSegment {
+    start: Point,
+    end: Point,
+    support: bool,
+}
+
+struct ConflictIndex {
+    min: [f64; 2],
+    max: [f64; 2],
+    children: Option<Box<[ConflictIndex; 2]>>,
+}
+
+impl ConflictIndex {
+    fn build(segments: &mut [ConflictSegment]) -> Self {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for segment in segments.iter() {
+            for p in [segment.start, segment.end] {
+                for (axis, value) in [p.x as f64, p.y as f64].into_iter().enumerate() {
+                    min[axis] = min[axis].min(value);
+                    max[axis] = max[axis].max(value);
+                }
+            }
+        }
+        let children = if segments.len() > 8 {
+            let axis = usize::from(max[1] - min[1] > max[0] - min[0]);
+            let center = |s: &ConflictSegment| {
+                if axis == 0 {
+                    s.start.x as f64 + s.end.x as f64
+                } else {
+                    s.start.y as f64 + s.end.y as f64
+                }
+            };
+            let middle = segments.len() / 2;
+            segments.select_nth_unstable_by(middle, |a, b| center(a).total_cmp(&center(b)));
+            let (left, right) = segments.split_at_mut(middle);
+            Some(Box::new([Self::build(left), Self::build(right)]))
+        } else {
+            None
+        };
+        Self { min, max, children }
+    }
+
+    fn conflicts(
+        &self,
+        segments: &[ConflictSegment],
+        a: ConflictSegment,
+        work: &mut usize,
+    ) -> bool {
+        *work += 1;
+        let x = a.start.x as f64;
+        let y = a.start.y as f64;
+        let dx = a.end.x as f64 - x;
+        let dy = a.end.y as f64 - y;
+        let length = dx.hypot(dy);
+        let distance = (self.min[0] - x)
+            .abs()
+            .max((self.max[0] - x).abs())
+            .hypot((self.min[1] - y).abs().max((self.max[1] - y).abs()));
+        // The overlap predicate tolerates angular error, not just a fixed distance.
+        // |c-a| <= D and |d-c| <= 2D bound perpendicular drift by 3*epsilon*D.
+        // Converting it to Y at overlapping X divides by the query's X direction.
+        let padding = if dx == 0.0 {
+            // Vertical queries cannot satisfy the overlap branch (0/0 is NaN).
+            0.0
+        } else {
+            (elysian_geom::scale(1e-4) as f64 + 3e-4 * distance) * length / dx.abs()
+        };
+        let roundoff = 64.0 * f64::EPSILON * (x.abs() + y.abs() + length + distance + 1.0);
+        if x.max(a.end.x as f64) + roundoff < self.min[0]
+            || x.min(a.end.x as f64) - roundoff > self.max[0]
+            || y.max(a.end.y as f64) + padding + roundoff < self.min[1]
+            || y.min(a.end.y as f64) - padding - roundoff > self.max[1]
+        {
+            return false;
+        }
+        if let Some(children) = &self.children {
+            let (left, right) = segments.split_at(segments.len() / 2);
+            children[0].conflicts(left, a, work) || children[1].conflicts(right, a, work)
+        } else {
+            segments.iter().any(|b| {
+                *work += 1;
+                conflict_segments(a.start, a.end, b.start, b.end, a.support && b.support)
+            })
+        }
+    }
+}
+
+fn conflict_layer_segments(a: &Layer, b: &Layer) -> (bool, usize) {
+    let mut segments: Vec<_> = conflict_paths(b)
+        .flat_map(|(path, support)| {
+            path.windows(2).map(move |s| ConflictSegment {
+                start: s[0],
+                end: s[1],
+                support,
+            })
+        })
+        .collect();
+    if segments.is_empty() {
+        return (false, 0);
+    }
+    let index = ConflictIndex::build(&mut segments);
+    let mut work = 0;
+    for (path, support) in conflict_paths(a) {
+        for s in path.windows(2) {
+            if index.conflicts(
+                &segments,
+                ConflictSegment {
+                    start: s[0],
+                    end: s[1],
+                    support,
+                },
+                &mut work,
+            ) {
+                return (true, work);
+            }
+        }
+    }
+    (false, work)
+}
+
+fn conflict_segments(a: Point, b: Point, c: Point, d: Point, both_support: bool) -> bool {
+    use elysian_geom::scale;
+    const EPSILON: f64 = 1e-4;
+    let delta = |p: Point, q: Point| (p.x as f64 - q.x as f64, p.y as f64 - q.y as f64);
+    let cross = |u: (f64, f64), v: (f64, f64)| u.0 * v.1 - u.1 * v.0;
+    let norm = |v: (f64, f64)| v.0.hypot(v.1);
+    let parallel = |u, v| cross(u, v).powi(2) < EPSILON.powi(2) * norm(u).powi(2) * norm(v).powi(2);
+    let u = delta(b, a);
+    let v = delta(d, c);
+    let w = delta(c, a);
+    let threshold = scale(0.01) as f64;
+    if parallel(u, v) && (norm(w) <= scale(EPSILON) as f64 || parallel(u, w)) {
+        let overlap_x =
+            b.x.max(a.x).min(d.x.max(c.x)) as f64 - b.x.min(a.x).max(d.x.min(c.x)) as f64;
+        // Deliberately retain the reference's NaN for vertical collinear lines.
+        let overlap = overlap_x.max(0.0) / (u.0.abs() / norm(u));
+        if overlap_x >= 0.0 && overlap > threshold {
+            return true;
+        }
+    }
+    let denominator = cross(u, v);
+    if denominator.abs() < EPSILON {
+        return false;
+    }
+    let t = cross(w, v) / denominator;
+    let s = cross(w, u) / denominator;
+    if !(0.0..=1.0).contains(&t) || !(0.0..=1.0).contains(&s) {
+        return false;
+    }
+    // Eigen's cast to coord_t truncates the intersection before measuring distance.
+    let intersection = Point::new((a.x as f64 + t * u.0) as i64, (a.y as f64 + t * u.1) as i64);
+    let clearance = [a, b, c, d]
+        .into_iter()
+        .map(|p| norm(delta(p, intersection)))
+        .fold(f64::INFINITY, f64::min);
+    clearance
+        > if both_support {
+            scale(100.0) as f64
+        } else {
+            threshold
+        }
 }
 
 fn layer_extrusion_aabb(layer: &Layer) -> Option<(Point, Point)> {
@@ -125,26 +353,15 @@ fn layer_extrusion_aabb(layer: &Layer) -> Option<(Point, Point)> {
     let mut max_x = i64::MIN;
     let mut max_y = i64::MIN;
     let mut any = false;
-    let mut bump = |paths: &[Polyline]| {
-        for path in paths {
-            for p in path {
-                any = true;
-                min_x = min_x.min(p.x);
-                min_y = min_y.min(p.y);
-                max_x = max_x.max(p.x);
-                max_y = max_y.max(p.y);
-            }
+    for (path, _) in conflict_paths(layer) {
+        for p in path {
+            any = true;
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
         }
-    };
-    bump(&layer.outer_walls);
-    bump(&layer.inner_walls);
-    bump(&layer.infill);
-    bump(&layer.solid_infill);
-    bump(&layer.support);
-    bump(&layer.support_interface);
-    bump(&layer.prime_tower);
-    bump(&layer.skirt);
-    bump(&layer.brim);
+    }
     if !any {
         None
     } else {
@@ -319,6 +536,43 @@ pub fn slice_mesh(
     mesh: &TriangleMesh,
     settings: &SliceSettings,
 ) -> Result<SliceResult, SlicerError> {
+    slice_mesh_impl(mesh, settings, None)
+}
+
+/// Slice a mesh using a variable / adaptive [`LayerHeightProfile`].
+pub fn slice_mesh_with_profile(
+    mesh: &TriangleMesh,
+    settings: &SliceSettings,
+    profile: &LayerHeightProfile,
+) -> Result<SliceResult, SlicerError> {
+    slice_mesh_impl(mesh, settings, Some(profile))
+}
+
+/// Run a closure inside a Rayon thread pool with `threads` worker threads
+/// (`0` uses the global Rayon pool). Lets callers like `elysian-ui` honor a
+/// user-configured slicing thread count without depending directly on `rayon`.
+pub fn run_with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    if threads == 0 {
+        return f();
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
+    }
+}
+
+/// Slice a single mesh with optional adaptive [`LayerHeightProfile`],
+/// cooperative cancellation, and streamed per-stage [`SliceProgress`].
+pub fn slice_with_progress(
+    mesh: &TriangleMesh,
+    settings: &SliceSettings,
+    profile: Option<&LayerHeightProfile>,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(SliceProgress) + Send + Sync),
+) -> Result<SliceResult, SlicerError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SlicerError::Cancelled);
+    }
     let scaled;
     let mesh = {
         let scale = settings.filament_xy_shrink_scale();
@@ -333,7 +587,200 @@ pub fn slice_mesh(
             &scaled
         }
     };
-    let plan = layer_plan(mesh, settings)?;
+    let plan = match profile {
+        Some(p) => layer_plan_with_profile(mesh, settings, p)?,
+        None => layer_plan(mesh, settings)?,
+    };
+    let total = plan.len();
+    progress(SliceProgress {
+        stage: SliceStage::Contours,
+        current: 0,
+        total,
+        fraction: 0.02,
+    });
+    let mut grouped = settings.clone();
+    apply_filament_group(&mut grouped, &[], &[]);
+    let settings = &grouped;
+    let done = AtomicUsize::new(0);
+    let step = (total / 20).max(1);
+    let layers: Result<Vec<PreparedContours>, SlicerError> = plan
+        .par_iter()
+        .copied()
+        .map(|spec| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(SlicerError::Cancelled);
+            }
+            let contours = union_polygons(&slice_at_z(mesh, spec.slice_z_mm as f32));
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if finished % step == 0 || finished == total {
+                let frac = 0.02 + 0.23 * (finished as f32 / total.max(1) as f32);
+                progress(SliceProgress {
+                    stage: SliceStage::Contours,
+                    current: finished,
+                    total,
+                    fraction: frac.clamp(0.0, 0.25),
+                });
+            }
+            Ok(PreparedContours {
+                spec,
+                contours,
+                enforcers: Vec::new(),
+                blockers: Vec::new(),
+                regions: Vec::new(),
+                region_settings: Vec::new(),
+                seam_paint: None,
+                fuzzy_paint: false,
+            })
+        })
+        .collect();
+    slice_prepared_cancellable(layers?, settings, Some(mesh), None, Some(cancel), &progress)
+}
+
+/// Slice model volumes with optional adaptive [`LayerHeightProfile`],
+/// cooperative cancellation, and streamed per-stage [`SliceProgress`].
+pub fn slice_volumes_with_progress(
+    volumes: &[ModelVolume],
+    settings: &SliceSettings,
+    profile: Option<&LayerHeightProfile>,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(SliceProgress) + Send + Sync),
+) -> Result<SliceResult, SlicerError> {
+    slice_volumes_with_planes_and_profile(
+        volumes,
+        settings,
+        profile,
+        Some(cancel),
+        progress,
+        |mesh, zs| {
+            zs.par_iter()
+                .map(|&z| {
+                    if cancel.load(Ordering::Relaxed) {
+                        Vec::new()
+                    } else {
+                        union_polygons(&slice_at_z(mesh, z as f32))
+                    }
+                })
+                .collect()
+        },
+    )
+}
+
+/// Decode a Bambu Studio `paint_color` bit-packed hex string (`TriangleSelector.cpp`)
+/// into a 1-based filament ID.
+///
+/// Format (read right-to-left, LSB nibble is root `xxyy`):
+/// - Unsplit leaf (`yy == 0`): `xx == 0` -> `None`, `xx == 1` (`"4"`) -> `Some(1)`,
+///   `xx == 2` (`"8"`) -> `Some(2)`, `xx == 3` (`"C"`) -> `3 + ext` from preceding
+///   nibble(s) (`"0C"` -> `3`, `"1C"` -> `4`, …, `"EC"` -> `17`, `"0FC"` -> `18`).
+/// - Split non-leaf (`yy != 0`): recurses over `yy + 1` child subtrees and returns
+///   the dominant non-zero filament ID.
+pub fn decode_bambu_paint_color(hex: &str) -> Option<i32> {
+    let trimmed = hex.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return None;
+    }
+    let nibbles: Option<Vec<u8>> = trimmed
+        .chars()
+        .rev()
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect();
+    let nibbles = nibbles?;
+    if nibbles.is_empty() {
+        return None;
+    }
+
+    fn walk(nibbles: &[u8], pos: &mut usize, counts: &mut BTreeMap<i32, usize>, depth: usize) {
+        if *pos >= nibbles.len() || depth > 32 {
+            return;
+        }
+        let nib = nibbles[*pos];
+        *pos += 1;
+        let split_sides = nib & 0b11;
+        if split_sides == 0 {
+            let state2 = (nib >> 2) & 0b11;
+            let state = if state2 < 3 {
+                i32::from(state2)
+            } else {
+                let mut total = 3i32;
+                while *pos < nibbles.len() {
+                    let ext = nibbles[*pos];
+                    *pos += 1;
+                    total += i32::from(ext);
+                    if ext < 15 {
+                        break;
+                    }
+                }
+                total
+            };
+            if state > 0 {
+                *counts.entry(state).or_insert(0) += 1;
+            }
+        } else {
+            let children = usize::from(split_sides) + 1;
+            for _ in 0..children {
+                walk(nibbles, pos, counts, depth + 1);
+            }
+        }
+    }
+
+    let mut pos = 0usize;
+    let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
+    walk(&nibbles, &mut pos, &mut counts, 0);
+    counts
+        .into_iter()
+        .max_by(|(id_a, cnt_a), (id_b, cnt_b)| cnt_a.cmp(cnt_b).then_with(|| id_b.cmp(id_a)))
+        .map(|(id, _)| id)
+}
+
+/// Encode a 1-based filament ID into Bambu Studio's unsplit-triangle `paint_color`
+/// hex format (`1 -> "4"`, `2 -> "8"`, `3 -> "0C"`, `4 -> "1C"`, …).
+pub fn encode_bambu_paint_color(filament_1based: i32) -> String {
+    if filament_1based <= 0 {
+        return String::from("0");
+    }
+    match filament_1based {
+        1 => String::from("4"),
+        2 => String::from("8"),
+        n => {
+            let mut nibs: Vec<u8> = Vec::new();
+            nibs.push(0xC);
+            let mut rem = n - 3;
+            while rem >= 15 {
+                nibs.push(0xF);
+                rem -= 15;
+            }
+            nibs.push(rem as u8);
+            nibs.into_iter()
+                .rev()
+                .map(|d| char::from_digit(u32::from(d), 16).unwrap().to_ascii_uppercase())
+                .collect()
+        }
+    }
+}
+
+fn slice_mesh_impl(
+    mesh: &TriangleMesh,
+    settings: &SliceSettings,
+    profile: Option<&LayerHeightProfile>,
+) -> Result<SliceResult, SlicerError> {
+    let scaled;
+    let mesh = {
+        let scale = settings.filament_xy_shrink_scale();
+        if (scale - 1.0).abs() < 1e-9 {
+            mesh
+        } else {
+            scaled = {
+                let mut copy = mesh.clone();
+                copy.scale_xy(scale);
+                copy
+            };
+            &scaled
+        }
+    };
+    let plan = match profile {
+        Some(p) => layer_plan_with_profile(mesh, settings, p)?,
+        None => layer_plan(mesh, settings)?,
+    };
     let contours = plan
         .par_iter()
         .copied()
@@ -345,6 +792,119 @@ pub fn slice_mesh(
         })
         .collect();
     Ok(slice_from_contours(contours, settings, Some(mesh)))
+}
+
+/// Slice volumes using a variable / adaptive [`LayerHeightProfile`].
+pub fn slice_volumes_with_profile(
+    volumes: &[ModelVolume],
+    settings: &SliceSettings,
+    profile: &LayerHeightProfile,
+) -> Result<SliceResult, SlicerError> {
+    slice_volumes_with_planes_and_profile(
+        volumes,
+        settings,
+        Some(profile),
+        None,
+        |_| {},
+        |mesh, zs| {
+            zs.par_iter()
+                .map(|&z| union_polygons(&slice_at_z(mesh, z as f32)))
+                .collect()
+        },
+    )
+}
+
+/// Slice one object's volumes with stage progress callbacks and cooperative cancellation.
+pub fn slice_volumes_cancellable<P>(
+    volumes: &[ModelVolume],
+    settings: &SliceSettings,
+    cancel: &AtomicBool,
+    on_progress: P,
+) -> Result<SliceResult, SlicerError>
+where
+    P: Fn(SliceProgress) + Send + Sync,
+{
+    slice_volumes_with_planes_and_profile(
+        volumes,
+        settings,
+        None,
+        Some(cancel),
+        on_progress,
+        |mesh, zs| {
+            zs.par_iter()
+                .map(|&z| union_polygons(&slice_at_z(mesh, z as f32)))
+                .collect()
+        },
+    )
+}
+
+/// Slice multiple independent objects in parallel via Rayon with progress and cancellation.
+pub fn slice_objects_parallel<P>(
+    objects: &[Vec<ModelVolume>],
+    settings: &SliceSettings,
+    cancel: &AtomicBool,
+    on_progress: P,
+) -> Result<Vec<SliceResult>, SlicerError>
+where
+    P: Fn(SliceProgress) + Send + Sync,
+{
+    let total = objects.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let done = AtomicUsize::new(0);
+    on_progress(SliceProgress {
+        stage: SliceStage::Contours,
+        current: 0,
+        total,
+        fraction: 0.0,
+    });
+    let results: Result<Vec<SliceResult>, SlicerError> = objects
+        .par_iter()
+        .map(|vols| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(SlicerError::Cancelled);
+            }
+            let res = slice_volumes_with_planes_and_profile(
+                vols,
+                settings,
+                None,
+                Some(cancel),
+                |_| {},
+                |mesh, zs| {
+                    zs.par_iter()
+                        .map(|&z| union_polygons(&slice_at_z(mesh, z as f32)))
+                        .collect()
+                },
+            )?;
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            on_progress(SliceProgress {
+                stage: if finished >= total {
+                    SliceStage::Complete
+                } else {
+                    SliceStage::Infill
+                },
+                current: finished,
+                total,
+                fraction: (finished as f32 / total as f32).clamp(0.0, 1.0),
+            });
+            Ok(res)
+        })
+        .collect();
+    results
+}
+
+/// Slice multiple build plates in parallel via Rayon with progress and cancellation.
+pub fn slice_plates_parallel<P>(
+    plates: &[Vec<ModelVolume>],
+    settings: &SliceSettings,
+    cancel: &AtomicBool,
+    on_progress: P,
+) -> Result<Vec<SliceResult>, SlicerError>
+where
+    P: Fn(SliceProgress) + Send + Sync,
+{
+    slice_objects_parallel(plates, settings, cancel, on_progress)
 }
 
 struct PreparedContours {
@@ -379,17 +939,45 @@ pub fn slice_volumes(
 pub fn slice_volumes_with_planes<F>(
     volumes: &[ModelVolume],
     settings: &SliceSettings,
-    mut plane: F,
+    plane: F,
 ) -> Result<SliceResult, SlicerError>
 where
     F: FnMut(&TriangleMesh, &[f64]) -> Vec<Vec<Polygon>>,
 {
-    let object_settings = elysian_model::agreed_object_settings(volumes, settings);
-    let settings = &object_settings;
+    slice_volumes_with_planes_and_profile(volumes, settings, None, None, |_| {}, plane)
+}
+
+fn slice_volumes_with_planes_and_profile<P, F>(
+    volumes: &[ModelVolume],
+    settings: &SliceSettings,
+    profile: Option<&LayerHeightProfile>,
+    cancel: Option<&AtomicBool>,
+    on_progress: P,
+    mut plane: F,
+) -> Result<SliceResult, SlicerError>
+where
+    P: Fn(SliceProgress) + Send + Sync,
+    F: FnMut(&TriangleMesh, &[f64]) -> Vec<Vec<Polygon>>,
+{
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(SlicerError::Cancelled);
+    }
+    let parent_settings = settings;
+    let mut object_settings = elysian_model::agreed_object_settings(volumes, parent_settings);
     let part_vols: Vec<&ModelVolume> = volumes
         .iter()
         .filter(|v| v.volume_type.is_model_part())
         .collect();
+    if !part_vols.is_empty() && part_vols.iter().any(|v| v.has_region_config()) {
+        // Apply per-object region overrides (e.g. `wall_loops`, `sparse_infill_density`,
+        // `extruder`, `top_shell_layers`, `bottom_shell_layers`, `infill_pattern`) when
+        // there is a single model part or all model parts agree on one region config.
+        let unique = unique_part_configs(&part_vols, &object_settings);
+        if unique.len() == 1 {
+            object_settings = unique.into_iter().next().unwrap();
+        }
+    }
+    let settings = &object_settings;
     let parts: Vec<&TriangleMesh> = part_vols.iter().map(|v| &v.mesh).collect();
     let negatives: Vec<&TriangleMesh> = volumes
         .iter()
@@ -414,12 +1002,16 @@ where
         .filter(|v| v.volume_type.is_modifier() && v.has_region_config())
         .filter(|v| v.region_settings(settings) != *settings)
         .collect();
-    let split_parts = part_vols.len() > 1 && part_vols.iter().any(|v| v.has_region_config());
-    let part_cfgs = if split_parts {
+    let unique_parts = if part_vols.len() > 1 && part_vols.iter().any(|v| v.has_region_config()) {
         unique_part_configs(&part_vols, settings)
     } else {
         Vec::new()
     };
+    let split_parts = unique_parts.len() > 1;
+    let part_cfgs = if split_parts { unique_parts } else { Vec::new() };
+    let filament_override_differs = settings.wall_filament != parent_settings.wall_filament
+        || settings.sparse_infill_filament != parent_settings.sparse_infill_filament
+        || settings.solid_infill_filament != parent_settings.solid_infill_filament;
     if negatives.is_empty()
         && parts.len() == 1
         && enforcers.is_empty()
@@ -427,14 +1019,29 @@ where
         && modifiers.is_empty()
         && !split_parts
         && !volumes.iter().any(ModelVolume::needs_volume_slice)
+        && cancel.is_none()
     {
-        return slice_mesh(parts[0], settings);
+        let mut res = slice_mesh_impl(parts[0], settings, profile)?;
+        if filament_override_differs {
+            attach_single_region_filament(&mut res, settings);
+        }
+        return Ok(res);
     }
     let mut merged = TriangleMesh::default();
     for part in &parts {
         merged.append(part);
     }
-    let plan = layer_plan(&merged, settings)?;
+    let plan = match profile {
+        Some(p) => layer_plan_with_profile(&merged, settings, p)?,
+        None => layer_plan(&merged, settings)?,
+    };
+    let n_layers = plan.len();
+    on_progress(SliceProgress {
+        stage: SliceStage::Contours,
+        current: 0,
+        total: n_layers,
+        fraction: 0.05,
+    });
     let zs: Vec<f64> = plan.iter().map(|s| s.slice_z_mm).collect();
     let mut cache: HashMap<usize, Vec<Vec<Polygon>>> = HashMap::new();
     let color_meshes = paint_color_meshes(&part_vols);
@@ -448,12 +1055,20 @@ where
         .chain(modifiers.iter().map(|v| &v.mesh))
         .chain(color_meshes.iter().map(|(_, m)| m))
     {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(SlicerError::Cancelled);
+        }
         ingest_plane(&mut cache, &mut plane, mesh, &zs);
     }
-    let layers = plan
+    let done_contours = AtomicUsize::new(0);
+    let step_contours = (n_layers / 20).max(1);
+    let layers: Result<Vec<PreparedContours>, SlicerError> = plan
         .par_iter()
         .enumerate()
         .map(|(zi, spec)| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(SlicerError::Cancelled);
+            }
             let spec = *spec;
             let pos = union_cached(&cache, &parts, zi);
             let contours = if negatives.is_empty() {
@@ -485,7 +1100,17 @@ where
                 regions.clear();
                 region_settings.clear();
             }
-            PreparedContours {
+            let finished = done_contours.fetch_add(1, Ordering::Relaxed) + 1;
+            if finished % step_contours == 0 || finished == n_layers {
+                let frac = 0.05 + 0.20 * (finished as f32 / n_layers.max(1) as f32);
+                on_progress(SliceProgress {
+                    stage: SliceStage::Contours,
+                    current: finished,
+                    total: n_layers,
+                    fraction: frac.clamp(0.0, 0.25),
+                });
+            }
+            Ok(PreparedContours {
                 spec,
                 contours,
                 enforcers: merge_support(
@@ -521,10 +1146,44 @@ where
                     |p| p != TrianglePaint::None,
                 )
                 .is_empty(),
-            }
+            })
         })
         .collect();
-    Ok(slice_prepared(layers, settings, Some(&merged), None))
+    let mut res = slice_prepared_cancellable(
+        layers?,
+        settings,
+        Some(&merged),
+        None,
+        cancel,
+        &on_progress,
+    )?;
+    if filament_override_differs {
+        attach_single_region_filament(&mut res, settings);
+    }
+    Ok(res)
+}
+
+fn attach_single_region_filament(res: &mut SliceResult, settings: &SliceSettings) {
+    for layer in &mut res.layers {
+        if !layer.region_settings.is_empty() {
+            continue;
+        }
+        layer.region_settings = vec![settings.clone()];
+        layer.region_outer_walls = vec![layer.outer_walls.clone()];
+        layer.region_inner_walls = vec![layer.inner_walls.clone()];
+        layer.region_gap_infill = vec![layer.gap_infill.clone()];
+        layer.region_fills = vec![RegionFills {
+            sparse: layer.infill.clone(),
+            combined: layer.combined_infill.clone(),
+            combined_height_mm: layer.combined_infill_height_mm,
+            solid: layer.solid_infill.clone(),
+            floating: layer.floating_vertical_shell.clone(),
+            floating_areas: layer.floating_areas.clone(),
+            bridge: layer.bridge.clone(),
+            bottom: layer.bottom_surface.clone(),
+            top: layer.top_surface.clone(),
+        }];
+    }
 }
 
 fn ingest_plane<F>(
@@ -674,22 +1333,33 @@ fn apply_paint_color_regions(
         slots.push(Vec::new());
         cfgs.push(settings.clone());
     }
+    let mut by_filament: BTreeMap<i32, Vec<Polygon>> = BTreeMap::new();
     for (hex, mesh) in color_meshes {
+        let Some(filament) = decode_bambu_paint_color(hex) else {
+            continue;
+        };
         let painted = union_polygons(&cached_mesh(cache, mesh, zi));
         if painted.is_empty() {
             continue;
         }
+        by_filament.entry(filament).or_default().extend(painted);
+    }
+    for (filament, raw_painted) in by_filament {
+        let painted = union_polygons(&raw_painted);
+        if painted.is_empty() {
+            continue;
+        }
+        // Subtract painted polygons from existing slots so painted regions
+        // never double-extrude on top of the base model region.
+        for slot in slots.iter_mut() {
+            if !slot.is_empty() {
+                *slot = difference_polygons(slot, &painted);
+            }
+        }
         let mut cfg = settings.clone();
-        let filament = hex
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse::<i32>()
-            .unwrap_or(1)
-            .max(1);
-        cfg.wall_filament = filament;
-        cfg.sparse_infill_filament = filament;
-        cfg.solid_infill_filament = filament;
+        cfg.wall_filament = filament.max(1);
+        cfg.sparse_infill_filament = filament.max(1);
+        cfg.solid_infill_filament = filament.max(1);
         cfg.clamp_print_filaments();
         slots.push(painted);
         cfgs.push(cfg);
@@ -900,9 +1570,109 @@ fn slice_prepared(
     mesh: Option<&TriangleMesh>,
     assist: Option<&GpuAssist>,
 ) -> SliceResult {
-    let prepared: Vec<_> = layers
+    slice_prepared_cancellable(layers, settings, mesh, assist, None, &|_| {})
+        .expect("uncancellable slice cannot be cancelled")
+}
+
+fn build_layer_from_paths(i: usize, prep: &PreparedContours, paths: LayerToolpaths) -> Layer {
+    Layer {
+        z_mm: prep.spec.slice_z_mm,
+        index: i,
+        height_mm: prep.spec.height_mm,
+        print_z_mm: prep.spec.print_z_mm,
+        contours: prep.contours.clone(),
+        outer_walls: paths.outer_walls,
+        inner_walls: paths.inner_walls,
+        gap_infill: paths.gap_infill,
+        infill_region: paths.infill_region,
+        infill: Vec::new(),
+        combined_infill: Vec::new(),
+        combined_infill_height_mm: 0.0,
+        solid_infill: Vec::new(),
+        floating_vertical_shell: Vec::new(),
+        floating_areas: Vec::new(),
+        top_surface: Vec::new(),
+        bottom_surface: Vec::new(),
+        bridge: Vec::new(),
+        support: Vec::new(),
+        support_interface: Vec::new(),
+        support_region: Vec::new(),
+        skirt: Vec::new(),
+        brim: Vec::new(),
+        ironing: Vec::new(),
+        support_ironing: Vec::new(),
+        prime_tower: Vec::new(),
+        top_region: Vec::new(),
+        support_enforcer: prep.enforcers.clone(),
+        support_blocker: prep.blockers.clone(),
+        region_infill: paths.region_infill,
+        region_settings: paths.region_settings,
+        region_outer_walls: paths.region_outer_walls,
+        region_inner_walls: paths.region_inner_walls,
+        region_gap_infill: paths.region_gap_infill,
+        region_fills: Vec::new(),
+        lift_overhangs: Vec::new(),
+    }
+}
+
+fn layer_perimeters_for(
+    prepared: &[PreparedContours],
+    i: usize,
+    settings: &SliceSettings,
+    hint: Option<Point>,
+) -> LayerToolpaths {
+    let spec = prepared[i].spec;
+    if prepared[i].regions.len() > 1 {
+        layer_region_perimeters(prepared, i, hint)
+    } else {
+        let upper = prepared.get(i + 1).map(|layer| layer.contours.as_slice());
+        let lower = (i > 0).then(|| prepared[i - 1].contours.as_slice());
+        let peri = perimeters::generate(&prepared[i].contours, settings, hint, upper, i, lower);
+        let mut outer_walls = peri.outer;
+        let mut inner_walls = peri.inner;
+        apply_layer_fuzzy(
+            &mut outer_walls,
+            &mut inner_walls,
+            settings,
+            prepared[i].fuzzy_paint,
+            spec.index,
+            spec.slice_z_mm,
+        );
+        LayerToolpaths {
+            outer_walls,
+            inner_walls,
+            gap_infill: peri.gap_infill,
+            infill_region: peri.infill_region,
+            region_infill: Vec::new(),
+            region_settings: Vec::new(),
+            region_outer_walls: Vec::new(),
+            region_inner_walls: Vec::new(),
+            region_gap_infill: Vec::new(),
+            seam_hint: peri.seam_hint,
+        }
+    }
+}
+
+fn slice_prepared_cancellable<P>(
+    layers: Vec<PreparedContours>,
+    settings: &SliceSettings,
+    mesh: Option<&TriangleMesh>,
+    assist: Option<&GpuAssist>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &P,
+) -> Result<SliceResult, SlicerError>
+where
+    P: Fn(SliceProgress) + Send + Sync,
+{
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(SlicerError::Cancelled);
+    }
+    let prepared: Result<Vec<_>, SlicerError> = layers
         .into_par_iter()
         .map(|mut layer| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(SlicerError::Cancelled);
+            }
             if layer.regions.len() > 1 {
                 layer.regions = layer
                     .regions
@@ -919,116 +1689,138 @@ fn slice_prepared(
                 layer.spec = spec;
                 layer.contours = contours;
             }
-            layer
+            Ok(layer)
         })
         .collect();
-    let prepared: Vec<_> = prepared
+    let prepared: Vec<_> = prepared?
         .into_iter()
         .filter(|layer| !layer.contours.is_empty())
         .collect();
 
-    let mut out = Vec::new();
-    let mut seam_hint = None;
-    for i in 0..prepared.len() {
-        let spec = prepared[i].spec;
-        let hint = prepared[i].seam_paint.or(seam_hint);
-        let paths = if prepared[i].regions.len() > 1 {
-            layer_region_perimeters(&prepared, i, hint)
-        } else {
-            let upper = prepared.get(i + 1).map(|layer| layer.contours.as_slice());
-            let lower = (i > 0).then(|| prepared[i - 1].contours.as_slice());
-            let peri = perimeters::generate(&prepared[i].contours, settings, hint, upper, i, lower);
-            let mut outer_walls = peri.outer;
-            let mut inner_walls = peri.inner;
-            apply_layer_fuzzy(
-                &mut outer_walls,
-                &mut inner_walls,
-                settings,
-                prepared[i].fuzzy_paint,
-                spec.index,
-                spec.slice_z_mm,
-            );
-            LayerToolpaths {
-                outer_walls,
-                inner_walls,
-                gap_infill: peri.gap_infill,
-                infill_region: peri.infill_region,
-                region_infill: Vec::new(),
-                region_settings: Vec::new(),
-                region_outer_walls: Vec::new(),
-                region_inner_walls: Vec::new(),
-                region_gap_infill: Vec::new(),
-                seam_hint: peri.seam_hint,
-            }
-        };
-        seam_hint = paths.seam_hint;
-        out.push(Layer {
-            z_mm: spec.slice_z_mm,
-            index: i,
-            height_mm: spec.height_mm,
-            print_z_mm: spec.print_z_mm,
-            contours: prepared[i].contours.clone(),
-            outer_walls: paths.outer_walls,
-            inner_walls: paths.inner_walls,
-            gap_infill: paths.gap_infill,
-            infill_region: paths.infill_region,
-            infill: Vec::new(),
-            combined_infill: Vec::new(),
-            combined_infill_height_mm: 0.0,
-            solid_infill: Vec::new(),
-            floating_vertical_shell: Vec::new(),
-            floating_areas: Vec::new(),
-            top_surface: Vec::new(),
-            bottom_surface: Vec::new(),
-            bridge: Vec::new(),
-            support: Vec::new(),
-            support_interface: Vec::new(),
-            support_region: Vec::new(),
-            skirt: Vec::new(),
-            brim: Vec::new(),
-            ironing: Vec::new(),
-            support_ironing: Vec::new(),
-            prime_tower: Vec::new(),
-            top_region: Vec::new(),
-            support_enforcer: prepared[i].enforcers.clone(),
-            support_blocker: prepared[i].blockers.clone(),
-            region_infill: paths.region_infill,
-            region_settings: paths.region_settings,
-            region_outer_walls: paths.region_outer_walls,
-            region_inner_walls: paths.region_inner_walls,
-            region_gap_infill: paths.region_gap_infill,
-            region_fills: Vec::new(),
-            lift_overhangs: Vec::new(),
-        });
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(SlicerError::Cancelled);
     }
+    let total = prepared.len();
+    on_progress(SliceProgress {
+        stage: SliceStage::Perimeters,
+        current: 0,
+        total,
+        fraction: 0.25,
+    });
+
+    // Non-chaining seam modes (`Rear` / `Random`, or when every layer has a painted
+    // seam target) have no cross-layer `seam_hint` dependency and can run in parallel.
+    let can_parallel_perimeters =
+        matches!(settings.seam, SeamPosition::Rear | SeamPosition::Random)
+            || (!prepared.is_empty() && prepared.iter().all(|l| l.seam_paint.is_some()));
+
+    let step_peri = (total / 20).max(1);
+    let mut out: Vec<Layer> = if can_parallel_perimeters {
+        let done = AtomicUsize::new(0);
+        let built: Result<Vec<Layer>, SlicerError> = (0..prepared.len())
+            .into_par_iter()
+            .map(|i| {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(SlicerError::Cancelled);
+                }
+                let paths = layer_perimeters_for(&prepared, i, settings, prepared[i].seam_paint);
+                let layer = build_layer_from_paths(i, &prepared[i], paths);
+                let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if finished % step_peri == 0 || finished == total {
+                    let frac = 0.25 + 0.30 * (finished as f32 / total.max(1) as f32);
+                    on_progress(SliceProgress {
+                        stage: SliceStage::Perimeters,
+                        current: finished,
+                        total,
+                        fraction: frac.clamp(0.25, 0.55),
+                    });
+                }
+                Ok(layer)
+            })
+            .collect();
+        built?
+    } else {
+        let mut seq = Vec::with_capacity(prepared.len());
+        let mut seam_hint = None;
+        for i in 0..prepared.len() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(SlicerError::Cancelled);
+            }
+            let hint = prepared[i].seam_paint.or(seam_hint);
+            let paths = layer_perimeters_for(&prepared, i, settings, hint);
+            seam_hint = paths.seam_hint;
+            seq.push(build_layer_from_paths(i, &prepared[i], paths));
+            let finished = i + 1;
+            if finished % step_peri == 0 || finished == total {
+                let frac = 0.25 + 0.30 * (finished as f32 / total.max(1) as f32);
+                on_progress(SliceProgress {
+                    stage: SliceStage::Perimeters,
+                    current: finished,
+                    total,
+                    fraction: frac.clamp(0.25, 0.55),
+                });
+            }
+        }
+        seq
+    };
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(SlicerError::Cancelled);
+    }
+    on_progress(SliceProgress {
+        stage: SliceStage::Infill,
+        current: total,
+        total,
+        fraction: 0.55,
+    });
 
     prepare_infill::apply(&mut out, settings, mesh);
     ironing::apply(&mut out, settings);
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(SlicerError::Cancelled);
+    }
+    on_progress(SliceProgress {
+        stage: SliceStage::Supports,
+        current: total,
+        total,
+        fraction: 0.80,
+    });
+
     support::apply(&mut out, settings, assist);
     raft::apply(&mut out, settings);
     lift::detect_overhangs_for_lift(&mut out, settings.line_width_mm);
     if !out.is_empty() {
         let rafted = settings.raft_layers > 0;
-        let brim = if rafted {
-            Vec::new()
+        let total_height_mm = out.last().map(|l| l.print_z_mm).unwrap_or(0.0);
+        let (brim, effective_brim_width) = if rafted {
+            (Vec::new(), 0.0)
         } else {
-            skirt_brim::brim(&out[0].contours, settings)
+            skirt_brim::brim_for_object(&out[0].contours, total_height_mm, settings)
         };
         let n_skirt = settings.skirt_layer_count(out.len());
         let mut skirt_settings = settings.clone();
-        if rafted {
+        if rafted || effective_brim_width <= 1e-6 {
             skirt_settings.brim_width_mm = 0.0;
+        } else {
+            skirt_settings.brim_width_mm = effective_brim_width;
         }
         let footprint = support::layers_footprint(&out[..n_skirt]);
         let skirt = skirt_brim::skirt(&footprint, &skirt_settings);
-        out[0].brim = skirt_brim::trim_brim_for_draft_shield(brim, &skirt, settings);
+        out[0].brim = skirt_brim::trim_brim_for_draft_shield(brim, &skirt, &skirt_settings);
         for layer in out.iter_mut().take(n_skirt) {
             layer.skirt = skirt.clone();
         }
     }
     wipe_tower::apply(&mut out, settings);
 
-    SliceResult { layers: out }
+    on_progress(SliceProgress {
+        stage: SliceStage::Complete,
+        current: total,
+        total,
+        fraction: 1.0,
+    });
+    Ok(SliceResult { layers: out })
 }
 
 struct LayerToolpaths {
@@ -1669,6 +2461,7 @@ mod tests {
         let mesh = TriangleMesh::cube(20.0);
         let mut settings = SliceSettings::default();
         settings.skirt_loops = 0;
+        settings.brim_type = BrimType::OuterOnly;
         settings.brim_width_mm = settings.line_width_mm * 3.0;
         let result = slice_mesh(&mesh, &settings).unwrap();
         assert_eq!(result.layers[0].brim.len(), 3);
@@ -1689,6 +2482,7 @@ mod tests {
         let mut settings = SliceSettings::default();
         settings.line_width_mm = 0.5;
         settings.initial_layer_line_width_mm = 0.0;
+        settings.brim_type = BrimType::OuterOnly;
         settings.brim_width_mm = 5.0;
         settings.skirt_loops = 1;
         settings.skirt_distance_mm = 2.0;
@@ -2800,24 +3594,23 @@ mod tests {
         let dir = |paths: &[elysian_geom::Polyline]| {
             let mut ax = 0.0;
             let mut ay = 0.0;
-            let mut n = 0.0;
+            let mut total_len = 0.0;
             for path in paths {
-                if path.len() < 2 {
-                    continue;
+                for w in path.windows(2) {
+                    let (x0, y0) = w[0].to_mm();
+                    let (x1, y1) = w[1].to_mm();
+                    let dx = x1 - x0;
+                    let dy = y1 - y0;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len < 1e-6 {
+                        continue;
+                    }
+                    ax += dx.abs();
+                    ay += dy.abs();
+                    total_len += len;
                 }
-                let (x0, y0) = path[0].to_mm();
-                let (x1, y1) = path[path.len() - 1].to_mm();
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len < 1.0 {
-                    continue;
-                }
-                ax += dx.abs() / len;
-                ay += dy.abs() / len;
-                n += 1.0;
             }
-            (ax / n, ay / n)
+            (ax / total_len, ay / total_len)
         };
         let mid_d = &diagonal.layers[diagonal.layers.len() / 2];
         let mid_x = &along_x.layers[along_x.layers.len() / 2];
@@ -2992,8 +3785,23 @@ mod tests {
         let settings = SliceSettings::bbl_0_20();
         let result = slice_mesh(&mesh, &settings).unwrap();
         assert!(result.layers[0].skirt.is_empty());
-        assert!(!result.layers[0].brim.is_empty());
+        // C++ AutoBrim omits brim on a stable 20x20x20 mm PLA cube, while emitting
+        // brim on tall/narrow parts or when OuterOnly is explicitly selected.
+        assert!(
+            result.layers[0].brim.is_empty(),
+            "stable 20mm PLA cube should omit AutoBrim like C++ Bambu Studio"
+        );
         assert!((90..=105).contains(&result.layers.len()));
+
+        let pillar = TriangleMesh::aabb_box(
+            glam::Vec3::new(0.0, 0.0, 0.0),
+            glam::Vec3::new(6.0, 6.0, 60.0),
+        );
+        let tall = slice_mesh(&pillar, &settings).unwrap();
+        assert!(
+            !tall.layers[0].brim.is_empty(),
+            "tall 6x6x60mm pillar should get AutoBrim"
+        );
     }
 
     #[test]
@@ -3594,7 +4402,10 @@ mod tests {
         cutter.translate(glam::Vec3::new(5.0, 5.0, 5.0));
         let mut hole = elysian_model::ModelVolume::model_part("cut", cutter, 2);
         hole.volume_type = elysian_model::VolumeType::Negative;
-        let volumes = vec![elysian_model::ModelVolume::model_part("body", solid, 1), hole];
+        let volumes = vec![
+            elysian_model::ModelVolume::model_part("body", solid, 1),
+            hole,
+        ];
         let plain = slice_volumes(&volumes, &settings).unwrap();
         let mut grown = settings;
         grown.xy_hole_compensation_mm = 0.4;
@@ -4111,6 +4922,244 @@ mod tests {
         );
     }
 
+    fn conflict_fixture(points: &[(f64, f64)], role: u8) -> SliceResult {
+        let path = points.iter().map(|&(x, y)| Point::from_mm(x, y)).collect();
+        let mut layer = Layer {
+            z_mm: 0.1,
+            index: 0,
+            height_mm: 0.2,
+            print_z_mm: 0.2,
+            contours: vec![],
+            outer_walls: vec![],
+            inner_walls: vec![],
+            gap_infill: vec![],
+            infill_region: vec![],
+            infill: vec![],
+            combined_infill: vec![],
+            combined_infill_height_mm: 0.0,
+            solid_infill: vec![],
+            floating_vertical_shell: vec![],
+            floating_areas: vec![],
+            top_surface: vec![],
+            bottom_surface: vec![],
+            bridge: vec![],
+            support: vec![],
+            support_interface: vec![],
+            support_region: vec![],
+            skirt: vec![],
+            brim: vec![],
+            ironing: vec![],
+            support_ironing: vec![],
+            prime_tower: vec![],
+            top_region: vec![],
+            support_enforcer: vec![],
+            support_blocker: vec![],
+            region_infill: vec![],
+            region_settings: vec![],
+            region_outer_walls: vec![],
+            region_inner_walls: vec![],
+            region_gap_infill: vec![],
+            region_fills: vec![],
+            lift_overhangs: vec![],
+        };
+        match role {
+            0 => layer.outer_walls.push(path),
+            1 => layer.support.push(path),
+            2 => layer.support_interface.push(path),
+            3 => layer.support_ironing.push(path),
+            _ => unreachable!(),
+        }
+        SliceResult {
+            layers: vec![layer],
+        }
+    }
+
+    #[test]
+    fn path_conflict_index_matches_brute_force() {
+        let brute = |a: &Layer, b: &Layer| {
+            conflict_paths(a).any(|(pa, ra)| {
+                conflict_paths(b).any(|(pb, rb)| {
+                    pa.windows(2).any(|sa| {
+                        pb.windows(2)
+                            .any(|sb| conflict_segments(sa[0], sa[1], sb[0], sb[1], ra && rb))
+                    })
+                })
+            })
+        };
+        let cases = [
+            ([(0., 0.), (10., 0.)], [(5., -5.), (5., 5.)]),
+            ([(0., 0.), (10., 0.)], [(5., 0.0004), (15., 0.0004)]),
+            ([(0., 0.), (10., 0.)], [(5., 0.0006), (15., 0.0006)]),
+            // Near-vertical overlap can pass despite widely separated Y bounds.
+            ([(0., 0.), (0.0001, 1.)], [(0.00005, 10.), (0.00015, 11.)]),
+            ([(0., 0.), (0., 1.)], [(0., 10.), (0., 11.)]),
+            ([(0., 0.), (0., 0.)], [(0., -1.), (0., 1.)]),
+            ([(-5., -1.), (5., 1.)], [(0., -5.), (0., 5.)]),
+            ([(0., 0.), (10., 0.)], [(0.01, -5.), (0.01, 5.)]),
+        ];
+        for (pa, pb) in cases {
+            for reverse in [false, true] {
+                for roles in [(0, 0), (1, 2), (1, 3)] {
+                    let mut a = conflict_fixture(&pa, roles.0);
+                    let mut b = conflict_fixture(&pb, roles.1);
+                    if reverse {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    // Force internal tree nodes, with unrelated segments on both sides.
+                    for i in 0..32 {
+                        let x = (i as f64 - 16.) * 100.;
+                        b.layers[0]
+                            .outer_walls
+                            .push(vec![Point::from_mm(x, 200.), Point::from_mm(x + 1., 201.)]);
+                    }
+                    assert_eq!(
+                        conflict_layer_segments(&a.layers[0], &b.layers[0]).0,
+                        brute(&a.layers[0], &b.layers[0]),
+                        "{pa:?}, {pb:?}, {reverse}, {roles:?}"
+                    );
+                }
+            }
+        }
+        let mut seed = 7_u64;
+        let mut coordinate = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as i32 as f64 / 100_000_000.
+        };
+        for _ in 0..100 {
+            let mut a = conflict_fixture(&[], 0);
+            let mut b = conflict_fixture(&[], 0);
+            for layer in [&mut a.layers[0], &mut b.layers[0]] {
+                for _ in 0..24 {
+                    layer.outer_walls.push(vec![
+                        Point::from_mm(coordinate(), coordinate()),
+                        Point::from_mm(coordinate(), coordinate()),
+                    ]);
+                }
+            }
+            assert_eq!(
+                conflict_layer_segments(&a.layers[0], &b.layers[0]).0,
+                brute(&a.layers[0], &b.layers[0])
+            );
+        }
+    }
+
+    #[test]
+    fn path_conflict_dense_nested_paths_bound_candidate_work() {
+        let ring = |radius: f64| {
+            let points: Vec<_> = (0..=10_000)
+                .map(|i| {
+                    let angle = std::f64::consts::TAU * i as f64 / 10_000.;
+                    (radius * angle.cos(), radius * angle.sin())
+                })
+                .collect();
+            conflict_fixture(&points, 0)
+        };
+        let outer = ring(100.);
+        let inner = ring(50.);
+        let (conflict, work) = conflict_layer_segments(&outer.layers[0], &inner.layers[0]);
+        assert!(!conflict);
+        println!("dense nested paths: {work} node visits and segment checks");
+        assert!(work < 1_000_000, "candidate work was {work}");
+        assert!(check_print_path_conflicts(&[outer, inner]).is_ok());
+    }
+
+    #[test]
+    fn path_conflict_disjoint_nested_rings_clear() {
+        let outer = conflict_fixture(&[(0., 0.), (10., 0.), (10., 10.), (0., 10.), (0., 0.)], 0);
+        let inner = conflict_fixture(&[(2., 2.), (8., 2.), (8., 8.), (2., 8.), (2., 2.)], 0);
+        assert!(check_print_path_conflicts(&[outer, inner]).is_ok());
+    }
+
+    #[test]
+    fn path_conflict_separated_paths_with_overlapping_bounds_clear() {
+        let a = conflict_fixture(&[(0., 0.), (10., 10.)], 0);
+        let b = conflict_fixture(&[(0., 1.), (9., 10.)], 0);
+        assert!(check_print_path_conflicts(&[a, b]).is_ok());
+    }
+
+    #[test]
+    fn path_conflict_crossing_requires_endpoint_clearance() {
+        for (x, conflict) in [
+            (0., false),
+            (0.009, false),
+            (0.01, false),
+            (0.011, true),
+            (5., true),
+        ] {
+            let a = conflict_fixture(&[(0., 0.), (10., 0.)], 0);
+            let b = conflict_fixture(&[(x, -5.), (x, 5.)], 0);
+            assert_eq!(
+                check_print_path_conflicts(&[a, b]).is_err(),
+                conflict,
+                "x={x}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_conflict_collinear_overlap_uses_strict_threshold() {
+        for (length, conflict) in [
+            (0., false),
+            (0.009, false),
+            (0.01, false),
+            (0.011, true),
+            (5., true),
+        ] {
+            let a = conflict_fixture(&[(0., 0.), (10., 0.)], 0);
+            let b = conflict_fixture(&[(10. - length, 0.), (20., 0.)], 0);
+            assert_eq!(
+                check_print_path_conflicts(&[a, b]).is_err(),
+                conflict,
+                "length={length}"
+            );
+        }
+        // Reference Line::overlap divides the X overlap by the X direction;
+        // vertical collinear segments produce NaN and are not conflicts.
+        assert!(check_print_path_conflicts(&[
+            conflict_fixture(&[(0., 0.), (0., 10.)], 0),
+            conflict_fixture(&[(0., 5.), (0., 20.)], 0),
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn path_conflict_support_crossings_use_reference_roles_and_threshold() {
+        for (r1, r2, distance, conflict) in [
+            (1, 1, 5., false),
+            (1, 2, 100., false),
+            (2, 2, 101., true),
+            (0, 1, 5., true),
+            (2, 0, 5., true),
+            (1, 3, 5., true),
+        ] {
+            let a = conflict_fixture(&[(-distance, 0.), (distance, 0.)], r1);
+            let b = conflict_fixture(&[(0., -distance), (0., distance)], r2);
+            assert_eq!(
+                check_print_path_conflicts(&[a, b]).is_err(),
+                conflict,
+                "roles={r1},{r2}, distance={distance}"
+            );
+        }
+        assert!(check_print_path_conflicts(&[
+            conflict_fixture(&[(0., 0.), (10., 0.)], 1),
+            conflict_fixture(&[(5., 0.), (20., 0.)], 2),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn path_conflict_different_layers_and_same_object_clear() {
+        let a = conflict_fixture(&[(-5., 0.), (5., 0.)], 0);
+        let mut b = conflict_fixture(&[(0., -5.), (0., 5.)], 0);
+        b.layers[0].print_z_mm = 0.4;
+        assert!(check_print_path_conflicts(&[a.clone(), b]).is_ok());
+        let mut same = a;
+        same.layers[0]
+            .outer_walls
+            .push(vec![Point::from_mm(0., -5.), Point::from_mm(0., 5.)]);
+        assert!(check_print_path_conflicts(&[same]).is_ok());
+    }
+
     #[test]
     fn overlapping_cubes_conflict() {
         let a = TriangleMesh::cube(20.0);
@@ -4178,5 +5227,233 @@ mod tests {
             "paint_color should split an AMS region, got {}",
             mid.region_settings.len()
         );
+    }
+
+    #[test]
+    fn adaptive_layer_height_refines_sloped_geometry() {
+        let mut settings = SliceSettings::default();
+        settings.min_layer_height_mm = 0.08;
+        settings.max_layer_height_mm = 0.28;
+        settings.layer_height_mm = 0.20;
+
+        // Build a 20mm tall wedge (vertical walls on bottom, gentle 30-deg slope on top).
+        let cube = TriangleMesh::cube(20.0);
+        let cube_profile = LayerHeightProfile::adaptive_for_mesh(&cube, &settings, 0.2, 1.0);
+        let cube_plan = layer_plan_with_profile(&cube, &settings, &cube_profile).unwrap();
+
+        let mut wedge = TriangleMesh::cube(20.0);
+        for v in &mut wedge.vertices {
+            if v.z > 10.0 && v.x > 10.0 {
+                v.z = 14.0;
+            }
+        }
+        let wedge_profile = LayerHeightProfile::adaptive_for_mesh(&wedge, &settings, 0.2, 1.0);
+        let wedge_plan = layer_plan_with_profile(&wedge, &settings, &wedge_profile).unwrap();
+
+        let min_wedge_h = wedge_plan
+            .iter()
+            .skip(1)
+            .map(|l| l.height_mm)
+            .fold(f64::INFINITY, f64::min);
+        let max_cube_h = cube_plan
+            .iter()
+            .skip(1)
+            .map(|l| l.height_mm)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            min_wedge_h < max_cube_h - 0.05,
+            "sloped wedge should refine below vertical cube height: wedge={min_wedge_h} cube={max_cube_h}"
+        );
+        let sliced = slice_mesh_with_profile(&wedge, &settings, &wedge_profile).unwrap();
+        assert!(!sliced.layers.is_empty());
+    }
+
+    #[test]
+    fn slice_objects_and_plates_parallel_report_progress_and_cancel() {
+        let settings = SliceSettings::default();
+        let make_vol = |dx: f32| {
+            let mut m = TriangleMesh::cube(8.0);
+            for v in &mut m.vertices {
+                v.x += dx;
+            }
+            vec![elysian_model::ModelVolume::model_part("c", m, 1)]
+        };
+        let objects = vec![make_vol(0.0), make_vol(30.0), make_vol(60.0)];
+        let cancel = AtomicBool::new(false);
+        let max_frac = std::sync::Mutex::new(0.0_f32);
+        let results = slice_objects_parallel(&objects, &settings, &cancel, |p| {
+            let mut g = max_frac.lock().unwrap();
+            if p.fraction > *g {
+                *g = p.fraction;
+            }
+        })
+        .unwrap();
+        assert_eq!(results.len(), 3);
+        assert!((*max_frac.lock().unwrap() - 1.0).abs() < 1e-6);
+
+        let plate_results = slice_plates_parallel(&objects, &settings, &cancel, |_| {}).unwrap();
+        assert_eq!(plate_results.len(), 3);
+
+        // Pre-cancelled token returns SlicerError::Cancelled immediately.
+        let cancelled = AtomicBool::new(true);
+        let err = slice_objects_parallel(&objects, &settings, &cancelled, |_| {}).unwrap_err();
+        assert!(matches!(err, SlicerError::Cancelled));
+    }
+
+    #[test]
+    fn parallel_rear_seam_perimeters_match_single_thread() {
+        let mut settings = SliceSettings::default();
+        settings.seam = SeamPosition::Rear;
+        let mesh = TriangleMesh::cube(12.0);
+        let one = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| slice_mesh(&mesh, &settings).unwrap());
+        let many = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| slice_mesh(&mesh, &settings).unwrap());
+        assert_eq!(one.layers.len(), many.layers.len());
+        for (a, b) in one.layers.iter().zip(&many.layers) {
+            assert_eq!(a.outer_walls, b.outer_walls);
+            assert_eq!(a.inner_walls, b.inner_walls);
+            assert_eq!(a.infill, b.infill);
+        }
+    }
+
+    #[test]
+    fn bambu_paint_color_codec_and_subtraction_prevent_double_extrusion() {
+        assert_eq!(decode_bambu_paint_color(""), None);
+        assert_eq!(decode_bambu_paint_color("0"), None);
+        assert_eq!(decode_bambu_paint_color("4"), Some(1));
+        assert_eq!(decode_bambu_paint_color("8"), Some(2));
+        assert_eq!(decode_bambu_paint_color("0C"), Some(3));
+        assert_eq!(decode_bambu_paint_color("1C"), Some(4));
+        assert_eq!(decode_bambu_paint_color("5C"), Some(8));
+        assert_eq!(decode_bambu_paint_color("DC"), Some(16));
+        for f in 1..=20 {
+            let enc = encode_bambu_paint_color(f);
+            assert_eq!(decode_bambu_paint_color(&enc), Some(f), "roundtrip f={f} enc={enc}");
+        }
+        // Subdivided 2-child triangle: root split_sides=1 (0x1), two leaves "8" (fil 2) and "4" (fil 1)
+        // -> "481" or "881" (dominant fil 2).
+        assert_eq!(decode_bambu_paint_color("881"), Some(2));
+
+        // Painted cube must subtract painted area from base slot 0 (no double extrusion).
+        let mesh = TriangleMesh::cube(16.0);
+        let mut settings = SliceSettings::default();
+        settings.filament_count = 4;
+        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut part = elysian_model::ModelVolume::model_part("cube", mesh.clone(), 1);
+        part.triangle_color = mesh.indices.iter().map(|_| String::from("0C")).collect();
+        let sliced = slice_volumes(&[part], &settings).unwrap();
+        let mid = &sliced.layers[sliced.layers.len() / 2];
+        assert_eq!(mid.region_settings.len(), 2);
+        assert_eq!(mid.region_settings[1].wall_filament, 3, "0C -> filament 3");
+        assert!(
+            mid.region_outer_walls[0].is_empty(),
+            "base slot 0 must be subtracted so painted region does not double-extrude"
+        );
+        assert!(!mid.region_outer_walls[1].is_empty());
+    }
+
+    #[test]
+    fn single_volume_per_object_region_overrides_apply() {
+        let mesh = TriangleMesh::cube(16.0);
+        let mut base = SliceSettings::bbl_0_20();
+        base.wall_loops = 3;
+        base.infill_density = 0.15;
+        base.filament_count = 4;
+
+        let plain = elysian_model::ModelVolume::model_part("cube", mesh.clone(), 1);
+        let mut overridden = elysian_model::ModelVolume::model_part("cube", mesh, 1);
+        overridden.config.insert("wall_loops".into(), "2".into());
+        overridden
+            .config
+            .insert("sparse_infill_density".into(), "100%".into());
+        overridden.config.insert("extruder".into(), "2".into());
+
+        let r_plain = slice_volumes(&[plain], &base).unwrap();
+        let r_over = slice_volumes(&[overridden], &base).unwrap();
+        let mid_plain = &r_plain.layers[r_plain.layers.len() / 2];
+        let mid_over = &r_over.layers[r_over.layers.len() / 2];
+
+        assert_eq!(mid_plain.inner_walls.len(), 2, "3 walls -> 2 inner walls");
+        assert_eq!(mid_over.inner_walls.len(), 1, "2 walls -> 1 inner wall");
+        let len_plain = polyline_len_mm(&mid_plain.infill) + polyline_len_mm(&mid_plain.solid_infill);
+        let len_over = polyline_len_mm(&mid_over.infill) + polyline_len_mm(&mid_over.solid_infill);
+        assert!(
+            len_over > len_plain * 2.5,
+            "100% infill override should drastically exceed 15%: over={len_over:.1} plain={len_plain:.1}"
+        );
+        assert_eq!(mid_over.region_settings.len(), 1);
+        assert_eq!(mid_over.region_settings[0].wall_filament, 2);
+    }
+
+    #[test]
+    fn slice_with_progress_streams_stages_and_cancels() {
+        let mesh = TriangleMesh::cube(16.0);
+        let settings = SliceSettings::default();
+        let cancel = AtomicBool::new(false);
+        let stages = std::sync::Mutex::new(Vec::new());
+        let res = slice_with_progress(&mesh, &settings, None, &cancel, &|p| {
+            stages.lock().unwrap().push(p.stage);
+        })
+        .unwrap();
+        assert!(!res.layers.is_empty());
+        let seen = stages.into_inner().unwrap();
+        assert!(seen.contains(&SliceStage::Contours));
+        assert!(seen.contains(&SliceStage::Perimeters));
+        assert!(seen.contains(&SliceStage::Infill));
+        assert!(seen.contains(&SliceStage::Complete));
+
+        // Cancel mid-slice from the first Perimeters callback.
+        let mid_cancel = AtomicBool::new(false);
+        let err = slice_with_progress(&mesh, &settings, None, &mid_cancel, &|p| {
+            if p.stage == SliceStage::Perimeters {
+                mid_cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, SlicerError::Cancelled));
+    }
+
+    #[test]
+    fn precise_outer_wall_and_prime_volume_affect_toolpaths() {
+        let mesh = TriangleMesh::cube(16.0);
+        let mut s_off = SliceSettings::default();
+        s_off.wall_loops = 2;
+        s_off.precise_outer_wall = false;
+        let mut s_on = s_off.clone();
+        s_on.precise_outer_wall = true;
+        let r_off = slice_mesh(&mesh, &s_off).unwrap();
+        let r_on = slice_mesh(&mesh, &s_on).unwrap();
+        let mid_off = &r_off.layers[r_off.layers.len() / 2];
+        let mid_on = &r_on.layers[r_on.layers.len() / 2];
+        let len_off = polyline_len_mm(&mid_off.inner_walls);
+        let len_on = polyline_len_mm(&mid_on.inner_walls);
+        assert!(
+            len_on < len_off,
+            "precise_outer_wall pushes inner wall inward: on={len_on:.3} off={len_off:.3}"
+        );
+
+        let mut p_low = SliceSettings::default();
+        p_low.enable_prime_tower = true;
+        p_low.filament_count = 2;
+        p_low.prime_tower_width_mm = 30.0;
+        p_low.filament_prime_volume = 25.0;
+        let mut p_high = p_low.clone();
+        p_high.filament_prime_volume = 120.0;
+        let mut layers_low = slice_mesh(&mesh, &p_low).unwrap();
+        let mut layers_high = slice_mesh(&mesh, &p_high).unwrap();
+        let tl_low = polyline_len_mm(&layers_low.layers[1].prime_tower);
+        let tl_high = polyline_len_mm(&layers_high.layers[1].prime_tower);
+        assert!(
+            tl_high > tl_low,
+            "larger filament_prime_volume should increase prime tower hatch length: high={tl_high:.1} low={tl_low:.1}"
+        );
+        let _ = (&mut layers_low, &mut layers_high);
     }
 }

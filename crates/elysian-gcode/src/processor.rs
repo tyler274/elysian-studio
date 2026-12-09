@@ -4,10 +4,226 @@
 //! reverse look-ahead with XY jerk junctions) used to fill
 //! `; model printing time` / `; total filament …` placeholders.
 
+use std::collections::BTreeMap;
+
 use elysian_config::SliceSettings;
 use elysian_geom::calc_arc_length_mm;
 
 const PREVIOUS_FEEDRATE_THRESHOLD: f64 = 1e-4;
+
+/// Per-move extrusion / motion classification extracted from G-code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoveRole {
+    OuterWall,
+    InnerWall,
+    OverhangWall,
+    SparseInfill,
+    SolidInfill,
+    FloatingVerticalShell,
+    TopSurface,
+    BottomSurface,
+    Bridge,
+    GapInfill,
+    Support,
+    SupportInterface,
+    SupportIroning,
+    Skirt,
+    Brim,
+    PrimeTower,
+    Ironing,
+    Travel,
+    Retract,
+    Unretract,
+    Wipe,
+    Seam,
+    Custom,
+}
+
+impl MoveRole {
+    pub fn from_feature(name: &str) -> Self {
+        match name.trim() {
+            "Outer wall" => Self::OuterWall,
+            "Inner wall" => Self::InnerWall,
+            "Overhang wall" => Self::OverhangWall,
+            "Sparse infill" => Self::SparseInfill,
+            "Internal solid infill" => Self::SolidInfill,
+            "Floating vertical shell" => Self::FloatingVerticalShell,
+            "Top surface" => Self::TopSurface,
+            "Bottom surface" => Self::BottomSurface,
+            "Bridge" => Self::Bridge,
+            "Gap infill" => Self::GapInfill,
+            "Support" => Self::Support,
+            "Support interface" => Self::SupportInterface,
+            "Support ironing" => Self::SupportIroning,
+            "Skirt" => Self::Skirt,
+            "Brim" => Self::Brim,
+            "Prime tower" => Self::PrimeTower,
+            "Ironing" => Self::Ironing,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn is_extrusion(self) -> bool {
+        !matches!(
+            self,
+            Self::Travel | Self::Retract | Self::Unretract | Self::Wipe | Self::Seam
+        )
+    }
+
+    pub fn is_wall(self) -> bool {
+        matches!(self, Self::OuterWall | Self::InnerWall | Self::OverhangWall)
+    }
+}
+
+/// Structured G-code move with kinematics, feature, layer, fan, and tool metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessedMove {
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub role: MoveRole,
+    pub speed_mm_s: f32,
+    pub volumetric_flow_mm3_s: f32,
+    pub layer_index: u32,
+    pub layer_z: f32,
+    pub layer_time_s: f32,
+    pub fan_percent: u8,
+    pub extruder_id: u8,
+    pub filament_id: u8,
+    pub line_width_mm: f32,
+    pub layer_height_mm: f32,
+    pub e_delta_mm: f32,
+    pub time_s: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilamentUsage {
+    pub filament_id: u8,
+    pub extruder_id: u8,
+    pub length_mm: f64,
+    pub volume_cm3: f64,
+    pub weight_g: f64,
+    pub cost: f64,
+    pub flush_volume_mm3: f64,
+    pub prime_tower_g: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtruderUsage {
+    pub extruder_id: u8,
+    pub time_s: f64,
+    pub filament_mm: f64,
+    pub filament_g: f64,
+    pub move_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeatureTime {
+    pub role: MoveRole,
+    pub time_s: f64,
+    pub fraction: f32,
+}
+
+/// Complete structured G-code analysis for rich preview and slicer metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessedToolpath {
+    pub summary: ProcessorResult,
+    pub moves: Vec<ProcessedMove>,
+    pub layer_zs: Vec<f32>,
+    pub layer_times_s: Vec<f32>,
+    /// Exclusive end index in [`Self::moves`] for each layer (`layer_move_ends[layer]`).
+    pub layer_move_ends: Vec<usize>,
+    pub filament_usage: Vec<FilamentUsage>,
+    pub extruder_usage: Vec<ExtruderUsage>,
+    pub feature_times: Vec<FeatureTime>,
+    pub toolchange_count: usize,
+    pub total_flush_volume_mm3: f64,
+    pub total_cost: f64,
+}
+
+impl ProcessedToolpath {
+    /// Replace `;_GP_*` placeholders including multi-filament header stats.
+    pub fn fill_placeholders(&self, gcode: &mut String, layer_count: usize) {
+        self.summary.fill_placeholders(gcode, layer_count);
+        let ids: Vec<String> = if self.filament_usage.is_empty() {
+            vec!["1".into()]
+        } else {
+            self.filament_usage
+                .iter()
+                .map(|u| (u.filament_id as usize + 1).to_string())
+                .collect()
+        };
+        let mm_list: Vec<String> = if self.filament_usage.is_empty() {
+            vec![format!("{:.2}", self.summary.filament_mm)]
+        } else {
+            self.filament_usage
+                .iter()
+                .map(|u| format!("{:.2}", u.length_mm))
+                .collect()
+        };
+        let g_list: Vec<String> = if self.filament_usage.is_empty() {
+            vec![format!("{:.2}", self.summary.filament_g)]
+        } else {
+            self.filament_usage
+                .iter()
+                .map(|u| format!("{:.2}", u.weight_g))
+                .collect()
+        };
+        let replacements = [
+            (
+                ";_GP_FILAMENT_IDS_PLACEHOLDER",
+                format!("; filament: {}", ids.join(",")),
+            ),
+            (
+                ";_GP_FILAMENT_PER_SLOT_LENGTH_PLACEHOLDER",
+                format!("; filament used [mm] : {}", mm_list.join(", ")),
+            ),
+            (
+                ";_GP_FILAMENT_PER_SLOT_WEIGHT_PLACEHOLDER",
+                format!("; filament used [g] : {}", g_list.join(", ")),
+            ),
+        ];
+        for (tag, value) in replacements {
+            if gcode.contains(tag) {
+                *gcode = gcode.replace(tag, &value);
+            }
+        }
+    }
+
+    pub fn footer_lines(&self) -> String {
+        let mut out = self.summary.footer_lines();
+        if self.filament_usage.len() > 1 {
+            let mm_list: Vec<String> = self
+                .filament_usage
+                .iter()
+                .map(|u| format!("{:.2}", u.length_mm))
+                .collect();
+            let g_list: Vec<String> = self
+                .filament_usage
+                .iter()
+                .map(|u| format!("{:.2}", u.weight_g))
+                .collect();
+            out.push_str(&format!(
+                "; filament used [mm] : {}\n; filament used [g] : {}\n; total filament used [g] : {:.2}\n",
+                mm_list.join(", "),
+                g_list.join(", "),
+                self.summary.filament_g
+            ));
+        }
+        if self.total_flush_volume_mm3 > 1e-6 {
+            out.push_str(&format!(
+                "; total flush volume [mm^3] : {:.2}\n",
+                self.total_flush_volume_mm3
+            ));
+        }
+        if self.toolchange_count > 0 {
+            out.push_str(&format!(
+                "; total filament change : {}\n",
+                self.toolchange_count
+            ));
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessorResult {
@@ -96,6 +312,12 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
     let mut y = 0.0_f64;
     let mut z = 0.0_f64;
     let mut e = 0.0_f64;
+    let mut origin = [0.0_f64; 4];
+    let mut relative_xyz = false;
+    let mut relative_e = false;
+    let mut completed_time_s = 0.0;
+    let mut pending_dwell_s = 0.0;
+    let mut move_count = 0;
     let mut f_mm_min = 0.0_f64;
     let mut filament_mm = 0.0_f64;
     let mut wiping = false;
@@ -116,7 +338,24 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
             continue;
         }
         let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("M204") {
+        let command = upper.split_whitespace().next().unwrap_or("");
+        match command {
+            "G90" => relative_xyz = false,
+            "G91" => relative_xyz = true,
+            "M82" => relative_e = false,
+            "M83" => relative_e = true,
+            "G4" => {
+                if let Some(seconds) =
+                    parse_axis(&upper, b'S').or_else(|| parse_axis(&upper, b'P').map(|p| p * 0.001))
+                {
+                    pending_dwell_s += seconds.max(0.0);
+                    completed_time_s +=
+                        synchronize_motion(&mut blocks, &mut prev_state, &mut pending_dwell_s);
+                }
+            }
+            _ => {}
+        }
+        if command == "M204" {
             apply_m204(
                 &upper,
                 &mut print_accel,
@@ -125,30 +364,41 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
             );
             continue;
         }
-        if upper.starts_with("G28") {
+        if command == "G28" {
             x = 0.0;
             y = 0.0;
             z = 0.0;
             prev_state = None;
             continue;
         }
-        if upper.starts_with("G92") {
-            if let Some(v) = parse_axis(&upper, b'E') {
-                e = v;
+        if command == "G92" {
+            let mut any_found = false;
+            for (i, (axis, position)) in [(b'X', x), (b'Y', y), (b'Z', z)].into_iter().enumerate() {
+                if let Some(value) = parse_axis(&upper, axis) {
+                    origin[i] = position - value;
+                    any_found = true;
+                }
             }
-            if let Some(v) = parse_axis(&upper, b'X') {
-                x = v;
+            if let Some(value) = parse_axis(&upper, b'E') {
+                e = value;
+                any_found = true;
+            } else {
+                completed_time_s +=
+                    synchronize_motion(&mut blocks, &mut prev_state, &mut pending_dwell_s);
             }
-            if let Some(v) = parse_axis(&upper, b'Y') {
-                y = v;
-            }
-            if let Some(v) = parse_axis(&upper, b'Z') {
-                z = v;
+            let has_unknown_axis = upper.split_whitespace().skip(1).any(|word| {
+                let axis = word.as_bytes()[0];
+                axis.is_ascii_uppercase()
+                    && !matches!(axis, b'X' | b'Y' | b'Z' | b'E' | b'F' | b'I' | b'J' | b'P')
+                    && word[1..].parse::<f64>().is_ok()
+            });
+            if !any_found && !has_unknown_axis {
+                origin = [x, y, z, e];
             }
             continue;
         }
-        let is_travel = upper.starts_with("G0");
-        let is_linear = is_travel || upper.starts_with("G1");
+        let is_travel = command == "G0";
+        let is_linear = is_travel || command == "G1";
         let is_arc = is_arc_cmd(&upper);
         if !is_linear && !is_arc {
             continue;
@@ -156,10 +406,16 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
         if let Some(v) = parse_axis(&upper, b'F') {
             f_mm_min = v.max(0.0);
         }
-        let nx = parse_axis(&upper, b'X').unwrap_or(x);
-        let ny = parse_axis(&upper, b'Y').unwrap_or(y);
-        let nz = parse_axis(&upper, b'Z').unwrap_or(z);
-        let ne = parse_axis(&upper, b'E').unwrap_or(e);
+        let endpoint = |axis, position, offset, relative| {
+            parse_axis(&upper, axis)
+                .map(|value| value + if relative { position } else { offset })
+                .unwrap_or(position)
+        };
+        let nx = endpoint(b'X', x, origin[0], relative_xyz);
+        let ny = endpoint(b'Y', y, origin[1], relative_xyz);
+        let nz = endpoint(b'Z', z, origin[2], relative_xyz);
+        // C++ combines the global and extruder-local modes rather than overriding either.
+        let ne = endpoint(b'E', e, origin[3], relative_xyz || relative_e);
         let dx = nx - x;
         let dy = ny - y;
         let dz = nz - z;
@@ -209,10 +465,14 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
             &mut prev_state,
         );
         blocks.push(block);
+        move_count += 1;
     }
 
+    completed_time_s += synchronize_motion(&mut blocks, &mut prev_state, &mut pending_dwell_s);
+    // Preserve existing lone-motion timing, but like C++ finalize, do not drain
+    // pending dwell when calculate_time has fewer than two motion blocks.
     plan_blocks(&mut blocks);
-    let time_s: f64 = blocks.iter().map(TimeBlock::time).sum();
+    let time_s = completed_time_s + blocks.iter().map(TimeBlock::time).sum::<f64>();
     let filament_area = std::f64::consts::PI * (settings.filament_diameter_mm * 0.5).powi(2);
     let filament_cm3 = if filament_area > 0.0 {
         filament_mm * filament_area * 0.001
@@ -226,8 +486,612 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
         filament_mm,
         filament_cm3,
         filament_g,
-        move_count: blocks.len(),
+        move_count,
     }
+}
+
+/// Process G-code into structured moves, layer timelines, and per-filament /
+/// per-extruder (H2C L/R) / per-feature summary statistics for rich preview.
+pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedToolpath {
+    let mut x = 0.0_f64;
+    let mut y = 0.0_f64;
+    let mut z = 0.0_f64;
+    let mut e = 0.0_f64;
+    let mut origin = [0.0_f64; 4];
+    let mut relative_xyz = false;
+    let mut relative_e = false;
+    let mut completed_time_s = 0.0;
+    let mut pending_dwell_s = 0.0;
+    let mut move_count = 0usize;
+    let mut f_mm_min = 0.0_f64;
+    let mut filament_mm = 0.0_f64;
+    let mut wiping = false;
+    let mut overhang_active = false;
+    let mut current_feature = MoveRole::Custom;
+    let mut line_width_mm = settings.line_width_mm.max(0.05) as f32;
+    let mut layer_height_mm = settings.first_layer_height_mm.max(0.05) as f32;
+    let mut layer_z = 0.0_f32;
+    let mut layer_index = 0_u32;
+    let mut seen_layer = false;
+    let mut fan_percent = 0_u8;
+    let mut filament_id: u8 = 0;
+    let mut extruder_id: u8 = settings.filament_extruder_index(0).min(255) as u8;
+    let mut pending_filament_comment = false;
+    let mut toolchange_count = 0usize;
+    let mut prev_was_non_extruding = true;
+
+    let mut moves: Vec<ProcessedMove> = Vec::new();
+    let mut layer_zs: Vec<f32> = Vec::new();
+    let mut layer_move_ends: Vec<usize> = Vec::new();
+    let mut blocks: Vec<TimeBlock> = Vec::new();
+    let mut block_move_indices: Vec<usize> = Vec::new();
+    let mut prev_state: Option<PrevMove> = None;
+
+    let mut print_accel = settings.default_acceleration_mm_s2.max(1.0);
+    let mut travel_accel = settings.travel_acceleration_mm_s2.max(1.0);
+    let mut retract_accel = settings.retract_acceleration_or_default().max(1.0);
+
+    let filament_area = std::f64::consts::PI * (settings.filament_diameter_mm * 0.5).powi(2);
+
+    let mut flush_by_filament: BTreeMap<u8, f64> = BTreeMap::new();
+    let mut filament_mm_by_slot: BTreeMap<u8, f64> = BTreeMap::new();
+    let mut prime_tower_mm_by_slot: BTreeMap<u8, f64> = BTreeMap::new();
+    let mut filament_extruder_seen: BTreeMap<u8, u8> = BTreeMap::new();
+
+    for line in gcode.lines() {
+        let trimmed_line = line.trim();
+        if let Some(rest) = trimmed_line.strip_prefix(';') {
+            let note = rest.trim();
+            if note == "CHANGE_LAYER" {
+                if seen_layer {
+                    layer_move_ends.push(moves.len());
+                    layer_index = layer_index.saturating_add(1);
+                } else {
+                    seen_layer = true;
+                }
+                layer_zs.push(layer_z);
+                prev_was_non_extruding = true;
+            } else if let Some(val) = note.strip_prefix("Z_HEIGHT:") {
+                if let Ok(v) = val.trim().parse::<f32>() {
+                    layer_z = v;
+                    if let Some(last) = layer_zs.last_mut() {
+                        *last = v;
+                    }
+                }
+            } else if let Some(val) = note.strip_prefix("LAYER_HEIGHT:") {
+                if let Ok(v) = val.trim().parse::<f32>() {
+                    if v > 1e-4 {
+                        layer_height_mm = v;
+                    }
+                }
+            } else if let Some(val) = note.strip_prefix("FEATURE:") {
+                current_feature = MoveRole::from_feature(val);
+                overhang_active = current_feature == MoveRole::OverhangWall;
+            } else if let Some(val) = note.strip_prefix("LINE_WIDTH:") {
+                if let Ok(v) = val.trim().parse::<f32>() {
+                    if v > 1e-4 {
+                        line_width_mm = v;
+                    }
+                }
+            } else if note.contains("WIPE_START") {
+                wiping = true;
+            } else if note.contains("WIPE_END") {
+                wiping = false;
+            } else if note.contains("_OVERHANG_FAN_START") {
+                overhang_active = true;
+            } else if note.contains("_OVERHANG_FAN_END") {
+                overhang_active = false;
+            } else if let Some(val) = note.strip_prefix("FILAMENT_ID:") {
+                if let Ok(id) = val.trim().parse::<usize>() {
+                    let next_fil = id.saturating_sub(1).min(255) as u8;
+                    let next_ext = settings.filament_extruder_index(next_fil as usize).min(255) as u8;
+                    if seen_layer && (next_fil != filament_id || next_ext != extruder_id) {
+                        toolchange_count += 1;
+                        if next_ext == extruder_id {
+                            let fv = settings.flush_volume_mm3(
+                                i32::from(filament_id) + 1,
+                                i32::from(next_fil) + 1,
+                            );
+                            *flush_by_filament.entry(next_fil).or_insert(0.0) += fv;
+                        }
+                    }
+                    filament_id = next_fil;
+                    extruder_id = next_ext;
+                    pending_filament_comment = true;
+                    prev_was_non_extruding = true;
+                }
+            }
+        } else {
+            if line.contains("WIPE_START") {
+                wiping = true;
+            } else if line.contains("WIPE_END") {
+                wiping = false;
+            }
+        }
+
+        let trimmed = strip_comment(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        let command = upper.split_whitespace().next().unwrap_or("");
+        match command {
+            "G90" => {
+                relative_xyz = false;
+                continue;
+            }
+            "G91" => {
+                relative_xyz = true;
+                continue;
+            }
+            "M82" => {
+                relative_e = false;
+                continue;
+            }
+            "M83" => {
+                relative_e = true;
+                continue;
+            }
+            "M107" => {
+                fan_percent = 0;
+                continue;
+            }
+            "M106" => {
+                // Part cooling fan (no P, P0 Marlin/RepRap, or P1 Bambu Lab) updates preview fan speed.
+                let p = parse_axis(&upper, b'P').map(|v| v.round() as i32);
+                if p.is_none() || p == Some(0) || p == Some(1) {
+                    if let Some(s) = parse_axis(&upper, b'S') {
+                        fan_percent = ((s / 255.0) * 100.0).round().clamp(0.0, 100.0) as u8;
+                    }
+                }
+                continue;
+            }
+            "G4" => {
+                if let Some(seconds) =
+                    parse_axis(&upper, b'S').or_else(|| parse_axis(&upper, b'P').map(|p| p * 0.001))
+                {
+                    pending_dwell_s += seconds.max(0.0);
+                    completed_time_s += synchronize_motion_indexed(
+                        &mut blocks,
+                        &mut block_move_indices,
+                        &mut moves,
+                        &mut prev_state,
+                        &mut pending_dwell_s,
+                    );
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(t_str) = command.strip_prefix('T') {
+            if !t_str.is_empty() && t_str.bytes().all(|b| b.is_ascii_digit()) {
+                if pending_filament_comment {
+                    pending_filament_comment = false;
+                    continue;
+                }
+                if let Ok(t_val) = t_str.parse::<u32>() {
+                    // Ignore Bambu unload sentinel (T255 / T1000).
+                    // Bambu logical filament tool commands are 0-based (T0..T63).
+                    if t_val < 64 {
+                        let next_fil = t_val as u8;
+                        let next_ext = settings.filament_extruder_index(next_fil as usize).min(255) as u8;
+                        if seen_layer && (next_fil != filament_id || next_ext != extruder_id) {
+                            toolchange_count += 1;
+                            if next_ext == extruder_id {
+                                let fv = settings.flush_volume_mm3(
+                                    i32::from(filament_id) + 1,
+                                    i32::from(next_fil) + 1,
+                                );
+                                *flush_by_filament.entry(next_fil).or_insert(0.0) += fv;
+                            }
+                        }
+                        filament_id = next_fil;
+                        extruder_id = next_ext;
+                        prev_was_non_extruding = true;
+                    }
+                }
+                continue;
+            }
+        }
+        if command == "M204" {
+            apply_m204(
+                &upper,
+                &mut print_accel,
+                &mut travel_accel,
+                &mut retract_accel,
+            );
+            continue;
+        }
+        if command == "G28" {
+            x = 0.0;
+            y = 0.0;
+            z = 0.0;
+            prev_state = None;
+            prev_was_non_extruding = true;
+            continue;
+        }
+        if command == "G92" {
+            let mut any_found = false;
+            for (i, (axis, position)) in [(b'X', x), (b'Y', y), (b'Z', z)].into_iter().enumerate() {
+                if let Some(value) = parse_axis(&upper, axis) {
+                    origin[i] = position - value;
+                    any_found = true;
+                }
+            }
+            if let Some(value) = parse_axis(&upper, b'E') {
+                e = value;
+                any_found = true;
+            } else {
+                completed_time_s += synchronize_motion_indexed(
+                    &mut blocks,
+                    &mut block_move_indices,
+                    &mut moves,
+                    &mut prev_state,
+                    &mut pending_dwell_s,
+                );
+            }
+            let has_unknown_axis = upper.split_whitespace().skip(1).any(|word| {
+                let axis = word.as_bytes()[0];
+                axis.is_ascii_uppercase()
+                    && !matches!(axis, b'X' | b'Y' | b'Z' | b'E' | b'F' | b'I' | b'J' | b'P')
+                    && word[1..].parse::<f64>().is_ok()
+            });
+            if !any_found && !has_unknown_axis {
+                origin = [x, y, z, e];
+            }
+            continue;
+        }
+
+        let is_travel = command == "G0";
+        let is_linear = is_travel || command == "G1";
+        let is_arc = is_arc_cmd(&upper);
+        if !is_linear && !is_arc {
+            continue;
+        }
+        if let Some(v) = parse_axis(&upper, b'F') {
+            f_mm_min = v.max(0.0);
+        }
+        let endpoint = |axis, position, offset, relative| {
+            parse_axis(&upper, axis)
+                .map(|value| value + if relative { position } else { offset })
+                .unwrap_or(position)
+        };
+        let nx = endpoint(b'X', x, origin[0], relative_xyz);
+        let ny = endpoint(b'Y', y, origin[1], relative_xyz);
+        let nz = endpoint(b'Z', z, origin[2], relative_xyz);
+        let ne = endpoint(b'E', e, origin[3], relative_xyz || relative_e);
+        let dx = nx - x;
+        let dy = ny - y;
+        let dz = nz - z;
+        let de = ne - e;
+        let xyz = if is_arc {
+            arc_move_length(&upper, x, y, nx, ny, dz)
+        } else {
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        let e_only = xyz < 1e-9 && de.abs() > 1e-9;
+        let distance = if e_only { de.abs() } else { xyz };
+        let from_pt = [x as f32, y as f32, z as f32];
+        let to_pt = [nx as f32, ny as f32, nz as f32];
+
+        let is_wipe_move = wiping || line.contains(";_WIPE");
+        let role = if is_wipe_move {
+            MoveRole::Wipe
+        } else if e_only {
+            if de < 0.0 {
+                MoveRole::Retract
+            } else {
+                MoveRole::Unretract
+            }
+        } else if is_travel || de <= 1e-9 {
+            MoveRole::Travel
+        } else if overhang_active && current_feature == MoveRole::OuterWall {
+            MoveRole::OverhangWall
+        } else {
+            current_feature
+        };
+
+        if de > 0.0 && !wiping && xyz > 1e-9 {
+            filament_mm += de;
+            *filament_mm_by_slot.entry(filament_id).or_insert(0.0) += de;
+            filament_extruder_seen.entry(filament_id).or_insert(extruder_id);
+            if role == MoveRole::PrimeTower {
+                *prime_tower_mm_by_slot.entry(filament_id).or_insert(0.0) += de;
+            }
+        }
+        x = nx;
+        y = ny;
+        z = nz;
+        e = ne;
+        if distance < 1e-9 {
+            continue;
+        }
+        let cruise = f_mm_min / 60.0;
+        if cruise <= 0.0 {
+            continue;
+        }
+
+        // Emit a zero-duration Seam marker at the start of a new wall loop.
+        if seen_layer && prev_was_non_extruding && role.is_wall() {
+            moves.push(ProcessedMove {
+                from: from_pt,
+                to: from_pt,
+                role: MoveRole::Seam,
+                speed_mm_s: 0.0,
+                volumetric_flow_mm3_s: 0.0,
+                layer_index,
+                layer_z: if layer_z > 0.0 { layer_z } else { from_pt[2] },
+                layer_time_s: 0.0,
+                fan_percent,
+                extruder_id,
+                filament_id,
+                line_width_mm,
+                layer_height_mm,
+                e_delta_mm: 0.0,
+                time_s: 0.0,
+            });
+        }
+        prev_was_non_extruding = !role.is_extrusion();
+
+        let inv = 1.0 / distance;
+        let dir = if e_only {
+            [0.0, 0.0, 0.0]
+        } else {
+            [dx * inv, dy * inv, dz * inv]
+        };
+        let accel = if e_only {
+            retract_accel
+        } else if is_travel || parse_axis(&upper, b'E').is_none() {
+            travel_accel
+        } else {
+            print_accel
+        }
+        .max(1.0);
+        let block = build_block(
+            distance,
+            cruise,
+            dir,
+            [dx, dy, de],
+            accel,
+            settings,
+            &mut prev_state,
+        );
+        let move_idx = moves.len();
+        let approx_flow = if role.is_extrusion() && de > 0.0 && distance > 1e-9 {
+            ((de * filament_area) / (distance / cruise)) as f32
+        } else {
+            0.0
+        };
+        moves.push(ProcessedMove {
+            from: from_pt,
+            to: to_pt,
+            role,
+            speed_mm_s: cruise as f32,
+            volumetric_flow_mm3_s: approx_flow,
+            layer_index,
+            layer_z: if layer_z > 0.0 { layer_z } else { to_pt[2] },
+            layer_time_s: 0.0,
+            fan_percent,
+            extruder_id,
+            filament_id,
+            line_width_mm,
+            layer_height_mm,
+            e_delta_mm: de as f32,
+            time_s: 0.0,
+        });
+        blocks.push(block);
+        block_move_indices.push(move_idx);
+        move_count += 1;
+    }
+
+    completed_time_s += synchronize_motion_indexed(
+        &mut blocks,
+        &mut block_move_indices,
+        &mut moves,
+        &mut prev_state,
+        &mut pending_dwell_s,
+    );
+    plan_blocks(&mut blocks);
+    let mut tail_time = 0.0;
+    for (block, &idx) in blocks.iter().zip(&block_move_indices) {
+        let dt = block.time();
+        tail_time += dt;
+        if let Some(m) = moves.get_mut(idx) {
+            m.time_s = dt as f32;
+            if m.role.is_extrusion() && m.e_delta_mm > 0.0 && dt > 1e-9 {
+                m.volumetric_flow_mm3_s =
+                    ((f64::from(m.e_delta_mm) * filament_area) / dt) as f32;
+            }
+        }
+    }
+    let time_s = completed_time_s + tail_time;
+
+    if seen_layer {
+        layer_move_ends.push(moves.len());
+    } else if !moves.is_empty() {
+        layer_zs.push(moves.last().map(|m| m.layer_z).unwrap_or(0.0));
+        layer_move_ends.push(moves.len());
+    }
+
+    // Compute per-layer durations and back-fill into every move of each layer.
+    let mut layer_times_s = vec![0.0_f32; layer_zs.len()];
+    let mut start = 0usize;
+    for (li, &end) in layer_move_ends.iter().enumerate() {
+        let sum: f32 = moves[start..end].iter().map(|m| m.time_s).sum();
+        if let Some(slot) = layer_times_s.get_mut(li) {
+            *slot = sum;
+        }
+        for m in &mut moves[start..end] {
+            m.layer_time_s = sum;
+        }
+        start = end;
+    }
+
+    let filament_cm3 = if filament_area > 0.0 {
+        filament_mm * filament_area * 0.001
+    } else {
+        0.0
+    };
+    let filament_g = filament_cm3 * settings.filament_density_g_cm3;
+
+    // Aggregate per-filament usage.
+    let mut all_filaments: Vec<u8> = filament_mm_by_slot
+        .keys()
+        .chain(flush_by_filament.keys())
+        .copied()
+        .collect();
+    all_filaments.sort_unstable();
+    all_filaments.dedup();
+    if all_filaments.is_empty() && filament_mm > 0.0 {
+        all_filaments.push(0);
+    }
+    let mut filament_usage = Vec::with_capacity(all_filaments.len());
+    let mut total_flush_volume_mm3 = 0.0;
+    let mut total_cost = 0.0;
+    for fid in all_filaments {
+        let len_mm = filament_mm_by_slot.get(&fid).copied().unwrap_or(0.0);
+        let vol_cm3 = if filament_area > 0.0 {
+            len_mm * filament_area * 0.001
+        } else {
+            0.0
+        };
+        let weight_g = vol_cm3 * settings.filament_density_g_cm3;
+        let cost = (weight_g / 1000.0) * settings.filament_cost.max(0.0);
+        let flush_mm3 = flush_by_filament.get(&fid).copied().unwrap_or(0.0);
+        let pt_mm = prime_tower_mm_by_slot.get(&fid).copied().unwrap_or(0.0);
+        let pt_g = if filament_area > 0.0 {
+            pt_mm * filament_area * 0.001 * settings.filament_density_g_cm3
+        } else {
+            0.0
+        };
+        total_flush_volume_mm3 += flush_mm3;
+        total_cost += cost;
+        let ext = filament_extruder_seen
+            .get(&fid)
+            .copied()
+            .unwrap_or_else(|| settings.filament_extruder_index(fid as usize).min(255) as u8);
+        filament_usage.push(FilamentUsage {
+            filament_id: fid,
+            extruder_id: ext,
+            length_mm: len_mm,
+            volume_cm3: vol_cm3,
+            weight_g,
+            cost,
+            flush_volume_mm3: flush_mm3,
+            prime_tower_g: pt_g,
+        });
+    }
+
+    // Aggregate per-extruder (H2C L/R) usage and per-feature time breakdown.
+    let mut ext_map: BTreeMap<u8, (f64, f64, usize)> = BTreeMap::new();
+    let mut feat_map: BTreeMap<usize, (MoveRole, f64)> = BTreeMap::new();
+    for m in &moves {
+        if m.role == MoveRole::Seam {
+            continue;
+        }
+        let e_entry = ext_map.entry(m.extruder_id).or_insert((0.0, 0.0, 0));
+        e_entry.0 += f64::from(m.time_s);
+        if m.role.is_extrusion() && m.e_delta_mm > 0.0 {
+            e_entry.1 += f64::from(m.e_delta_mm);
+        }
+        e_entry.2 += 1;
+
+        let f_entry = feat_map
+            .entry(m.role as usize)
+            .or_insert((m.role, 0.0));
+        f_entry.1 += f64::from(m.time_s);
+    }
+    let extruder_usage: Vec<ExtruderUsage> = ext_map
+        .into_iter()
+        .map(|(eid, (t, f_mm, cnt))| {
+            let g = if filament_area > 0.0 {
+                f_mm * filament_area * 0.001 * settings.filament_density_g_cm3
+            } else {
+                0.0
+            };
+            ExtruderUsage {
+                extruder_id: eid,
+                time_s: t,
+                filament_mm: f_mm,
+                filament_g: g,
+                move_count: cnt,
+            }
+        })
+        .collect();
+    let denom = time_s.max(1e-9);
+    let mut feature_times: Vec<FeatureTime> = feat_map
+        .into_values()
+        .filter(|(_, t)| *t > 0.0)
+        .map(|(role, t)| FeatureTime {
+            role,
+            time_s: t,
+            fraction: (t / denom).clamp(0.0, 1.0) as f32,
+        })
+        .collect();
+    feature_times.sort_by(|a, b| b.time_s.total_cmp(&a.time_s));
+
+    ProcessedToolpath {
+        summary: ProcessorResult {
+            time_s,
+            filament_mm,
+            filament_cm3,
+            filament_g,
+            move_count,
+        },
+        moves,
+        layer_zs,
+        layer_times_s,
+        layer_move_ends,
+        filament_usage,
+        extruder_usage,
+        feature_times,
+        toolchange_count,
+        total_flush_volume_mm3,
+        total_cost,
+    }
+}
+
+fn synchronize_motion_indexed(
+    blocks: &mut Vec<TimeBlock>,
+    indices: &mut Vec<usize>,
+    moves: &mut [ProcessedMove],
+    prev_state: &mut Option<PrevMove>,
+    pending_dwell_s: &mut f64,
+) -> f64 {
+    if blocks.len() < 2 {
+        return 0.0;
+    }
+    plan_blocks(blocks);
+    let mut sum = 0.0;
+    for (block, &idx) in blocks.iter().zip(indices.iter()) {
+        let dt = block.time();
+        sum += dt;
+        if let Some(m) = moves.get_mut(idx) {
+            m.time_s = dt as f32;
+        }
+    }
+    let time = sum + std::mem::take(pending_dwell_s);
+    blocks.clear();
+    indices.clear();
+    *prev_state = None;
+    time
+}
+
+fn synchronize_motion(
+    blocks: &mut Vec<TimeBlock>,
+    prev_state: &mut Option<PrevMove>,
+    pending_dwell_s: &mut f64,
+) -> f64 {
+    // TimeMachine::calculate_time retains both lone blocks and additional time.
+    if blocks.len() < 2 {
+        return 0.0;
+    }
+    plan_blocks(blocks);
+    // G4's additional times all have erNone, so C++ merges them into one sum.
+    let time = blocks.iter().map(TimeBlock::time).sum::<f64>() + std::mem::take(pending_dwell_s);
+    blocks.clear();
+    *prev_state = None;
+    time
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -568,6 +1432,159 @@ fn acceleration_time_from_distance(initial: f64, distance: f64, acceleration: f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_same_moves(actual: &str, expected: &str) {
+        let settings = SliceSettings::default();
+        let actual = process_gcode(actual, &settings);
+        let expected = process_gcode(expected, &settings);
+        assert_eq!(actual.move_count, expected.move_count);
+        assert!(
+            (actual.filament_mm - expected.filament_mm).abs() < 1e-9,
+            "filament: {actual:?} != {expected:?}"
+        );
+        assert!(
+            (actual.time_s - expected.time_s).abs() < 1e-9,
+            "time: {actual:?} != {expected:?}"
+        );
+    }
+
+    #[test]
+    fn relative_modes_preserve_omitted_axes_and_mode_precedence() {
+        assert_same_moves(
+            "G1 X10 Y20 Z1 E1 F600\nG91\nM82\nG1 X5 E2\nG1 Y5\nG90\nG1 X20 E4\nM83\nG90\nG1 X25 E2\nM82\nG1 X30 E7\n",
+            "G1 X10 Y20 Z1 E1 F600\nG1 X15 E3\nG1 Y25\nG1 X20 E4\nG1 X25 E6\nG1 X30 E7\n",
+        );
+    }
+
+    #[test]
+    fn relative_arc_endpoints_and_extrusion_match_absolute_moves() {
+        assert_same_moves(
+            "G1 X10 F600\nG91\nM83\nG3 X-10 Y10 I-10 J0 E1\nG3 X-10 Y-10 I0 J-10 E1\n",
+            "G1 X10 F600\nG3 X0 Y10 I-10 J0 E1\nG3 X-10 Y0 I0 J-10 E2\n",
+        );
+    }
+
+    #[test]
+    fn bare_g92_resets_all_coordinate_origins() {
+        assert_same_moves(
+            "G1 X10 Y20 Z1 E2 F600\nG92\nG1 X5 E1\nG1 Y5 Z2 E2\n",
+            "G1 X10 Y20 Z1 E2 F600\nG4 S0\nG1 X15 E3\nG1 Y25 Z3 E4\n",
+        );
+    }
+
+    #[test]
+    fn g92_e_sets_position_without_resetting_modes_or_xyz() {
+        assert_same_moves(
+            "G1 X10 Y20 E2 F600\nM83\nG92 X0 E0\nG1 X5 E1\nG91\nG92 Y0 E0\nG1 Y5 E2\n",
+            "G1 X10 Y20 E2 F600\nG1 X15 E3\nG1 Y25 E5\n",
+        );
+        assert_same_moves(
+            "G1 X10 E2 F600\nG92 A0 B0\nG1 X15 E3\n",
+            "G1 X10 E2 F600\nG4 S0\nG1 X15 E3\n",
+        );
+    }
+
+    #[test]
+    fn command_tokens_do_not_turn_other_g_codes_into_linear_moves() {
+        for command in ["G10", "G11", "G17", "G100", "G01", "G1.0", "G0X9"] {
+            assert_same_moves(
+                &format!("G1 X10 E1 F600\n{command} X99 E99 F60\nG1 X20 E2\n"),
+                "G1 X10 E1 F600\nG1 X20 E2\n",
+            );
+        }
+        assert_same_moves(" g1\tX10 E1 F600 ; comment\n", "G1 X10 E1 F600\n");
+    }
+
+    #[test]
+    fn dwell_seconds_and_milliseconds_use_s_precedence() {
+        let settings = SliceSettings::default();
+        for (command, seconds) in [
+            ("G4 S2", 2.0),
+            ("G4 P1500", 1.5),
+            ("G4 P9000 S2", 2.0),
+            ("G4 S0 P9000", 0.0),
+            ("G4", 0.0),
+        ] {
+            let segment = "G1 X10 F600\nG1 X20\n";
+            let motion_time = process_gcode(segment, &settings).time_s;
+            let result = process_gcode(&format!("{command}\n{segment}"), &settings);
+            assert!(
+                (result.time_s - motion_time - seconds).abs() < 1e-9,
+                "{command}: {result:?}"
+            );
+            assert_eq!(result.move_count, 2);
+        }
+    }
+
+    #[test]
+    fn terminal_dwell_remains_buffered_without_two_pending_moves() {
+        let settings = SliceSettings::default();
+        for gcode in ["G4 S2\n", "G4 S2\nG4 S3\n"] {
+            assert_eq!(process_gcode(gcode, &settings).time_s, 0.0);
+        }
+        let segment = "G1 X10 F6000\nG1 X20\n";
+        let motion_time = process_gcode(segment, &settings).time_s;
+        let result = process_gcode(&format!("{segment}G4 S2\nG4 S3\n"), &settings);
+        assert!((result.time_s - motion_time - 2.0).abs() < 1e-9);
+
+        // Lone-motion timing predates this patch; only check that it cannot drain dwell.
+        let lone = "G1 X10 F6000\n";
+        assert_same_moves(&format!("{lone}G4 S2\n"), lone);
+    }
+
+    #[test]
+    fn buffered_dwell_drains_once_after_subsequent_motion() {
+        let settings = SliceSettings::default();
+        let segment = "G1 X10 F6000\nG1 X20\n";
+        let motion_time = process_gcode(segment, &settings).time_s;
+        for barrier in ["", "G4 S0\n", "G92 X20\n"] {
+            let result = process_gcode(&format!("G4 S2\nG4 S3\n{segment}{barrier}"), &settings);
+            assert!((result.time_s - motion_time - 5.0).abs() < 1e-9);
+        }
+        let result = process_gcode(
+            &format!("{segment}G4 S2\nG4 S3\nG1 X30\nG1 X40\nG4 S4\n"),
+            &settings,
+        );
+        assert!((result.time_s - 2.0 * motion_time - 9.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dwell_and_xyz_g92_synchronize_queued_motion() {
+        let settings = SliceSettings::default();
+        let segment = "G1 X10 F6000\nG1 X20\n";
+        let expected = 2.0 * process_gcode(segment, &settings).time_s;
+        for barrier in ["G4 S0", "G4 P0", "G92 X20"] {
+            let result = process_gcode(&format!("{segment}{barrier}\nG1 X30\nG1 X40\n"), &settings);
+            assert!(
+                (result.time_s - expected).abs() < 1e-9,
+                "{barrier}: {result:?}, expected {expected}"
+            );
+            assert_eq!(result.move_count, 4);
+        }
+        let result = process_gcode(&format!("{segment}G4 S2\nG1 X30\nG1 X40\n"), &settings);
+        assert!((result.time_s - expected - 2.0).abs() < 1e-9);
+        assert_same_moves(
+            &format!("{segment}G4\nG92 E0\nG1 X30\nG1 X40\n"),
+            &format!("{segment}G1 X30\nG1 X40\n"),
+        );
+    }
+
+    #[test]
+    fn synchronization_retains_a_single_pending_block_like_cpp() {
+        let settings = SliceSettings::default();
+        let uninterrupted = process_gcode("G1 X10 F6000\nG1 X20\n", &settings);
+        let paused = process_gcode("G1 X10 F6000\nG4 S2\nG1 X20\n", &settings);
+        assert!((paused.time_s - uninterrupted.time_s - 2.0).abs() < 1e-9);
+        assert_eq!(paused.move_count, 2);
+    }
+
+    #[test]
+    fn g92_e_preserves_the_origin_from_a_bare_g92() {
+        assert_same_moves(
+            "G1 X10 E2 F600\nG92\nG92 E0\nG1 X5 E1\n",
+            "G1 X10 E2 F600\nG4 S0\nG1 X15 E5\n",
+        );
+    }
 
     #[test]
     fn time_dhms_matches_cpp_layout() {

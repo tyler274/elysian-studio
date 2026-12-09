@@ -53,7 +53,8 @@ fn cube_matches_cpp_bambu_studio() {
         );
     });
 
-    let dir = std::env::temp_dir().join("elysian-studio-oracle");
+    let run = common::OracleRunDir::new("cube");
+    let dir = run.path();
     let cpp_dir = dir.join("cpp_out");
     let cpp_data = dir.join("cpp_data");
     let flat_dir = dir.join("flat");
@@ -129,12 +130,52 @@ fn cube_matches_cpp_bambu_studio() {
         "C++ skirt_loops: {cpp_cfg:?}"
     );
 
-    assert_matches_cpp(&ours, &cpp);
-    assert!(
-        ours.features.contains("Brim"),
-        "rewrite missing Brim under BBL 0.20: {:?}",
-        ours.features
+    eprintln!(
+        "[golden_cube] RS: layers={} time={:?}s weight={:?}g wipes={} m204={} tc={} | CPP: layers={:?} time={:?}s weight={:?}g wipes={} m204={}",
+        ours.layer_changes,
+        ours.estimated_seconds,
+        ours.filament_g,
+        ours.wipe_count,
+        ours.m204_count,
+        ours.toolchange_commands,
+        cpp.total_layer_number,
+        cpp.estimated_seconds,
+        cpp.filament_g,
+        cpp.wipe_count,
+        cpp.m204_count,
     );
+
+    assert_matches_cpp(&ours, &cpp);
+    assert_eq!(
+        ours.unexpanded_placeholders, 0,
+        "executable G-code must not contain unexpanded placeholders"
+    );
+    assert!(
+        !ours.features.contains("Brim") && !cpp.features.contains("Brim"),
+        "stable 20mm PLA cube should omit AutoBrim like C++ Bambu Studio: ours={:?} cpp={:?}",
+        ours.features,
+        cpp.features
+    );
+    assert!(
+        ours.wipe_count <= 400,
+        "20mm cube wipes should stay near C++ ({}), got {}",
+        cpp.wipe_count,
+        ours.wipe_count
+    );
+    if let (Some(rs_g), Some(cpp_g)) = (ours.filament_g, cpp.filament_g) {
+        let ratio = rs_g / cpp_g.max(1e-6);
+        assert!(
+            (0.75..=1.25).contains(&ratio),
+            "20mm cube weight diverged: rust={rs_g:.2}g cpp={cpp_g:.2}g (ratio={ratio:.2})"
+        );
+    }
+    if let (Some(rs_s), Some(cpp_s)) = (ours.estimated_seconds, cpp.estimated_seconds) {
+        let ratio = rs_s / cpp_s.max(1.0);
+        assert!(
+            ratio <= 1.65,
+            "20mm cube print time diverged: rust={rs_s:.0}s cpp={cpp_s:.0}s (ratio={ratio:.2})"
+        );
+    }
 }
 
 fn run_cpp_slice(
@@ -185,7 +226,7 @@ fn run_cpp_slice(
 
     let gcode_path = find_gcode(outdir).ok_or_else(|| {
         format!(
-            "{} succeeded but no .gcode under {}. {captured}",
+            "{} succeeded but missing plate_1.gcode under {}. {captured}",
             bin.display(),
             outdir.display()
         )

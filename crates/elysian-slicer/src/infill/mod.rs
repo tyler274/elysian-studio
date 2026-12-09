@@ -28,12 +28,25 @@ pub fn generate(
     let n = settings.sparse_fill_multiline();
     let spacing = settings.infill_spacing_for(layer_index == 0) * f64::from(n);
     let paths = match settings.infill_pattern {
-        InfillPattern::Rectilinear => {
-            rectilinear(region, spacing, layer_index, settings.infill_direction_deg)
-        }
+        InfillPattern::Rectilinear => connect_zigzag_scanlines(
+            rectilinear(region, spacing, layer_index, settings.infill_direction_deg),
+            region,
+            spacing,
+        ),
         InfillPattern::Grid => {
-            let mut lines = rectilinear(region, spacing, 0, settings.infill_direction_deg);
-            lines.extend(vertical(region, spacing, 1, settings.infill_direction_deg));
+            // C++ `FillGrid`: two orthogonal passes on every layer each use `2 * spacing`
+            // so their combined line density equals `settings.infill_density`.
+            let grid_spacing = spacing * 2.0;
+            let mut lines = connect_zigzag_scanlines(
+                rectilinear(region, grid_spacing, 0, settings.infill_direction_deg),
+                region,
+                grid_spacing,
+            );
+            lines.extend(connect_zigzag_scanlines(
+                vertical(region, grid_spacing, 1, settings.infill_direction_deg),
+                region,
+                grid_spacing,
+            ));
             lines
         }
         InfillPattern::Concentric => concentric(
@@ -524,6 +537,79 @@ fn scanlines(
     lines
 }
 
+/// Connect consecutive zig-zag scanlines into continuous polylines (C++
+/// `FillRectilinear` / `FillBase::connect_infill`) whenever the short turn
+/// stays inside the fill polygon, eliminating needless travel/retract cycles.
+fn connect_zigzag_scanlines(
+    lines: Vec<Polyline>,
+    polygons: &[Polygon],
+    spacing_mm: f64,
+) -> Vec<Polyline> {
+    if lines.len() < 2 {
+        return lines;
+    }
+    let max_conn_mm = (spacing_mm * 2.5).max(0.5);
+    let mut out: Vec<Polyline> = Vec::with_capacity(lines.len());
+    for seg in lines {
+        if seg.len() < 2 {
+            continue;
+        }
+        let can_connect = out.last().is_some_and(|prev| {
+            if prev.len() < 2 {
+                return false;
+            }
+            let p_prev = prev[prev.len() - 2];
+            let p_end = prev[prev.len() - 1];
+            let c_start = seg[0];
+            let c_next = seg[1];
+            let dist = p_end.distance_mm(c_start);
+            if dist > max_conn_mm || dist < 1e-6 {
+                return false;
+            }
+            connector_inside_region(p_prev, p_end, c_start, c_next, polygons)
+        });
+        if can_connect {
+            let prev = out.last_mut().unwrap();
+            prev.extend(seg);
+        } else {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn connector_inside_region(
+    p_prev: Point,
+    p_end: Point,
+    c_start: Point,
+    c_next: Point,
+    polygons: &[Polygon],
+) -> bool {
+    // Shift sample points slightly inward toward the scanline interior so a
+    // connector running flush along a convex polygon edge counts as inside,
+    // while a connector jumping across a hole or concave notch is rejected.
+    let (px0, py0) = p_prev.to_mm();
+    let (px1, py1) = p_end.to_mm();
+    let (cx0, cy0) = c_start.to_mm();
+    let (cx1, cy1) = c_next.to_mm();
+    let in_x = ((px0 - px1) + (cx1 - cx0)) * 0.5;
+    let in_y = ((py0 - py1) + (cy1 - cy0)) * 0.5;
+    let in_len = in_x.hypot(in_y);
+    let (nudge_x, nudge_y) = if in_len > 1e-6 {
+        (in_x / in_len * 0.05, in_y / in_len * 0.05)
+    } else {
+        (0.0, 0.0)
+    };
+    for t in [0.25, 0.5, 0.75] {
+        let sx = px1 + (cx0 - px1) * t + nudge_x;
+        let sy = py1 + (cy0 - py1) * t + nudge_y;
+        if !crate::clip::point_in_polygons(Point::from_mm(sx, sy), polygons) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Rotate the region by `-angle`, fill, then rotate paths back (`FillGyroid` / `Fill3DHoneycomb`).
 fn fill_at_angle(
     region: &[Polygon],
@@ -870,24 +956,23 @@ mod tests {
     fn mean_abs_dir(paths: &[Polyline]) -> (f64, f64) {
         let mut ax = 0.0;
         let mut ay = 0.0;
-        let mut n = 0.0;
+        let mut total_len = 0.0;
         for path in paths {
-            if path.len() < 2 {
-                continue;
+            for w in path.windows(2) {
+                let (x0, y0) = w[0].to_mm();
+                let (x1, y1) = w[1].to_mm();
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len < 1e-6 {
+                    continue;
+                }
+                ax += dx.abs();
+                ay += dy.abs();
+                total_len += len;
             }
-            let (x0, y0) = path[0].to_mm();
-            let (x1, y1) = path[path.len() - 1].to_mm();
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len < 1.0 {
-                continue;
-            }
-            ax += dx.abs() / len;
-            ay += dy.abs() / len;
-            n += 1.0;
         }
-        (ax / n, ay / n)
+        (ax / total_len, ay / total_len)
     }
 
     #[test]
