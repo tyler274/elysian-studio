@@ -96,7 +96,8 @@ fn calibration_block_matches_cpp_bambu_studio() {
         .clone()
         .expect("embedded project_settings.config");
     let ours_gcode = rust_slice_plate(&model, &settings, 0).expect("rust slice");
-    let dir = std::env::temp_dir().join("elysian-studio-oracle-calibration");
+    let run = common::OracleRunDir::new("calibration");
+    let dir = run.path();
     let cpp_dir = dir.join("cpp_out");
     let cpp_data = dir.join("cpp_data");
     let _ = std::fs::create_dir_all(&cpp_dir);

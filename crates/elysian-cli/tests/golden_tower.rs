@@ -121,7 +121,8 @@ fn tower_matches_cpp_bambu_studio() {
         .expect("embedded project_settings.config");
 
     let ours_gcode = rust_slice_plate(&model, &settings, 0).expect("rust slice");
-    let dir = std::env::temp_dir().join("elysian-studio-oracle-tower");
+    let run = common::OracleRunDir::new("tower");
+    let dir = run.path();
     let cpp_dir = dir.join("cpp_out");
     let cpp_data = dir.join("cpp_data");
     let _ = std::fs::create_dir_all(&cpp_dir);
@@ -174,6 +175,27 @@ fn tower_matches_cpp_bambu_studio() {
         "C++ enable_prime_tower: {cpp_cfg:?}"
     );
 
+    eprintln!(
+        "[golden_tower] RS: layers={} time={:?}s weight={:?}g wipes={} m204={} tc={} m620={} m621={} unexp={} | CPP: layers={:?} time={:?}s weight={:?}g wipes={} m204={} tc={} m620={} m621={}",
+        ours.layer_changes,
+        ours.estimated_seconds,
+        ours.filament_g,
+        ours.wipe_count,
+        ours.m204_count,
+        ours.toolchange_commands,
+        ours.m620_count,
+        ours.m621_count,
+        ours.unexpanded_placeholders,
+        cpp.total_layer_number,
+        cpp.estimated_seconds,
+        cpp.filament_g,
+        cpp.wipe_count,
+        cpp.m204_count,
+        cpp.toolchange_commands,
+        cpp.m620_count,
+        cpp.m621_count,
+    );
+
     let cpp_layers = cpp
         .total_layer_number
         .map(|n| n as usize)
@@ -182,4 +204,31 @@ fn tower_matches_cpp_bambu_studio() {
     // CHANGE_LAYER comments vs the rewrite's object-only stack.
     let layer_slop = (cpp_layers / 10).max(15);
     assert_matches_cpp_with(&ours, &cpp, TOWER_OBJECT_ROLES, layer_slop, 0.8);
+    assert_eq!(
+        ours.unexpanded_placeholders, 0,
+        "Tower executable G-code must not contain literal [initial_extruder] or [next_extruder]"
+    );
+    assert!(
+        ours.toolchange_commands >= 50,
+        "8-color Tower must emit real AMS toolchanges (C++={}), got {}",
+        cpp.toolchange_commands,
+        ours.toolchange_commands
+    );
+    assert!(
+        ours.m620_count >= 50 && ours.m621_count >= 50,
+        "8-color Tower must expand P1P change_filament_gcode (M620/M621): m620={} m621={}",
+        ours.m620_count,
+        ours.m621_count
+    );
+    let exec = ours_gcode
+        .split("; EXECUTABLE_BLOCK_START")
+        .nth(1)
+        .unwrap_or(&ours_gcode);
+    let distinct_tools: usize = (0..8)
+        .filter(|t| exec.contains(&format!("\nT{t}\n")) || exec.contains(&format!("\nT{t} ")))
+        .count();
+    assert!(
+        distinct_tools >= 5,
+        "8-color Tower should switch across multiple T0..T7 tools, got {distinct_tools}"
+    );
 }

@@ -38,9 +38,14 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
     if settings.prime_tower_enable_framework {
         spacing *= 2.0;
     }
-    // Flush-volume matrix densifies the hatch (C++ wipe-volume matrix).
-    let purge = (settings.max_flush_volume_mm3() / 800.0).max(1.0).sqrt();
-    spacing = (spacing / purge).max(line);
+    // Flush-volume matrix and `filament_prime_volume` (mm³) densify the hatch.
+    let flush_scale = (settings.max_flush_volume_mm3() / 800.0).max(1.0).sqrt();
+    let prime_scale = if settings.filament_prime_volume > 1e-6 {
+        (settings.filament_prime_volume / 45.0).clamp(0.5, 4.0).sqrt()
+    } else {
+        1.0
+    };
+    spacing = (spacing / (flush_scale * prime_scale)).max(line);
     let clip = settings.nozzle_diameter_mm * LOOP_CLIPPING_OVER_NOZZLE;
     let brim_w = settings.prime_tower_brim_width_mm.max(0.0);
     let brim_loops = if brim_w > 1e-9 {

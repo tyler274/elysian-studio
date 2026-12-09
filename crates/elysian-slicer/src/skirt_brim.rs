@@ -26,6 +26,7 @@ pub fn concentric_loops(
     out
 }
 
+#[allow(dead_code)]
 pub fn brim(contours: &[Polygon], settings: &SliceSettings) -> Vec<Polyline> {
     if !settings.has_outer_brim() {
         return Vec::new();
@@ -33,6 +34,107 @@ pub fn brim(contours: &[Polygon], settings: &SliceSettings) -> Vec<Polyline> {
     let w = settings.line_width_for(elysian_config::FlowRole::ExternalPerimeter, true);
     let loops = (settings.brim_width_mm / w).round().max(1.0) as u32;
     concentric_loops(contours, settings.brim_object_gap_mm.max(0.0), loops, w)
+}
+
+/// C++ `Brim.cpp` `configBrimWidthByVolumeGroups`: evaluate whether an object
+/// needs an automatic brim based on its first-layer footprint second moment,
+/// height, and print speed. Stable parts (e.g. a 20 mm PLA cube or flat chassis)
+/// return `0.0` (no brim), while tall/narrow parts get an automatic brim width.
+pub fn auto_brim_width_mm(
+    contours: &[Polygon],
+    object_height_mm: f64,
+    settings: &SliceSettings,
+) -> f64 {
+    if contours.is_empty() || !object_height_mm.is_finite() || object_height_mm <= 0.0 {
+        return 0.0;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut total_area = 0.0_f64;
+    for poly in contours {
+        if poly.len() < 3 {
+            continue;
+        }
+        let mut area2 = 0.0_f64;
+        for i in 0..poly.len() {
+            let (x0, y0) = poly[i].to_mm();
+            let (x1, y1) = poly[(i + 1) % poly.len()].to_mm();
+            min_x = min_x.min(x0);
+            max_x = max_x.max(x0);
+            min_y = min_y.min(y0);
+            max_y = max_y.max(y0);
+            area2 += x0 * y1 - x1 * y0;
+        }
+        total_area += area2 * 0.5;
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return 0.0;
+    }
+    let bbox_x = (max_x - min_x).max(0.0);
+    let bbox_y = (max_y - min_y).max(0.0);
+    if bbox_x <= 1e-6 || bbox_y <= 1e-6 {
+        return 0.0;
+    }
+    let area = total_area.abs().max(1e-3);
+    // Approximate second moments about centroidal axes scaled by actual fill fraction
+    // relative to the bounding box (exact for rectangles, conservative for shells/holes).
+    let fill_ratio = (area / (bbox_x * bbox_y)).clamp(0.05, 1.0);
+    let i_xx = (bbox_x * bbox_y.powi(3) / 12.0) * fill_ratio;
+    let i_yy = (bbox_y * bbox_x.powi(3) / 12.0) * fill_ratio;
+    let thermal_len = bbox_x.hypot(bbox_y);
+
+    let max_speed = settings
+        .print_speed_mm_s
+        .max(settings.inner_wall_speed_mm_s)
+        .max(settings.infill_speed_mm_s)
+        .clamp(30.0, 500.0);
+    // Adhesion multiplier: high-warp engineering filaments need more brim.
+    let adhesion = match settings.filament_type.to_ascii_uppercase().as_str() {
+        "ABS" | "ASA" | "PC" | "PA" | "PA-CF" | "PA6-CF" => 1.5,
+        _ => 1.0,
+    };
+
+    let height = object_height_mm;
+    let height_to_area = (height / i_xx * bbox_y).max(height / i_yy * bbox_x) * height / 1920.0;
+    let mut width = (adhesion * (height_to_area * max_speed)).min(18.0).min(1.5 * thermal_len);
+    // C++ Brim.cpp:800: small brims (< 5 mm and < 1.5 * diagonal) are omitted.
+    if width < 5.0 && width < 1.5 * thermal_len {
+        width = 0.0;
+    }
+    if width > 18.0 {
+        width = 18.0;
+    }
+    width
+}
+
+/// Generate outer brim for a sliced object, respecting `BrimType::AutoBrim`
+/// stability heuristics (`Brim.cpp`) vs explicit `OuterOnly` / `OuterAndInner`.
+pub fn brim_for_object(
+    contours: &[Polygon],
+    object_height_mm: f64,
+    settings: &SliceSettings,
+) -> (Vec<Polyline>, f64) {
+    if !settings.has_outer_brim() {
+        return (Vec::new(), 0.0);
+    }
+    let width_mm = match settings.brim_type {
+        elysian_config::BrimType::AutoBrim => {
+            auto_brim_width_mm(contours, object_height_mm, settings)
+        }
+        elysian_config::BrimType::OuterOnly
+        | elysian_config::BrimType::OuterAndInner
+        | elysian_config::BrimType::BrimEars => settings.brim_width_mm,
+        elysian_config::BrimType::NoBrim | elysian_config::BrimType::InnerOnly => 0.0,
+    };
+    if width_mm <= 1e-6 {
+        return (Vec::new(), 0.0);
+    }
+    let w = settings.line_width_for(elysian_config::FlowRole::ExternalPerimeter, true);
+    let loops = (width_mm / w).round().max(1.0) as u32;
+    let paths = concentric_loops(contours, settings.brim_object_gap_mm.max(0.0), loops, w);
+    (paths, width_mm)
 }
 
 pub fn skirt(footprint: &[Polygon], settings: &SliceSettings) -> Vec<Polyline> {

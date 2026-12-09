@@ -135,7 +135,8 @@ fn slice_plate_against_cpp(plate: u32, roles: &[&str], z_slop_mm: f64) {
         .clone()
         .expect("embedded project_settings.config");
     let ours_gcode = rust_slice_plate(&model, &settings, (plate - 1) as usize).expect("rust slice");
-    let dir = std::env::temp_dir().join(format!("elysian-studio-oracle-eous-{plate}"));
+    let run = common::OracleRunDir::new(&format!("eous-{plate}"));
+    let dir = run.path();
     let cpp_dir = dir.join("cpp_out");
     let cpp_data = dir.join("cpp_data");
     let _ = std::fs::create_dir_all(&cpp_dir);
@@ -156,10 +157,52 @@ fn slice_plate_against_cpp(plate: u32, roles: &[&str], z_slop_mm: f64) {
         Some("0.2"),
         "C++ layer_height: {cpp_cfg:?}"
     );
+    eprintln!(
+        "[golden_eous plate {plate}] RS: layers={} time={:?}s weight={:?}g wipes={} m204={} features={:?} | CPP: layers={:?} time={:?}s weight={:?}g wipes={} m204={} features={:?}",
+        ours.layer_changes,
+        ours.estimated_seconds,
+        ours.filament_g,
+        ours.wipe_count,
+        ours.m204_count,
+        ours.features,
+        cpp.total_layer_number,
+        cpp.estimated_seconds,
+        cpp.filament_g,
+        cpp.wipe_count,
+        cpp.m204_count,
+        cpp.features,
+    );
     let cpp_layers = cpp
         .total_layer_number
         .map(|n| n as usize)
         .unwrap_or(cpp.layer_changes);
     let layer_slop = (cpp_layers / 10).max(15);
     assert_matches_cpp_with(&ours, &cpp, roles, layer_slop, z_slop_mm);
+    assert_eq!(
+        ours.unexpanded_placeholders, 0,
+        "executable G-code must not contain unexpanded placeholders"
+    );
+    if plate == 2 {
+        assert!(
+            !ours.features.contains("Brim"),
+            "Eous P2 flat chassis should omit AutoBrim like C++ Bambu Studio"
+        );
+        assert!(
+            !ours.features.contains("Support"),
+            "Eous P2 has per-object enable_support=0"
+        );
+        if let (Some(rs_g), Some(cpp_g)) = (ours.filament_g, cpp.filament_g) {
+            let ratio = rs_g / cpp_g.max(1e-6);
+            assert!(
+                (0.80..=1.25).contains(&ratio),
+                "Eous P2 100%-infill per-object override weight diverged: rust={rs_g:.2}g cpp={cpp_g:.2}g (ratio={ratio:.2})"
+            );
+        }
+        assert!(
+            ours.wipe_count <= 600,
+            "Eous P2 wipes should drop dramatically toward C++ ({}), got {}",
+            cpp.wipe_count,
+            ours.wipe_count
+        );
+    }
 }

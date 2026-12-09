@@ -36,7 +36,7 @@ pub struct LayerSpec {
 }
 
 impl LayerSpec {
-    fn from_range(index: usize, bottom_z_mm: f64, print_z_mm: f64) -> Self {
+    pub fn from_range(index: usize, bottom_z_mm: f64, print_z_mm: f64) -> Self {
         let height_mm = print_z_mm - bottom_z_mm;
         Self {
             index,
@@ -46,6 +46,225 @@ impl LayerSpec {
             height_mm,
         }
     }
+}
+
+/// One control point on a variable/adaptive layer-height profile (object-relative Z).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerHeightKnot {
+    pub z_mm: f64,
+    pub height_mm: f64,
+}
+
+/// Piecewise-linear variable layer height profile (`LayerHeightSpline` equivalent).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LayerHeightProfile {
+    pub knots: Vec<LayerHeightKnot>,
+}
+
+impl LayerHeightProfile {
+    pub fn uniform(height_mm: f64) -> Self {
+        Self {
+            knots: vec![LayerHeightKnot {
+                z_mm: 0.0,
+                height_mm,
+            }],
+        }
+    }
+
+    pub fn from_knots(mut knots: Vec<LayerHeightKnot>) -> Self {
+        knots.sort_by(|a, b| a.z_mm.total_cmp(&b.z_mm));
+        Self { knots }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.knots.is_empty()
+    }
+
+    /// Sample layer height at object-relative `z_mm`, clamped to `[min_h, max_h]`.
+    pub fn height_at(&self, z_mm: f64, min_h: f64, max_h: f64, fallback: f64) -> f64 {
+        let lo = min_h.max(0.01);
+        let hi = max_h.max(lo);
+        if self.knots.is_empty() {
+            return fallback.clamp(lo, hi);
+        }
+        if self.knots.len() == 1 || z_mm <= self.knots[0].z_mm {
+            return self.knots[0].height_mm.clamp(lo, hi);
+        }
+        let last = self.knots.last().expect("non-empty");
+        if z_mm >= last.z_mm {
+            return last.height_mm.clamp(lo, hi);
+        }
+        let idx = self.knots.partition_point(|k| k.z_mm < z_mm);
+        let a = self.knots[idx.saturating_sub(1)];
+        let b = self.knots[idx.min(self.knots.len() - 1)];
+        let span = b.z_mm - a.z_mm;
+        let h = if span <= 1e-9 {
+            a.height_mm
+        } else {
+            let t = ((z_mm - a.z_mm) / span).clamp(0.0, 1.0);
+            a.height_mm + (b.height_mm - a.height_mm) * t
+        };
+        h.clamp(lo, hi)
+    }
+
+    /// Compute a curvature/slope-driven adaptive layer height profile for `mesh`.
+    ///
+    /// - `quality_speed`: `0.0` = finest detail (biased toward `min_layer_height_mm`),
+    ///   `1.0` = fastest (biased toward `max_layer_height_mm`), `0.5` = balanced.
+    /// - `smooth_radius_mm`: Gaussian smoothing radius across adjacent Z samples.
+    pub fn adaptive_for_mesh(
+        mesh: &TriangleMesh,
+        settings: &SliceSettings,
+        quality_speed: f64,
+        smooth_radius_mm: f64,
+    ) -> Self {
+        let Some(aabb) = mesh.aabb() else {
+            return Self::uniform(settings.layer_height_mm);
+        };
+        let height = f64::from(aabb.max.z - aabb.min.z);
+        if height <= EPSILON || mesh.indices.is_empty() {
+            return Self::uniform(settings.layer_height_mm);
+        }
+        let min_h = settings.min_layer_height_mm.max(0.04);
+        let max_h = settings.max_layer_height_mm.max(min_h);
+        let q = quality_speed.clamp(0.0, 1.0);
+        // Step-over error tolerance scales with quality_speed (0.04 mm .. 0.30 mm).
+        let delta_err = 0.04 + q * 0.26;
+        let bin_mm = min_h.max(0.1);
+        let n_bins = ((height / bin_mm).ceil() as usize).clamp(2, 2000);
+        let step_z = height / n_bins as f64;
+        let z0 = f64::from(aabb.min.z);
+
+        // Track sharpest non-flat surface slope per Z bin (`|n.z|` in `(0.02, 0.995)`).
+        let mut raw_heights = vec![max_h; n_bins];
+        for tri in &mesh.indices {
+            let [a, b, c] = mesh.triangle(*tri);
+            let n = (b - a).cross(c - a);
+            let len = n.length();
+            if len <= 1e-7 {
+                continue;
+            }
+            let nz = f64::from((n.z / len).abs());
+            // Pure vertical walls (nz ~ 0) or pure flat horizontal planes (nz ~ 1)
+            // don't suffer stair-stepping; sloped faces need finer layers.
+            if nz <= 0.02 || nz >= 0.995 {
+                continue;
+            }
+            // Horizontal stair-step width is `h * nz / sqrt(1 - nz^2) = h / tan_slope`.
+            // Bound stair-step <= delta_err => h <= delta_err * tan_slope.
+            let tan_slope = (1.0 - nz * nz).sqrt() / nz;
+            let target_h = (delta_err * tan_slope).clamp(min_h, max_h);
+            let t_min = (f64::from(a.z.min(b.z).min(c.z)) - z0).max(0.0);
+            let t_max = (f64::from(a.z.max(b.z).max(c.z)) - z0).min(height);
+            let b0 = ((t_min / step_z).floor() as usize).min(n_bins - 1);
+            let b1 = ((t_max / step_z).ceil() as usize).min(n_bins - 1);
+            for slot in &mut raw_heights[b0..=b1] {
+                if target_h < *slot {
+                    *slot = target_h;
+                }
+            }
+        }
+
+        // Smooth with Gaussian kernel of radius `smooth_radius_mm`.
+        let radius_bins = if smooth_radius_mm > 0.0 {
+            (smooth_radius_mm / step_z).ceil() as usize
+        } else {
+            0
+        };
+        let smoothed = if radius_bins > 0 {
+            let sigma = (smooth_radius_mm / step_z).max(0.5);
+            let two_s2 = 2.0 * sigma * sigma;
+            (0..n_bins)
+                .map(|i| {
+                    let lo = i.saturating_sub(radius_bins);
+                    let hi = (i + radius_bins).min(n_bins - 1);
+                    let mut sum = 0.0;
+                    let mut wsum = 0.0;
+                    for j in lo..=hi {
+                        let d = (j as f64) - (i as f64);
+                        let w = (-(d * d) / two_s2).exp();
+                        sum += raw_heights[j] * w;
+                        wsum += w;
+                    }
+                    (sum / wsum.max(1e-9)).clamp(min_h, max_h)
+                })
+                .collect()
+        } else {
+            raw_heights
+        };
+
+        let knots = smoothed
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| LayerHeightKnot {
+                z_mm: (i as f64 + 0.5) * step_z,
+                height_mm: h,
+            })
+            .collect();
+        Self { knots }
+    }
+}
+
+/// Generate variable-height object layers using a [`LayerHeightProfile`].
+pub fn generate_object_layers_with_profile(
+    object_height_mm: f64,
+    settings: &SliceSettings,
+    profile: &LayerHeightProfile,
+) -> Vec<LayerSpec> {
+    if profile.is_empty() {
+        return generate_object_layers(object_height_mm, settings);
+    }
+    if object_height_mm <= EPSILON {
+        return Vec::new();
+    }
+    let h0 = settings.first_object_layer_height_mm();
+    let min_h = settings.min_layer_height_mm.max(0.01);
+    let max_h = settings.max_layer_height_mm.max(min_h);
+    let fallback = settings.layer_height_mm.clamp(min_h, max_h);
+
+    let mut out = Vec::new();
+    let mut print_z = h0;
+    out.push(LayerSpec::from_range(0, 0.0, print_z));
+
+    let mut slice_z = print_z + 0.5 * min_h;
+    while slice_z < object_height_mm {
+        let lo = print_z;
+        let height = profile.height_at(lo + 0.5 * min_h, min_h, max_h, fallback);
+        slice_z = lo + 0.5 * height;
+        if slice_z + EPSILON >= object_height_mm {
+            break;
+        }
+        print_z += height;
+        out.push(LayerSpec::from_range(out.len(), lo, print_z));
+        slice_z = print_z + 0.5 * min_h;
+    }
+
+    if settings.precise_z_height {
+        align_last_layers_to_object_height(&mut out, object_height_mm, settings);
+    }
+    out
+}
+
+pub fn layer_plan_with_profile(
+    mesh: &TriangleMesh,
+    settings: &SliceSettings,
+    profile: &LayerHeightProfile,
+) -> Result<Vec<LayerSpec>, SlicerError> {
+    let aabb = mesh.aabb().ok_or(SlicerError::EmptyBounds)?;
+    if mesh.indices.is_empty() {
+        return Err(SlicerError::EmptyMesh);
+    }
+    let height = (aabb.max.z - aabb.min.z) as f64;
+    let mut plan = generate_object_layers_with_profile(height, settings, profile);
+    let z0 = aabb.min.z as f64;
+    if z0.abs() > EPSILON {
+        for spec in &mut plan {
+            spec.bottom_z_mm += z0;
+            spec.slice_z_mm += z0;
+            spec.print_z_mm += z0;
+        }
+    }
+    Ok(plan)
 }
 
 /// Bottom/top pairs from `generate_object_layers`, plus derived slice_z / height.

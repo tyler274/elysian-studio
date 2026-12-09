@@ -31,7 +31,7 @@ impl Writer<'_> {
             header_num(self.settings.filament_diameter_mm)
         )?;
         writeln!(self.out, "; max_z_height: {max_z:.2}")?;
-        writeln!(self.out, "; filament: 1")?;
+        writeln!(self.out, ";_GP_FILAMENT_IDS_PLACEHOLDER")?;
         writeln!(self.out, "; support_material_on_wipe_tower: 0")?;
         writeln!(self.out, "; HEADER_BLOCK_END")?;
         writeln!(self.out)?;
@@ -93,6 +93,24 @@ impl Writer<'_> {
             writeln!(self.out, "M82 ; use absolute distances for extrusion")?;
             writeln!(self.out, "G92 E0")?;
             writeln!(self.out, "M981 S1 P20000 ;open spaghetti detector")?;
+        }
+        if self.settings.enable_pressure_advance && self.settings.pressure_advance > 0.0 {
+            match self.settings.gcode_flavor {
+                elysian_config::GCodeFlavor::Klipper => {
+                    writeln!(
+                        self.out,
+                        "SET_PRESSURE_ADVANCE ADVANCE={:.4}",
+                        self.settings.pressure_advance
+                    )?;
+                }
+                _ => {
+                    writeln!(
+                        self.out,
+                        "M900 K{:.4} L1000 M10",
+                        self.settings.pressure_advance
+                    )?;
+                }
+            }
         }
         if self.settings.support_air_filtration && self.settings.activate_air_filtration {
             self.out.push_str(&set_exhaust_fan_gcode(

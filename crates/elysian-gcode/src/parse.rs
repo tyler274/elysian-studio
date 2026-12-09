@@ -29,6 +29,12 @@ pub struct GcodeReport {
     pub features: BTreeSet<String>,
     pub estimated_seconds: Option<f64>,
     pub filament_g: Option<f64>,
+    pub wipe_count: usize,
+    pub m204_count: usize,
+    pub toolchange_commands: usize,
+    pub m620_count: usize,
+    pub m621_count: usize,
+    pub unexpanded_placeholders: usize,
 }
 
 pub fn parse_gcode(gcode: &str) -> GcodeReport {
@@ -43,8 +49,53 @@ pub fn parse_gcode(gcode: &str) -> GcodeReport {
     let mut max_z_height = None;
     let mut estimated_seconds = None;
     let mut filament_g = None;
+    let mut wipe_count = 0usize;
+    let mut m204_count = 0usize;
+    let mut toolchange_commands = 0usize;
+    let mut m620_count = 0usize;
+    let mut m621_count = 0usize;
+    let mut unexpanded_placeholders = 0usize;
+    let mut in_exec = false;
+    let mut seen_exec_marker = false;
     for line in gcode.lines() {
         let trimmed = line.trim();
+        if trimmed == "; EXECUTABLE_BLOCK_START" {
+            in_exec = true;
+            seen_exec_marker = true;
+            continue;
+        }
+        if trimmed == "; EXECUTABLE_BLOCK_END" {
+            in_exec = false;
+            continue;
+        }
+        if trimmed == "; WIPE_START" {
+            wipe_count += 1;
+        }
+        let exec_active = in_exec || !seen_exec_marker;
+        if exec_active && !trimmed.starts_with(';') {
+            let cmd = trimmed.split(';').next().unwrap_or("").trim();
+            let first_tok = cmd.split_whitespace().next().unwrap_or("");
+            if first_tok == "M204" {
+                m204_count += 1;
+            } else if first_tok == "M620" {
+                m620_count += 1;
+            } else if first_tok == "M621" {
+                m621_count += 1;
+            } else if let Some(rest) = first_tok.strip_prefix('T') {
+                if !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                    && rest.parse::<u32>().is_ok_and(|n| n < 64)
+                {
+                    toolchange_commands += 1;
+                }
+            }
+            if cmd.contains("[initial_extruder]")
+                || cmd.contains("[next_extruder]")
+                || cmd.contains("[previous_extruder]")
+            {
+                unexpanded_placeholders += 1;
+            }
+        }
         if trimmed.starts_with("; CHANGE_LAYER") || trimmed == ";CHANGE_LAYER" {
             if let Some(z) = pending_layer_z.take() {
                 layer_z.push(z);
@@ -76,8 +127,12 @@ pub fn parse_gcode(gcode: &str) -> GcodeReport {
         }
         if let Some(rest) = trimmed.strip_prefix("; total filament weight [g]") {
             let value = rest.trim().trim_start_matches(':').trim();
-            if let Ok(g) = value.split(',').next().unwrap_or("").trim().parse::<f64>() {
-                filament_g = Some(g);
+            let vals: Vec<f64> = value
+                .split(',')
+                .filter_map(|part| part.trim().parse::<f64>().ok())
+                .collect();
+            if !vals.is_empty() {
+                filament_g = Some(vals.iter().sum());
             }
         }
         if let Some(rest) = trimmed
@@ -122,6 +177,12 @@ pub fn parse_gcode(gcode: &str) -> GcodeReport {
         features,
         estimated_seconds,
         filament_g,
+        wipe_count,
+        m204_count,
+        toolchange_commands,
+        m620_count,
+        m621_count,
+        unexpanded_placeholders,
     }
 }
 

@@ -90,7 +90,8 @@ fn remielle_matches_cpp_bambu_studio() {
         .clone()
         .expect("embedded project_settings.config");
     let ours_gcode = rust_slice_plate(&model, &settings, 0).expect("rust slice");
-    let dir = std::env::temp_dir().join("elysian-studio-oracle-remielle");
+    let run = common::OracleRunDir::new("remielle");
+    let dir = run.path();
     let cpp_dir = dir.join("cpp_out");
     let cpp_data = dir.join("cpp_data");
     let _ = std::fs::create_dir_all(&cpp_dir);

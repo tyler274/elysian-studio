@@ -2,23 +2,417 @@
 
 use std::fmt::Write as _;
 
-use elysian_config::{Flow, FlowRole, PrintAccel, SliceSettings, WallSequence};
-use elysian_geom::{Polygon, Polyline};
-use elysian_slicer::SliceResult;
+use elysian_config::{
+    expand_placeholders, Flow, FlowRole, PlaceholderContext, PrintAccel, SliceSettings,
+    WallSequence,
+};
+use elysian_geom::{offset_polygons, Polygon, Polyline};
+use elysian_slicer::{Layer, RegionFills, SliceResult};
 
 use crate::envelope::first_layer_print_box;
 use crate::motion::{lift_overhangs_in_window, Writer};
 use crate::paths::{overhang_rings, Extrude};
+use crate::processor::ProcessedToolpath;
 use crate::GcodeError;
 
-/// Sequential by-object export concatenates each object's layers (C++ `print_sequence`).
+/// Optional overrides for G-code generation (H2C toolchange templates, etc.).
+#[derive(Debug, Clone, Default)]
+pub struct GcodeOptions<'a> {
+    /// Custom `change_filament_gcode` template expanded on every toolchange.
+    /// When `None` or empty, falls back to standard `T{t}` + optional standby `M104`.
+    pub change_filament_gcode: Option<&'a str>,
+}
+
+/// Placeholder context values for [`expand_change_filament_gcode`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolchangeContext {
+    pub previous_extruder: i32,
+    pub next_extruder: i32,
+    pub previous_filament: i32,
+    pub next_filament: i32,
+    pub toolchange_count: usize,
+    pub flush_volume_mm3: f64,
+    pub flush_length_mm: f64,
+    pub layer_num: usize,
+    pub total_layer_count: usize,
+    pub layer_z_mm: f64,
+    pub max_layer_z_mm: f64,
+}
+
+/// Expand a BambuStudio / P1P / X1C / A1 / H2C `change_filament_gcode` template
+/// with full toolchange placeholder variables.
+pub fn expand_change_filament_gcode(
+    template: &str,
+    settings: &SliceSettings,
+    tc: &ToolchangeContext,
+) -> String {
+    let mut ctx = PlaceholderContext::new();
+    let prev_nozzle = settings
+        .filament_extruder_index(tc.previous_filament.max(0) as usize) as i32;
+    let next_nozzle = settings
+        .filament_extruder_index(tc.next_filament.max(0) as usize) as i32;
+    ctx.set("previous_extruder", tc.previous_extruder);
+    ctx.set("next_extruder", tc.next_extruder);
+    ctx.set("current_extruder", tc.next_extruder);
+    ctx.set("current_extruder_id", tc.next_extruder);
+    ctx.set("previous_filament", tc.previous_filament);
+    ctx.set("next_filament", tc.next_filament);
+    ctx.set("current_filament_id", tc.previous_filament);
+    ctx.set("next_filament_id", tc.next_filament);
+    ctx.set("current_hotend", prev_nozzle);
+    ctx.set("next_hotend", next_nozzle);
+    ctx.set("current_nozzle_id", prev_nozzle);
+    ctx.set("next_nozzle_id", next_nozzle);
+    ctx.set("toolchange_count", tc.toolchange_count);
+
+    // Split flush_length into up to 4 flush stages matching Bambu Studio.
+    let total_flush = tc.flush_length_mm.max(0.0);
+    let f1 = total_flush.min(100.0);
+    let rem1 = (total_flush - f1).max(0.0);
+    let f2 = rem1.min(100.0);
+    let rem2 = (rem1 - f2).max(0.0);
+    let f3 = rem2.min(100.0);
+    let f4 = (rem2 - f3).max(0.0);
+    ctx.set("flush_volume", tc.flush_volume_mm3);
+    ctx.set("flush_length", total_flush);
+    ctx.set("flush_length_1", f1);
+    ctx.set("flush_length_2", f2);
+    ctx.set("flush_length_3", f3);
+    ctx.set("flush_length_4", f4);
+
+    ctx.set("layer_num", tc.layer_num);
+    ctx.set("total_layer_count", tc.total_layer_count);
+    ctx.set("layer_z", tc.layer_z_mm);
+    ctx.set("max_layer_z", tc.max_layer_z_mm);
+    ctx.set("initial_layer_print_height", settings.first_layer_height_mm);
+    ctx.set(
+        "initial_layer_acceleration",
+        settings.initial_layer_acceleration_mm_s2,
+    );
+    ctx.set("default_acceleration", settings.default_acceleration_mm_s2);
+
+    let temp = i32::from(settings.temperature_c);
+    let temp_init = i32::from(settings.temperature_initial_layer_c);
+    let temp_high = if settings.nozzle_temperature_range_high > 0 {
+        i32::from(settings.nozzle_temperature_range_high)
+    } else {
+        temp
+    };
+    ctx.set("old_filament_temp", temp);
+    ctx.set("new_filament_temp", temp);
+    ctx.set("nozzle_temperature", temp);
+    ctx.set("nozzle_temperature_initial_layer", temp_init);
+    ctx.set("nozzle_temperature_range_high", temp_high);
+    ctx.set("flush_temperatures", temp_high);
+    ctx.set("filament_tower_interface_print_temp", temp);
+    ctx.set("filament_tower_interface_purge_volume", 0.0);
+    ctx.set("is_prime_tower_interface", 0);
+
+    let fil_area = std::f64::consts::PI * (settings.filament_diameter_mm * 0.5).powi(2);
+    let vol_speed = settings.filament_max_volumetric_speed_mm3_s.max(5.0);
+    let e_feedrate = ((vol_speed / fil_area.max(1e-6)) * 60.0).clamp(60.0, 600.0);
+    ctx.set("old_filament_e_feedrate", e_feedrate);
+    ctx.set("new_filament_e_feedrate", e_feedrate);
+    ctx.set("flush_volumetric_speeds", vol_speed);
+    ctx.set("filament_max_volumetric_speed", vol_speed);
+
+    let retract_tc = settings.retraction_length_mm.max(0.8);
+    ctx.set("old_retract_length_toolchange", retract_tc);
+    ctx.set("new_retract_length_toolchange", retract_tc);
+    ctx.set("new_extruder_retracted_length", retract_tc);
+    ctx.set("filament_retract_length_nc", retract_tc);
+    ctx.set(
+        "long_retraction_when_cut",
+        i32::from(settings.long_retraction_when_cut),
+    );
+    ctx.set(
+        "long_retraction_when_ec",
+        i32::from(settings.long_retraction_when_ec),
+    );
+    ctx.set(
+        "retraction_distance_when_cut",
+        settings.retraction_distance_when_cut,
+    );
+    ctx.set(
+        "retraction_distances_when_cut",
+        settings.retraction_distance_when_cut,
+    );
+    ctx.set(
+        "retraction_distance_when_ec",
+        settings.retraction_distance_when_ec,
+    );
+
+    let (wt_x, wt_y) = settings.wipe_tower_center_mm();
+    ctx.set("x_after_toolchange", wt_x);
+    ctx.set("y_after_toolchange", wt_y);
+    ctx.set("z_after_toolchange", tc.layer_z_mm);
+    ctx.set("travel_point_1_x", wt_x);
+    ctx.set("travel_point_1_y", wt_y);
+    ctx.set("travel_point_2_x", wt_x);
+    ctx.set("travel_point_2_y", wt_y);
+    ctx.set("travel_point_3_x", wt_x);
+    ctx.set("travel_point_3_y", wt_y);
+    ctx.set(
+        "wipe_tower_center_pos_valid",
+        i32::from(settings.has_wipe_tower()),
+    );
+    ctx.set("wipe_tower_center_pos_x", wt_x);
+    ctx.set("wipe_tower_center_pos_y", wt_y);
+    ctx.set("has_wipe_tower", i32::from(settings.has_wipe_tower()));
+    ctx.set("wipe_avoid_perimeter", 0);
+    ctx.set("wipe_avoid_pos_x", wt_x);
+
+    ctx.set("filament_type", settings.filament_type.clone());
+    ctx.set("print_sequence", settings.print_sequence.clone());
+    if settings.filament_map.is_empty() {
+        ctx.set_list("filament_map", [1]);
+    } else {
+        ctx.set_list("filament_map", settings.filament_map.iter().copied());
+    }
+    if settings.nozzle_diameters_mm.is_empty() {
+        ctx.set("nozzle_diameter_at_nozzle_id", settings.nozzle_diameter_mm);
+    } else {
+        ctx.set_list(
+            "nozzle_diameter_at_nozzle_id",
+            settings.nozzle_diameters_mm.iter().copied(),
+        );
+    }
+    ctx.set("nozzle_volume_types", "Standard");
+    ctx.set("filament_cooling_before_tower", 0);
+    ctx.set("hotend_cooling_rate", 2.0);
+    ctx.set("hotend_heating_rate", 3.0);
+
+    expand_placeholders(template, &ctx)
+}
+
+/// Interleave multiple sliced objects into shared Z layers for by-layer printing.
+/// Preserves per-object region/extruder assignments so multi-object, multi-filament
+/// prints keep every object's walls, fills, supports, and tool assignments intact.
+fn merge_objects_by_layer(objects: &[SliceResult], settings: &SliceSettings) -> SliceResult {
+    const Z_EPS_MM: f64 = 1e-3;
+    let mut z_buckets: Vec<f64> = Vec::new();
+    for obj in objects {
+        for layer in &obj.layers {
+            if !z_buckets
+                .iter()
+                .any(|&z| (z - layer.print_z_mm).abs() <= Z_EPS_MM)
+            {
+                z_buckets.push(layer.print_z_mm);
+            }
+        }
+    }
+    z_buckets.sort_by(|a, b| a.total_cmp(b));
+
+    let mut merged_layers = Vec::with_capacity(z_buckets.len());
+    for (idx, z) in z_buckets.into_iter().enumerate() {
+        let matching: Vec<&Layer> = objects
+            .iter()
+            .filter_map(|obj| {
+                obj.layers
+                    .iter()
+                    .find(|l| (l.print_z_mm - z).abs() <= Z_EPS_MM)
+            })
+            .collect();
+        let Some(&first) = matching.first() else {
+            continue;
+        };
+        let mut combined = Layer {
+            z_mm: first.z_mm,
+            index: idx,
+            height_mm: first.height_mm,
+            print_z_mm: first.print_z_mm,
+            contours: Vec::new(),
+            outer_walls: Vec::new(),
+            inner_walls: Vec::new(),
+            gap_infill: Vec::new(),
+            infill_region: Vec::new(),
+            infill: Vec::new(),
+            combined_infill: Vec::new(),
+            combined_infill_height_mm: 0.0,
+            solid_infill: Vec::new(),
+            floating_vertical_shell: Vec::new(),
+            floating_areas: Vec::new(),
+            top_surface: Vec::new(),
+            bottom_surface: Vec::new(),
+            bridge: Vec::new(),
+            support: Vec::new(),
+            support_interface: Vec::new(),
+            support_region: Vec::new(),
+            skirt: Vec::new(),
+            brim: Vec::new(),
+            ironing: Vec::new(),
+            support_ironing: Vec::new(),
+            prime_tower: Vec::new(),
+            top_region: Vec::new(),
+            support_enforcer: Vec::new(),
+            support_blocker: Vec::new(),
+            region_infill: Vec::new(),
+            region_settings: Vec::new(),
+            region_outer_walls: Vec::new(),
+            region_inner_walls: Vec::new(),
+            region_gap_infill: Vec::new(),
+            region_fills: Vec::new(),
+            lift_overhangs: Vec::new(),
+        };
+
+        let any_region_cfg = matching.iter().any(|l| !l.region_settings.is_empty());
+        for (oi, layer) in matching.iter().enumerate() {
+            combined.contours.extend(layer.contours.iter().cloned());
+            combined
+                .outer_walls
+                .extend(layer.outer_walls.iter().cloned());
+            combined
+                .inner_walls
+                .extend(layer.inner_walls.iter().cloned());
+            combined.gap_infill.extend(layer.gap_infill.iter().cloned());
+            combined
+                .infill_region
+                .extend(layer.infill_region.iter().cloned());
+            combined.infill.extend(layer.infill.iter().cloned());
+            combined
+                .combined_infill
+                .extend(layer.combined_infill.iter().cloned());
+            combined.combined_infill_height_mm = combined
+                .combined_infill_height_mm
+                .max(layer.combined_infill_height_mm);
+            combined
+                .solid_infill
+                .extend(layer.solid_infill.iter().cloned());
+            combined
+                .floating_vertical_shell
+                .extend(layer.floating_vertical_shell.iter().cloned());
+            combined
+                .floating_areas
+                .extend(layer.floating_areas.iter().cloned());
+            combined
+                .top_surface
+                .extend(layer.top_surface.iter().cloned());
+            combined
+                .bottom_surface
+                .extend(layer.bottom_surface.iter().cloned());
+            combined.bridge.extend(layer.bridge.iter().cloned());
+            combined.support.extend(layer.support.iter().cloned());
+            combined
+                .support_interface
+                .extend(layer.support_interface.iter().cloned());
+            combined
+                .support_region
+                .extend(layer.support_region.iter().cloned());
+            if oi == 0 || settings.skirt_per_object {
+                combined.skirt.extend(layer.skirt.iter().cloned());
+            }
+            combined.brim.extend(layer.brim.iter().cloned());
+            combined.ironing.extend(layer.ironing.iter().cloned());
+            combined
+                .support_ironing
+                .extend(layer.support_ironing.iter().cloned());
+            if oi == 0 {
+                combined
+                    .prime_tower
+                    .extend(layer.prime_tower.iter().cloned());
+            }
+            combined.top_region.extend(layer.top_region.iter().cloned());
+            combined
+                .support_enforcer
+                .extend(layer.support_enforcer.iter().cloned());
+            combined
+                .support_blocker
+                .extend(layer.support_blocker.iter().cloned());
+            combined
+                .lift_overhangs
+                .extend(layer.lift_overhangs.iter().cloned());
+
+            if any_region_cfg {
+                if !layer.region_settings.is_empty() {
+                    let has_reg_walls =
+                        layer.region_outer_walls.len() == layer.region_settings.len();
+                    let has_reg_fills = layer.region_fills.len() == layer.region_settings.len();
+                    for r in 0..layer.region_settings.len() {
+                        combined
+                            .region_settings
+                            .push(layer.region_settings[r].clone());
+                        if has_reg_walls {
+                            combined.region_infill.push(
+                                layer.region_infill.get(r).cloned().unwrap_or_default(),
+                            );
+                            combined.region_outer_walls.push(
+                                layer.region_outer_walls.get(r).cloned().unwrap_or_default(),
+                            );
+                            combined.region_inner_walls.push(
+                                layer.region_inner_walls.get(r).cloned().unwrap_or_default(),
+                            );
+                            combined.region_gap_infill.push(
+                                layer.region_gap_infill.get(r).cloned().unwrap_or_default(),
+                            );
+                        } else {
+                            combined.region_infill.push(layer.infill_region.clone());
+                            combined.region_outer_walls.push(layer.outer_walls.clone());
+                            combined.region_inner_walls.push(layer.inner_walls.clone());
+                            combined.region_gap_infill.push(layer.gap_infill.clone());
+                        }
+                        if has_reg_fills {
+                            combined.region_fills.push(
+                                layer.region_fills.get(r).cloned().unwrap_or_default(),
+                            );
+                        } else {
+                            combined.region_fills.push(RegionFills {
+                                sparse: layer.infill.clone(),
+                                combined: layer.combined_infill.clone(),
+                                combined_height_mm: layer.combined_infill_height_mm,
+                                solid: layer.solid_infill.clone(),
+                                floating: layer.floating_vertical_shell.clone(),
+                                floating_areas: layer.floating_areas.clone(),
+                                top: layer.top_surface.clone(),
+                                bottom: layer.bottom_surface.clone(),
+                                bridge: layer.bridge.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    combined.region_settings.push(settings.clone());
+                    combined.region_infill.push(layer.infill_region.clone());
+                    combined.region_outer_walls.push(layer.outer_walls.clone());
+                    combined.region_inner_walls.push(layer.inner_walls.clone());
+                    combined.region_gap_infill.push(layer.gap_infill.clone());
+                    combined.region_fills.push(RegionFills {
+                        sparse: layer.infill.clone(),
+                        combined: layer.combined_infill.clone(),
+                        combined_height_mm: layer.combined_infill_height_mm,
+                        solid: layer.solid_infill.clone(),
+                        floating: layer.floating_vertical_shell.clone(),
+                        floating_areas: layer.floating_areas.clone(),
+                        top: layer.top_surface.clone(),
+                        bottom: layer.bottom_surface.clone(),
+                        bridge: layer.bridge.clone(),
+                    });
+                }
+            }
+        }
+        merged_layers.push(combined);
+    }
+
+    SliceResult {
+        layers: merged_layers,
+    }
+}
+
+/// Sequential by-object export concatenates each object's layers (C++ `print_sequence`),
+/// while by-layer export interleaves all objects cleanly by shared Z height.
 pub fn write_gcode_for_objects(
     settings: &SliceSettings,
     objects: &[SliceResult],
 ) -> Result<String, GcodeError> {
+    write_gcode_for_objects_with_options(settings, objects, &GcodeOptions::default())
+}
+
+pub fn write_gcode_for_objects_with_options(
+    settings: &SliceSettings,
+    objects: &[SliceResult],
+    options: &GcodeOptions<'_>,
+) -> Result<String, GcodeError> {
     match objects {
-        [] => write_gcode(settings, &SliceResult { layers: Vec::new() }),
-        [one] => write_gcode(settings, one),
+        [] => write_gcode_with_options(settings, &SliceResult { layers: Vec::new() }, options),
+        [one] => write_gcode_with_options(settings, one, options),
         many if settings.print_sequence_by_object() => {
             let mut layers = Vec::new();
             for (oi, obj) in many.iter().enumerate() {
@@ -30,15 +424,42 @@ pub fn write_gcode_for_objects(
                 }
                 layers.extend(obj_layers);
             }
-            write_gcode(settings, &SliceResult { layers })
+            write_gcode_with_options(settings, &SliceResult { layers }, options)
         }
-        many => write_gcode(settings, &many[0]),
+        many => {
+            let merged = merge_objects_by_layer(many, settings);
+            write_gcode_with_options(settings, &merged, options)
+        }
     }
 }
 
 pub fn write_gcode(settings: &SliceSettings, sliced: &SliceResult) -> Result<String, GcodeError> {
+    write_gcode_with_options(settings, sliced, &GcodeOptions::default())
+}
+
+pub fn write_gcode_with_options(
+    settings: &SliceSettings,
+    sliced: &SliceResult,
+    options: &GcodeOptions<'_>,
+) -> Result<String, GcodeError> {
+    Ok(write_gcode_and_process(settings, sliced, options)?.0)
+}
+
+/// Generate G-code AND return the structured [`ProcessedToolpath`] in a single
+/// pipeline pass (avoids re-parsing the final G-code in callers like `elysian-ui`).
+pub fn write_gcode_and_process(
+    settings: &SliceSettings,
+    sliced: &SliceResult,
+    options: &GcodeOptions<'_>,
+) -> Result<(String, ProcessedToolpath), GcodeError> {
     let max_z = sliced.layers.last().map(|l| l.print_z_mm).unwrap_or(0.0);
     let mut w = Writer::new(settings);
+    w.change_filament_gcode = options.change_filament_gcode.or_else(|| {
+        let tpl = settings.change_filament_gcode.trim();
+        (!tpl.is_empty()).then_some(tpl)
+    });
+    w.state.total_layers = sliced.layers.len();
+    w.state.max_z = max_z;
     w.emit_header(max_z)?;
     let custom_ctx =
         if settings.machine_start_gcode.is_empty() && settings.machine_end_gcode.is_empty() {
@@ -58,19 +479,43 @@ pub fn write_gcode(settings: &SliceSettings, sliced: &SliceResult) -> Result<Str
     let (object_min, object_max) = crate::timelapse::object_xy_bbox(sliced);
     for (layer_i, layer) in sliced.layers.iter().enumerate() {
         let first = layer_i == 0;
+        w.state.layer_index = layer_i;
         w.state.lift_overhangs = lift_overhangs_in_window(&sliced.layers, layer.print_z_mm);
-        w.state.internal_islands = layer.infill_region.clone();
+        // Grow internal_islands by overlap margin so infill endpoints extended by
+        // `infill_wall_overlap` / `monotonic_travel_into_wall` stay inside the
+        // internal region and skip needless wipe+retract+Z-hop cycles.
+        let overlap_pad = settings.line_width_mm.max(0.4) * 0.75 + 0.15;
+        let raw_internal: Vec<Polygon> = if !layer.infill_region.is_empty() {
+            layer.infill_region.clone()
+        } else {
+            layer.region_infill.iter().flatten().cloned().collect()
+        };
+        w.state.internal_islands = if raw_internal.is_empty() {
+            Vec::new()
+        } else {
+            offset_polygons(&raw_internal, overlap_pad)
+        };
         w.state.support_islands = layer.support_region.clone();
         w.state.layer_contours = layer.contours.clone();
-        w.state.wall_paths = layer
-            .outer_walls
-            .iter()
-            .chain(layer.inner_walls.iter())
-            .cloned()
+        let outer_walls: Vec<Polyline> = if !layer.outer_walls.is_empty() {
+            layer.outer_walls.clone()
+        } else {
+            layer.region_outer_walls.iter().flatten().cloned().collect()
+        };
+        let inner_walls: Vec<Polyline> = if !layer.inner_walls.is_empty() {
+            layer.inner_walls.clone()
+        } else {
+            layer.region_inner_walls.iter().flatten().cloned().collect()
+        };
+        w.state.outer_wall_paths = outer_walls.clone();
+        w.state.wall_paths = outer_walls
+            .into_iter()
+            .chain(inner_walls)
             .collect();
         if layer_i > 0 && settings.retract_when_changing_layer {
             w.retract()?;
         }
+        w.begin_layer();
         writeln!(w.out, "; CHANGE_LAYER")?;
         // C++ `process_layer`: `; Z_HEIGHT: %g` then `; LAYER_HEIGHT: %g`.
         // First-layer height is print_z; later layers use the slice delta.
@@ -228,133 +673,202 @@ pub fn write_gcode(settings: &SliceSettings, sliced: &SliceResult) -> Result<Str
 
         // C++ `is_infill_first && !first_layer`: infill before perimeters.
         // Ironing stays last (`extrude_infill(..., true)`).
-        if w.state.current_tool.is_some() {
+        let has_region_cfgs = !layer.region_settings.is_empty();
+        if !has_region_cfgs && w.state.current_tool.is_some() {
             w.emit_toolchange(settings.wall_filament.max(1))?;
         }
         let infill_first = settings.is_infill_first && !first;
-        for walls_now in [!infill_first, infill_first] {
-            if walls_now {
-                let emit_outer = |w: &mut Writer<'_>, paths: &[Polyline]| {
-                    w.set_print_role(PrintAccel::OuterWall);
-                    let flow =
-                        Flow::for_role(settings, FlowRole::ExternalPerimeter, flow_h, object_first);
-                    let factor =
-                        settings.gcode_path_flow_factor(FlowRole::ExternalPerimeter, first);
-                    w.emit_wall_paths(
-                        "Outer wall",
-                        Extrude {
-                            paths,
-                            closed: true,
-                            e_per_mm: flow.e_per_mm() * factor,
-                            print_f: feeds.wall,
-                            mm3_per_mm: flow.mm3_per_mm() * factor,
-                            width_mm: flow.width_mm,
-                            arc_tolerance_mm: settings
-                                .arc_fit_tolerance_mm(FlowRole::ExternalPerimeter),
-                        },
-                        support_polys.as_deref(),
-                        settings.enable_overhang_speed,
-                        !first,
-                    )
-                };
-                let emit_inner = |w: &mut Writer<'_>, paths: &[Polyline]| {
-                    w.set_print_role(PrintAccel::InnerWall);
-                    let flow = Flow::for_role(settings, FlowRole::Perimeter, flow_h, object_first);
-                    let factor = settings.gcode_path_flow_factor(FlowRole::Perimeter, first);
-                    w.emit_wall_paths(
-                        "Inner wall",
-                        Extrude {
-                            paths,
-                            closed: true,
-                            e_per_mm: flow.e_per_mm() * factor,
-                            print_f: feeds.inner,
-                            mm3_per_mm: flow.mm3_per_mm() * factor,
-                            width_mm: flow.width_mm,
-                            arc_tolerance_mm: settings.arc_fit_tolerance_mm(FlowRole::Perimeter),
-                        },
-                        support_polys.as_deref(),
-                        settings.enable_overhang_speed,
-                        !first,
-                    )
-                };
-                let emit_sequence = |w: &mut Writer<'_>,
-                                     outer: &[Polyline],
-                                     inner: &[Polyline],
-                                     gap: &[Polyline]|
-                 -> Result<(), GcodeError> {
-                    match settings.wall_sequence {
-                        WallSequence::OuterInner => {
-                            emit_outer(w, outer)?;
-                            emit_inner(w, inner)?;
-                        }
-                        WallSequence::InnerOuter => {
-                            emit_inner(w, inner)?;
-                            emit_outer(w, outer)?;
-                        }
-                        WallSequence::InnerOuterInner => {
-                            // C++ classic: children-first remaining inners, outer,
-                            // then depth-1 (`elrSecondPerimeter`).
-                            let n = inner.len().min(outer.len());
-                            let (first_inner, remaining) = inner.split_at(n);
-                            let remaining: Vec<_> = remaining.iter().rev().cloned().collect();
-                            emit_inner(w, &remaining)?;
-                            emit_outer(w, outer)?;
-                            emit_inner(w, first_inner)?;
-                        }
-                    }
-                    w.emit_role("Gap infill", PrintAccel::Default, {
-                        let flow =
-                            Flow::for_role(settings, FlowRole::Perimeter, flow_h, object_first);
-                        let factor = settings.gcode_path_flow_factor(FlowRole::Perimeter, first);
-                        Extrude {
-                            paths: gap,
-                            closed: false,
-                            e_per_mm: flow.e_per_mm() * factor,
-                            print_f: feeds.gap,
-                            mm3_per_mm: flow.mm3_per_mm() * factor,
-                            width_mm: flow.width_mm,
-                            arc_tolerance_mm: settings.arc_fit_tolerance_mm(FlowRole::Perimeter),
-                        }
-                    })
-                };
-                let per_region = layer.region_settings.len() > 1
-                    && layer.region_outer_walls.len() == layer.region_settings.len()
-                    && layer.region_inner_walls.len() == layer.region_settings.len();
-                if per_region {
-                    for (r, cfg) in layer.region_settings.iter().enumerate() {
-                        let outer = &layer.region_outer_walls[r];
-                        let inner = &layer.region_inner_walls[r];
-                        let gap = layer
-                            .region_gap_infill
-                            .get(r)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        if outer.is_empty() && inner.is_empty() && gap.is_empty() {
-                            continue;
-                        }
-                        w.emit_region_toolchange(cfg.wall_filament)?;
-                        emit_sequence(&mut w, outer, inner, gap)?;
-                    }
-                } else {
-                    emit_sequence(
-                        &mut w,
-                        &layer.outer_walls,
-                        &layer.inner_walls,
-                        &layer.gap_infill,
-                    )?;
+        let emit_outer = |w: &mut Writer<'_>, paths: &[Polyline]| {
+            w.set_print_role(PrintAccel::OuterWall);
+            let flow =
+                Flow::for_role(settings, FlowRole::ExternalPerimeter, flow_h, object_first);
+            let factor = settings.gcode_path_flow_factor(FlowRole::ExternalPerimeter, first);
+            w.emit_wall_paths(
+                "Outer wall",
+                Extrude {
+                    paths,
+                    closed: true,
+                    e_per_mm: flow.e_per_mm() * factor,
+                    print_f: feeds.wall,
+                    mm3_per_mm: flow.mm3_per_mm() * factor,
+                    width_mm: flow.width_mm,
+                    arc_tolerance_mm: settings.arc_fit_tolerance_mm(FlowRole::ExternalPerimeter),
+                },
+                support_polys.as_deref(),
+                settings.enable_overhang_speed,
+                !first,
+            )
+        };
+        let emit_inner = |w: &mut Writer<'_>, paths: &[Polyline]| {
+            w.set_print_role(PrintAccel::InnerWall);
+            let flow = Flow::for_role(settings, FlowRole::Perimeter, flow_h, object_first);
+            let factor = settings.gcode_path_flow_factor(FlowRole::Perimeter, first);
+            w.emit_wall_paths(
+                "Inner wall",
+                Extrude {
+                    paths,
+                    closed: true,
+                    e_per_mm: flow.e_per_mm() * factor,
+                    print_f: feeds.inner,
+                    mm3_per_mm: flow.mm3_per_mm() * factor,
+                    width_mm: flow.width_mm,
+                    arc_tolerance_mm: settings.arc_fit_tolerance_mm(FlowRole::Perimeter),
+                },
+                support_polys.as_deref(),
+                settings.enable_overhang_speed,
+                !first,
+            )
+        };
+        let emit_sequence = |w: &mut Writer<'_>,
+                             outer: &[Polyline],
+                             inner: &[Polyline],
+                             gap: &[Polyline]|
+         -> Result<(), GcodeError> {
+            match settings.wall_sequence {
+                WallSequence::OuterInner => {
+                    emit_outer(w, outer)?;
+                    emit_inner(w, inner)?;
                 }
-            } else {
-                let ctx = InfillCtx {
-                    settings,
-                    feeds: &feeds,
-                    first,
-                    object_first,
-                    flow_h,
-                };
-                let per_region = layer.region_fills.len() > 1
-                    && layer.region_fills.len() == layer.region_settings.len();
-                if per_region {
-                    for (r, cfg) in layer.region_settings.iter().enumerate() {
+                WallSequence::InnerOuter => {
+                    emit_inner(w, inner)?;
+                    emit_outer(w, outer)?;
+                }
+                WallSequence::InnerOuterInner => {
+                    // C++ classic: children-first remaining inners, outer,
+                    // then depth-1 (`elrSecondPerimeter`).
+                    let n = inner.len().min(outer.len());
+                    let (first_inner, remaining) = inner.split_at(n);
+                    let remaining: Vec<_> = remaining.iter().rev().cloned().collect();
+                    emit_inner(w, &remaining)?;
+                    emit_outer(w, outer)?;
+                    emit_inner(w, first_inner)?;
+                }
+            }
+            w.emit_role("Gap infill", PrintAccel::Default, {
+                let flow = Flow::for_role(settings, FlowRole::Perimeter, flow_h, object_first);
+                let factor = settings.gcode_path_flow_factor(FlowRole::Perimeter, first);
+                Extrude {
+                    paths: gap,
+                    closed: false,
+                    e_per_mm: flow.e_per_mm() * factor,
+                    print_f: feeds.gap,
+                    mm3_per_mm: flow.mm3_per_mm() * factor,
+                    width_mm: flow.width_mm,
+                    arc_tolerance_mm: settings.arc_fit_tolerance_mm(FlowRole::Perimeter),
+                }
+            })
+        };
+        let ctx = InfillCtx {
+            settings,
+            feeds: &feeds,
+            first,
+            object_first,
+            flow_h,
+        };
+        let per_region_walls = !layer.region_settings.is_empty()
+            && layer.region_outer_walls.len() == layer.region_settings.len()
+            && layer.region_inner_walls.len() == layer.region_settings.len();
+        let per_region_fills = !layer.region_fills.is_empty()
+            && layer.region_fills.len() == layer.region_settings.len();
+        if per_region_walls && per_region_fills && layer.region_settings.len() > 1 {
+            // C++ `ToolOrdering`: group walls + fills per tool on multi-region layers
+            // so each filament prints all its geometry before switching to the next tool.
+            let order = order_layer_regions(
+                &layer.region_settings,
+                w.state.current_tool,
+                settings,
+                |cfg| cfg.wall_filament,
+            );
+            for r in order {
+                let cfg = &layer.region_settings[r];
+                let outer = &layer.region_outer_walls[r];
+                let inner = &layer.region_inner_walls[r];
+                let gap = layer
+                    .region_gap_infill
+                    .get(r)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let fills = &layer.region_fills[r];
+                let has_walls = !outer.is_empty() || !inner.is_empty() || !gap.is_empty();
+                let has_fills = !fills.sparse.is_empty()
+                    || !fills.combined.is_empty()
+                    || !fills.solid.is_empty()
+                    || !fills.floating.is_empty()
+                    || !fills.bridge.is_empty()
+                    || !fills.bottom.is_empty()
+                    || !fills.top.is_empty();
+                if !has_walls && !has_fills {
+                    continue;
+                }
+                for walls_now in [!infill_first, infill_first] {
+                    if walls_now {
+                        if has_walls {
+                            w.emit_region_toolchange(cfg.wall_filament)?;
+                            emit_sequence(&mut w, outer, inner, gap)?;
+                        }
+                    } else if has_fills {
+                        emit_infill(
+                            &mut w,
+                            &ctx,
+                            InfillBundle {
+                                sparse: &fills.sparse,
+                                combined: &fills.combined,
+                                combined_h: fills.combined_height_mm,
+                                solid: &fills.solid,
+                                floating: &fills.floating,
+                                floating_areas: &fills.floating_areas,
+                                bridge: &fills.bridge,
+                                bottom: &fills.bottom,
+                                top: &fills.top,
+                                sparse_filament: cfg.sparse_infill_filament,
+                                solid_filament: cfg.solid_infill_filament,
+                            },
+                        )?;
+                    }
+                }
+            }
+        } else {
+            for walls_now in [!infill_first, infill_first] {
+                if walls_now {
+                    if per_region_walls {
+                        let order = order_layer_regions(
+                            &layer.region_settings,
+                            w.state.current_tool,
+                            settings,
+                            |cfg| cfg.wall_filament,
+                        );
+                        for r in order {
+                            let cfg = &layer.region_settings[r];
+                            let outer = &layer.region_outer_walls[r];
+                            let inner = &layer.region_inner_walls[r];
+                            let gap = layer
+                                .region_gap_infill
+                                .get(r)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if outer.is_empty() && inner.is_empty() && gap.is_empty() {
+                                continue;
+                            }
+                            w.emit_region_toolchange(cfg.wall_filament)?;
+                            emit_sequence(&mut w, outer, inner, gap)?;
+                        }
+                    } else {
+                        emit_sequence(
+                            &mut w,
+                            &layer.outer_walls,
+                            &layer.inner_walls,
+                            &layer.gap_infill,
+                        )?;
+                    }
+                } else if per_region_fills {
+                    let order = order_layer_regions(
+                        &layer.region_settings,
+                        w.state.current_tool,
+                        settings,
+                        |cfg| cfg.sparse_infill_filament,
+                    );
+                    for r in order {
+                        let cfg = &layer.region_settings[r];
                         let fills = &layer.region_fills[r];
                         emit_infill(
                             &mut w,
@@ -398,8 +912,7 @@ pub fn write_gcode(settings: &SliceSettings, sliced: &SliceResult) -> Result<Str
         if !layer.ironing.is_empty() {
             w.emit_region_toolchange(settings.solid_infill_filament)?;
             w.set_print_role(PrintAccel::Default);
-            let iron_flow =
-                Flow::from_settings(settings, layer.height_mm * settings.ironing_flow.max(0.0));
+            let iron_flow = Flow::for_ironing(settings, layer.height_mm);
             // C++ `erIroning` is not top solid, so first-layer ironing still
             // takes `print_flow_ratio * initial_layer_flow_ratio`.
             let factor = settings.gcode_path_flow_factor(FlowRole::SolidInfill, first);
@@ -426,7 +939,42 @@ pub fn write_gcode(settings: &SliceSettings, sliced: &SliceResult) -> Result<Str
     }
 
     w.emit_end(custom_ctx.as_ref())?;
-    Ok(w.finish(sliced.layers.len()))
+    Ok(w.finish_processed(sliced.layers.len()))
+}
+
+/// C++ `ToolOrdering` layer tool-order minimization: keep the currently active
+/// tool first on the new layer when present, and group regions that share the
+/// same tool contiguously to avoid back-and-forth toolchanges.
+fn order_layer_regions(
+    regions: &[SliceSettings],
+    active_tool: Option<i32>,
+    settings: &SliceSettings,
+    filament_of: impl Fn(&SliceSettings) -> i32,
+) -> Vec<usize> {
+    let tools: Vec<i32> = regions
+        .iter()
+        .map(|cfg| settings.tool_command_for_filament(filament_of(cfg).max(1)))
+        .collect();
+    let mut tool_groups: Vec<i32> = Vec::new();
+    if let Some(cur) = active_tool {
+        if tools.contains(&cur) {
+            tool_groups.push(cur);
+        }
+    }
+    for &t in &tools {
+        if !tool_groups.contains(&t) {
+            tool_groups.push(t);
+        }
+    }
+    let mut order = Vec::with_capacity(regions.len());
+    for t in tool_groups {
+        for (i, &rt) in tools.iter().enumerate() {
+            if rt == t {
+                order.push(i);
+            }
+        }
+    }
+    order
 }
 
 struct InfillCtx<'a> {
@@ -633,12 +1181,20 @@ impl Writer<'_> {
         self.emit_paths(job)
     }
 
-    /// C++ `set_extruder` stand-in: retract, then `T{filament_map[id]}`.
+    /// C++ `set_extruder`: retract, expand `change_filament_gcode` (or emit `T{t}`),
+    /// record toolchange count & flush accounting.
     fn emit_toolchange(&mut self, filament_1based: i32) -> Result<(), GcodeError> {
-        let t = self.settings.tool_command_for_filament(filament_1based);
-        if self.state.current_tool == Some(t) {
+        let next_fil = filament_1based.max(1);
+        let t = self.settings.tool_command_for_filament(next_fil);
+        if self.state.current_tool == Some(t)
+            && self.state.current_filament.unwrap_or(next_fil) == next_fil
+        {
             return Ok(());
         }
+        let prev_fil = self
+            .state
+            .current_filament
+            .unwrap_or(self.settings.wall_filament.max(1));
         if !self.settings.flush_into_objects
             && !self.settings.flush_into_infill
             && !(self.settings.flush_into_support && self.state.dest_is_support)
@@ -654,8 +1210,72 @@ impl Writer<'_> {
                 .max(0);
             writeln!(self.out, "M104 S{park}")?;
         }
-        writeln!(self.out, "T{t}")?;
+        self.state.toolchange_count += 1;
+        let prev_ext = self
+            .settings
+            .filament_extruder_index((prev_fil - 1) as usize);
+        let next_ext = self
+            .settings
+            .filament_extruder_index((next_fil - 1) as usize);
+        let flush_volume_mm3 = if prev_ext == next_ext && prev_fil != next_fil {
+            self.settings.flush_volume_mm3(prev_fil, next_fil)
+        } else {
+            0.0
+        };
+        let filament_area =
+            std::f64::consts::PI * (self.settings.filament_diameter_mm * 0.5).powi(2);
+        let flush_length_mm = if filament_area > 1e-9 {
+            flush_volume_mm3 / filament_area
+        } else {
+            0.0
+        };
+        if let Some(tpl) = self.change_filament_gcode.filter(|s| !s.trim().is_empty()) {
+            let tc = ToolchangeContext {
+                // Bambu `change_filament_gcode` uses 0-based logical extruder/AMS slot
+                // indices (`T[next_extruder]`, `M620 S[next_extruder]A`, `filament_map[next_extruder]`).
+                previous_extruder: prev_fil - 1,
+                next_extruder: next_fil - 1,
+                previous_filament: prev_fil - 1,
+                next_filament: next_fil - 1,
+                toolchange_count: self.state.toolchange_count,
+                flush_volume_mm3,
+                flush_length_mm,
+                layer_num: self.state.layer_index,
+                total_layer_count: self.state.total_layers,
+                layer_z_mm: self.state.layer_print_z_mm,
+                max_layer_z_mm: self.state.max_z,
+            };
+            writeln!(self.out, "; FILAMENT_ID: {next_fil}")?;
+            let expanded = expand_change_filament_gcode(tpl, self.settings, &tc);
+            let trimmed = expanded.trim_end();
+            if !trimmed.is_empty() {
+                // Bambu `change_filament_gcode` emits relative purge extrusions and
+                // may lift Z to `max_layer_z + 3`; bracket with M83/M82 + Z restore.
+                writeln!(self.out, "M83")?;
+                self.out.push_str(trimmed);
+                self.out.push('\n');
+                writeln!(self.out, "M82")?;
+                writeln!(self.out, "G92 E0")?;
+                self.state.e = 0.0;
+                self.state.retracted = 0.0;
+                self.state.lifted = 0.0;
+                self.state.to_lift = 0.0;
+                writeln!(
+                    self.out,
+                    "G1 Z{:.3} F{:.0}",
+                    self.state.layer_print_z_mm,
+                    self.settings.z_travel_speed_mm_s() * 60.0
+                )?;
+                self.state.z = self.state.layer_print_z_mm;
+            }
+        } else {
+            if next_fil > 1 || self.state.current_tool.is_some() {
+                writeln!(self.out, "; FILAMENT_ID: {next_fil}")?;
+            }
+            writeln!(self.out, "T{t}")?;
+        }
         self.state.current_tool = Some(t);
+        self.state.current_filament = Some(next_fil);
         if !self.settings.flush_into_objects {
             self.unretract()?;
         }

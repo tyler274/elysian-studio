@@ -126,12 +126,180 @@ pub fn apply_layer_cooling_slowdown(gcode: &str, settings: &SliceSettings) -> St
     out
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Head {
     x: f64,
     y: f64,
     z: f64,
     f_mm_min: f64,
+}
+
+fn advance_head_over_layer(layer: &str, head: &mut Head) {
+    for line in layer.lines() {
+        let upper = strip_comment(line).to_ascii_uppercase();
+        let is_g0 = upper.starts_with("G0");
+        let is_g1 = upper.starts_with("G1");
+        let is_arc = is_arc_move(&upper);
+        if !is_g0 && !is_g1 && !is_arc {
+            continue;
+        }
+        if let Some(v) = parse_axis(&upper, b'F') {
+            head.f_mm_min = v.max(0.0);
+        }
+        if let Some(v) = parse_axis(&upper, b'X') {
+            head.x = v;
+        }
+        if let Some(v) = parse_axis(&upper, b'Y') {
+            head.y = v;
+        }
+        if let Some(v) = parse_axis(&upper, b'Z') {
+            head.z = v;
+        }
+    }
+}
+
+/// Structured per-layer cooling pipeline: runs layer cooling slowdown,
+/// trapezoid layer timing, and feature-fan rewriting in parallel across layers
+/// using `std::thread::scope` without re-splitting a monolithic G-code string.
+/// Output is bit-identical to `apply_part_cooling(&apply_layer_cooling_slowdown(...))`.
+pub(crate) fn apply_cooling_pipeline(
+    preamble: &str,
+    mut layers: Vec<String>,
+    settings: &SliceSettings,
+) -> String {
+    if layers.is_empty() {
+        return preamble.to_string();
+    }
+    let do_slowdown = settings.slow_down_for_layer_cooling && settings.slow_down_layer_time_s > 0.0;
+    let mut entry_heads = Vec::with_capacity(layers.len());
+    if do_slowdown {
+        let mut head = Head::default();
+        for layer in &layers {
+            entry_heads.push(head);
+            advance_head_over_layer(layer, &mut head);
+        }
+    } else {
+        entry_heads.resize(layers.len(), Head::default());
+    }
+
+    let n = layers.len();
+    let threads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .min(n);
+
+    // Stage 1: per-layer slowdown + trapezoid duration + target fan percentages.
+    let mut fans = vec![0u32; n];
+    let mut aux_fans = vec![0u32; n];
+    if threads > 1 && n >= 8 {
+        let chunk = n.div_ceil(threads);
+        std::thread::scope(|s| {
+            let mut layer_chunks = layers.chunks_mut(chunk);
+            let mut head_chunks = entry_heads.chunks(chunk);
+            let mut fan_chunks = fans.chunks_mut(chunk);
+            let mut aux_chunks = aux_fans.chunks_mut(chunk);
+            let mut base = 0usize;
+            while let (Some(lc), Some(hc), Some(fc), Some(ac)) = (
+                layer_chunks.next(),
+                head_chunks.next(),
+                fan_chunks.next(),
+                aux_chunks.next(),
+            ) {
+                let start_idx = base;
+                base += lc.len();
+                s.spawn(move || {
+                    for j in 0..lc.len() {
+                        let layer_id = start_idx + j;
+                        if do_slowdown {
+                            let mut h = hc[j];
+                            lc[j] = slowdown_layer(&lc[j], settings, &mut h);
+                        }
+                        let time_s = process_gcode(&lc[j], settings).time_s;
+                        fc[j] = part_fan_percent(layer_id, time_s, settings);
+                        if settings.auxiliary_fan {
+                            ac[j] = additional_fan_percent(layer_id, settings);
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for i in 0..n {
+            if do_slowdown {
+                let mut h = entry_heads[i];
+                layers[i] = slowdown_layer(&layers[i], settings, &mut h);
+            }
+            let time_s = process_gcode(&layers[i], settings).time_s;
+            fans[i] = part_fan_percent(i, time_s, settings);
+            if settings.auxiliary_fan {
+                aux_fans[i] = additional_fan_percent(i, settings);
+            }
+        }
+    }
+
+    // Stage 2: tiny sequential transition check for M106 / M106 P2 injections.
+    let mut injects = vec![String::new(); n];
+    let mut last_fan: Option<u32> = None;
+    let mut last_aux: Option<u32> = None;
+    for i in 0..n {
+        let fan = fans[i];
+        if last_fan != Some(fan) {
+            last_fan = Some(fan);
+            injects[i].push_str(&set_fan_gcode(fan));
+        }
+        if settings.auxiliary_fan {
+            let aux = aux_fans[i];
+            if last_aux != Some(aux) {
+                last_aux = Some(aux);
+                injects[i].push_str(&set_additional_fan_gcode(aux));
+            }
+        }
+    }
+
+    // Stage 3: per-layer fan injection and overhang/ironing feature-fan rewrite.
+    if threads > 1 && n >= 8 {
+        let chunk = n.div_ceil(threads);
+        std::thread::scope(|s| {
+            let mut layer_chunks = layers.chunks_mut(chunk);
+            let mut fan_chunks = fans.chunks(chunk);
+            let mut inj_chunks = injects.chunks(chunk);
+            let mut base = 0usize;
+            while let (Some(lc), Some(fc), Some(ic)) =
+                (layer_chunks.next(), fan_chunks.next(), inj_chunks.next())
+            {
+                let start_idx = base;
+                base += lc.len();
+                s.spawn(move || {
+                    for j in 0..lc.len() {
+                        let layer_id = start_idx + j;
+                        let text = if ic[j].is_empty() {
+                            std::mem::take(&mut lc[j])
+                        } else {
+                            insert_fan_after_z(&lc[j], &ic[j])
+                        };
+                        lc[j] = rewrite_feature_fans(&text, fc[j], layer_id, settings);
+                    }
+                });
+            }
+        });
+    } else {
+        for i in 0..n {
+            let text = if injects[i].is_empty() {
+                std::mem::take(&mut layers[i])
+            } else {
+                insert_fan_after_z(&layers[i], &injects[i])
+            };
+            layers[i] = rewrite_feature_fans(&text, fans[i], i, settings);
+        }
+    }
+
+    let total_len = preamble.len() + layers.iter().map(String::len).sum::<usize>();
+    let mut out = String::with_capacity(total_len);
+    out.push_str(preamble);
+    for layer in &layers {
+        out.push_str(layer);
+    }
+    out
 }
 
 fn slowdown_layer(layer: &str, settings: &SliceSettings, head: &mut Head) -> String {
