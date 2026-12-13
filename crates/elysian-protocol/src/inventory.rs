@@ -49,6 +49,11 @@ pub struct InventoryFilament {
     #[serde(default)]
     pub color_hex: String,
     #[serde(default)]
+    pub colors: Vec<String>,
+    /// Swagger color type: `0` gradient / `1` multi / `2` single.
+    #[serde(default = "default_color_type")]
+    pub color_type: i32,
+    #[serde(default)]
     pub color_name: String,
     #[serde(default)]
     pub extruder_temp: Option<u16>,
@@ -56,6 +61,10 @@ pub struct InventoryFilament {
     pub bed_temp: Option<u16>,
     #[serde(default)]
     pub bambu_filament_id: String,
+}
+
+fn default_color_type() -> i32 {
+    2
 }
 
 impl Default for InventoryFilament {
@@ -71,6 +80,8 @@ impl Default for InventoryFilament {
             spool_weight: 0.0,
             external_id: String::new(),
             color_hex: String::from("#FFFFFFFF"),
+            colors: Vec::new(),
+            color_type: 2,
             color_name: String::new(),
             extruder_temp: None,
             bed_temp: None,
@@ -230,6 +241,8 @@ impl Inventory {
             color_code: filament
                 .map(|f| f.color_hex.clone())
                 .unwrap_or_else(|| String::from("#FFFFFFFF")),
+            colors: filament.map(|f| f.colors.clone()).unwrap_or_default(),
+            color_type: filament.map(|f| f.color_type).unwrap_or(2),
             diameter: filament.map(|f| f.diameter).unwrap_or(1.75),
             initial_weight: initial,
             spool_weight: spool_tare(spool, filament),
@@ -304,6 +317,8 @@ impl Inventory {
             spool_weight,
             external_id: external_id.to_string(),
             color_hex: color_hex.to_string(),
+            colors: Vec::new(),
+            color_type: 2,
             color_name: color_name.to_string(),
             extruder_temp,
             bed_temp,
@@ -351,40 +366,7 @@ impl Inventory {
 
     pub fn upsert_flat(&mut self, flat: &FilamentSpool) -> String {
         let vendor_id = self.ensure_vendor(&flat.brand);
-        let filament_id = if let Some(existing) = self.filaments.iter().find(|f| {
-            (!flat.filament_id.is_empty() && f.bambu_filament_id == flat.filament_id)
-                || (f.name == flat.series
-                    && f.material == flat.material_type
-                    && f.color_hex == flat.color_code
-                    && f.vendor_id == vendor_id)
-        }) {
-            existing.id.clone()
-        } else {
-            let id = format!("f{}", self.filaments.len() + 1);
-            self.filaments.push(InventoryFilament {
-                id: id.clone(),
-                vendor_id,
-                name: if flat.series.is_empty() {
-                    flat.material_type.clone()
-                } else {
-                    flat.series.clone()
-                },
-                material: flat.material_type.clone(),
-                density: 1.24,
-                diameter: flat.diameter,
-                weight: if flat.initial_weight > 0.0 {
-                    flat.initial_weight
-                } else {
-                    1000.0
-                },
-                spool_weight: flat.spool_weight,
-                color_hex: flat.color_code.clone(),
-                color_name: flat.color_name.clone(),
-                bambu_filament_id: flat.filament_id.clone(),
-                ..InventoryFilament::default()
-            });
-            id
-        };
+        let filament_id = self.ensure_filament_for_flat(flat, &vendor_id);
         if let Some(existing) = self.spools.iter_mut().find(|s| {
             !flat.spool_id.is_empty() && (s.id == flat.spool_id || s.cloud_id == flat.spool_id)
         }) {
@@ -406,6 +388,105 @@ impl Inventory {
             existing.used_weight = (initial - flat.net_weight).max(0.0);
             return existing.id.clone();
         }
+        self.insert_spool_from_flat(flat, filament_id)
+    }
+
+    /// STUDIO-18340 sync-safe upsert for cloud/AMS spool synchronization.
+    ///
+    /// - For a new spool: creates filament (preserving `colors` and `color_type`) and spool,
+    ///   returning `(id, true)`.
+    /// - For an existing spool (matched by `id` or `cloud_id`): **freezes** user-facing display
+    ///   identity (`filament_id`, `color_hex`, `colors`, `color_type`) and updates only sync-cared
+    ///   weight/binding fields (`initial_weight`, `used_weight`, `ams_id`, `slot_id`, `archived`,
+    ///   `cloud_synced`). Returns `(id, false)` without writing when no sync-cared field changed.
+    pub fn upsert_flat_sync(&mut self, flat: &FilamentSpool) -> (String, bool) {
+        if let Some(idx) = self.spools.iter().position(|s| {
+            !flat.spool_id.is_empty() && (s.id == flat.spool_id || s.cloud_id == flat.spool_id)
+        }) {
+            let existing = &mut self.spools[idx];
+            let initial = if flat.initial_weight > 0.0 {
+                flat.initial_weight
+            } else {
+                existing.initial_weight
+            };
+            let new_used = (initial - flat.net_weight).max(0.0);
+            let new_archived = flat.status.eq_ignore_ascii_case("archived");
+            let changed = (existing.initial_weight - initial).abs() > 1e-6
+                || (existing.used_weight - new_used).abs() > 1e-6
+                || existing.ams_id != flat.ams_id
+                || existing.slot_id != flat.slot_id
+                || existing.archived != new_archived
+                || existing.cloud_synced != flat.cloud_synced;
+            if !changed {
+                return (existing.id.clone(), false);
+            }
+            existing.initial_weight = initial;
+            existing.used_weight = new_used;
+            existing.ams_id = flat.ams_id;
+            existing.slot_id = flat.slot_id;
+            existing.archived = new_archived;
+            existing.cloud_synced = flat.cloud_synced;
+            if !flat.spool_id.is_empty() && existing.cloud_id.is_empty() {
+                existing.cloud_id = flat.spool_id.clone();
+            }
+            return (existing.id.clone(), true);
+        }
+        let vendor_id = self.ensure_vendor(&flat.brand);
+        let filament_id = self.ensure_filament_for_flat(flat, &vendor_id);
+        let id = self.insert_spool_from_flat(flat, filament_id);
+        (id, true)
+    }
+
+    fn ensure_filament_for_flat(&mut self, flat: &FilamentSpool, vendor_id: &str) -> String {
+        if let Some(existing) = self.filaments.iter().find(|f| {
+            (!flat.filament_id.is_empty()
+                && f.bambu_filament_id == flat.filament_id
+                && f.color_hex == flat.color_code
+                && f.colors == flat.colors
+                && f.color_type == flat.color_type)
+                || (f.name == flat.series
+                    && f.material == flat.material_type
+                    && f.color_hex == flat.color_code
+                    && f.colors == flat.colors
+                    && f.color_type == flat.color_type
+                    && f.vendor_id == vendor_id)
+        }) {
+            return existing.id.clone();
+        }
+        let id = format!("f{}", self.filaments.len() + 1);
+        let primary_color = flat
+            .colors
+            .first()
+            .cloned()
+            .unwrap_or_else(|| flat.color_code.clone());
+        self.filaments.push(InventoryFilament {
+            id: id.clone(),
+            vendor_id: vendor_id.to_string(),
+            name: if flat.series.is_empty() {
+                flat.material_type.clone()
+            } else {
+                flat.series.clone()
+            },
+            material: flat.material_type.clone(),
+            density: 1.24,
+            diameter: flat.diameter,
+            weight: if flat.initial_weight > 0.0 {
+                flat.initial_weight
+            } else {
+                1000.0
+            },
+            spool_weight: flat.spool_weight,
+            color_hex: primary_color,
+            colors: flat.colors.clone(),
+            color_type: flat.color_type,
+            color_name: flat.color_name.clone(),
+            bambu_filament_id: flat.filament_id.clone(),
+            ..InventoryFilament::default()
+        });
+        id
+    }
+
+    fn insert_spool_from_flat(&mut self, flat: &FilamentSpool, filament_id: String) -> String {
         let id = format!("s{}", self.spools.len() + 1);
         let initial = if flat.initial_weight > 0.0 {
             flat.initial_weight
@@ -499,14 +580,16 @@ mod tests {
     fn migrate_spools_json_to_inventory() {
         let dir = std::env::temp_dir().join(format!("bambu-rs-inv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut spool = FilamentSpool::default();
-        spool.spool_id = "42".into();
-        spool.filament_id = "GFA00".into();
-        spool.brand = "Bambu Lab".into();
-        spool.series = "Jade White".into();
-        spool.material_type = "PLA".into();
-        spool.initial_weight = 1000.0;
-        spool.net_weight = 820.0;
+        let spool = FilamentSpool {
+            spool_id: "42".into(),
+            filament_id: "GFA00".into(),
+            brand: "Bambu Lab".into(),
+            series: "Jade White".into(),
+            material_type: "PLA".into(),
+            initial_weight: 1000.0,
+            net_weight: 820.0,
+            ..FilamentSpool::default()
+        };
         crate::save_spools(&dir, &[spool]).unwrap();
         let inv = load_inventory(&dir).unwrap();
         assert_eq!(inv.spools.len(), 1);

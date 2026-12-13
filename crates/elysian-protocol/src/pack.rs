@@ -208,10 +208,10 @@ pub fn generate_fallback_plate_png(width: u32, height: u32) -> Vec<u8> {
         raw.push(0u8); // filter type 0 (None)
         for x in 0..w {
             let in_plate = x >= pad_x && x < w - pad_x && y >= pad_y && y < h - pad_y;
-            let on_border = in_plate
-                && (x == pad_x || x + 1 == w - pad_x || y == pad_y || y + 1 == h - pad_y);
+            let on_border =
+                in_plate && (x == pad_x || x + 1 == w - pad_x || y == pad_y || y + 1 == h - pad_y);
             let on_grid = in_plate
-                && (((x - pad_x) % grid_step == 0) || ((y - pad_y) % grid_step == 0));
+                && ((x - pad_x).is_multiple_of(grid_step) || (y - pad_y).is_multiple_of(grid_step));
             let dx = x.abs_diff(cx);
             let dy = y.abs_diff(cy);
             let in_part = dx < box_r && dy < box_r;
@@ -319,13 +319,24 @@ fn parse_hms_duration_secs(s: &str) -> u64 {
 /// `Metadata/model_settings.config`.
 pub fn pack_gcode_3mf(gcode: &str) -> Result<Vec<u8>, PackError> {
     let mut plate = PlatePackInput::minimal(1, gcode);
-    if let Some(model_id) = extract_gcode_comment_value(gcode, &["; model id = ", "; printer_model_id = "]) {
+    if let Some(model_id) =
+        extract_gcode_comment_value(gcode, &["; model id = ", "; printer_model_id = "])
+    {
         plate.printer_model_id = model_id.to_string();
     }
-    if let Some(t) = extract_gcode_comment_value(gcode, &["; total estimated time: ", "; model printing time: "]) {
+    if let Some(t) = extract_gcode_comment_value(
+        gcode,
+        &["; total estimated time: ", "; model printing time: "],
+    ) {
         plate.prediction_secs = parse_hms_duration_secs(t);
     }
-    if let Some(w) = extract_gcode_comment_value(gcode, &["; total filament weight [g] : ", "; total filament weight [g]: "]) {
+    if let Some(w) = extract_gcode_comment_value(
+        gcode,
+        &[
+            "; total filament weight [g] : ",
+            "; total filament weight [g]: ",
+        ],
+    ) {
         if let Ok(grams) = w.split(',').next().unwrap_or(w).trim().parse::<f64>() {
             plate.weight_g = grams;
         }
@@ -371,13 +382,21 @@ fn build_default_project_settings_json(input: &Sliced3mfInput) -> String {
             if p.nozzle_diameters.is_empty() {
                 vec!["0.4".to_string()]
             } else {
-                p.nozzle_diameters.iter().map(|d| format!("{d:.1}")).collect()
+                p.nozzle_diameters
+                    .iter()
+                    .map(|d| format!("{d:.1}"))
+                    .collect()
             }
         })
         .unwrap_or_else(|| vec!["0.4".to_string()]);
     let filament_types: Vec<String> = first
         .filter(|p| !p.filaments.is_empty())
-        .map(|p| p.filaments.iter().map(|f| f.filament_type.clone()).collect())
+        .map(|p| {
+            p.filaments
+                .iter()
+                .map(|f| f.filament_type.clone())
+                .collect()
+        })
         .unwrap_or_else(|| vec!["PLA".to_string()]);
     let filament_colours: Vec<String> = first
         .filter(|p| !p.filaments.is_empty())
@@ -542,11 +561,7 @@ fn pack_3mf_inner(input: &Sliced3mfInput, include_gcode: bool) -> Result<Vec<u8>
                 zip.start_file(format!("Metadata/plate_{idx}.gcode.md5"), deflated)?;
                 zip.write_all(gcode_md5.as_bytes())?;
             }
-            let plate_json = match plate
-                .plate_json
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
+            let plate_json = match plate.plate_json.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(s) => s.to_string(),
                 None => build_default_plate_json(plate),
             };
@@ -556,18 +571,23 @@ fn pack_3mf_inner(input: &Sliced3mfInput, include_gcode: bool) -> Result<Vec<u8>
             // Bambu Studio stores PNGs uncompressed inside .3mf archives.
             let png_bytes: &[u8] = match plate.thumbnail_png.as_deref().filter(|b| !b.is_empty()) {
                 Some(png) => png,
-                None => cached_fallback_lg
-                    .get_or_insert_with(|| generate_fallback_plate_png(256, 256)),
+                None => {
+                    cached_fallback_lg.get_or_insert_with(|| generate_fallback_plate_png(256, 256))
+                }
             };
             zip.start_file(format!("Metadata/plate_{idx}.png"), stored)?;
             zip.write_all(png_bytes)?;
 
-            let small_png_bytes: &[u8] =
-                match plate.small_thumbnail_png.as_deref().filter(|b| !b.is_empty()) {
-                    Some(png) => png,
-                    None => cached_fallback_sm
-                        .get_or_insert_with(|| generate_fallback_plate_png(128, 128)),
-                };
+            let small_png_bytes: &[u8] = match plate
+                .small_thumbnail_png
+                .as_deref()
+                .filter(|b| !b.is_empty())
+            {
+                Some(png) => png,
+                None => {
+                    cached_fallback_sm.get_or_insert_with(|| generate_fallback_plate_png(128, 128))
+                }
+            };
             zip.start_file(format!("Metadata/plate_{idx}_small.png"), stored)?;
             zip.write_all(small_png_bytes)?;
         }
@@ -799,6 +819,324 @@ pub fn sanitize_remote_name(name: &str) -> String {
     }
 }
 
+/// Decode standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) and
+/// valid decimal/hex numeric character references, leaving unknown or invalid
+/// references (such as `&nbsp;`, `&#0;`, `&#xd800;`) verbatim (OBN `model_title_test.cpp`).
+fn decode_xml_entities(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = input[i + 1..].find(';') {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    s if s.starts_with("#x") || s.starts_with("#X") => {
+                        u32::from_str_radix(&s[2..], 16)
+                            .ok()
+                            .filter(|&cp| cp != 0 && !(0xD800..=0xDFFF).contains(&cp))
+                            .and_then(char::from_u32)
+                    }
+                    s if s.starts_with('#') => s[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&cp| cp != 0 && !(0xD800..=0xDFFF).contains(&cp))
+                        .and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extract `<metadata name="target_name">...</metadata>` from `3D/3dmodel.model` XML
+/// (OBN `model_metadata_test.cpp` & `model_title_test.cpp`).
+///
+/// Skips comments (`<!-- ... -->`) and CDATA outside elements, handles single/double quotes,
+/// whitespace around `=`, `>` inside quoted attribute values, literal CDATA inside element
+/// body, inline comments inside body, and rejects look-alike tag/attribute names.
+pub fn xml_metadata_value(xml: &str, target_name: &str) -> String {
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if xml[i..].starts_with("<!--") {
+            match xml[i + 4..].find("-->") {
+                Some(end) => {
+                    i += 4 + end + 3;
+                    continue;
+                }
+                None => return String::new(),
+            }
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            match xml[i + 9..].find("]]>") {
+                Some(end) => {
+                    i += 9 + end + 3;
+                    continue;
+                }
+                None => return String::new(),
+            }
+        }
+        // Check exact `<metadata` followed by whitespace, `>`, or `/`.
+        let rest = &xml[i..];
+        let is_metadata = rest.starts_with("<metadata")
+            && rest
+                .as_bytes()
+                .get(9)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
+        if !is_metadata {
+            i += 1;
+            continue;
+        }
+        // Parse tag attributes respecting quotes so `>` inside quotes doesn't close the tag.
+        let mut j = i + 9;
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                tag_end = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(end_idx) = tag_end else {
+            return String::new();
+        };
+        let attr_str = &xml[i + 9..end_idx];
+        let self_closing = attr_str.trim_end().ends_with('/');
+        let matched = parse_xml_attr(attr_str, "name").as_deref() == Some(target_name);
+        i = end_idx + 1;
+        if !matched {
+            continue;
+        }
+        if self_closing {
+            return String::new();
+        }
+        // Accumulate body until `</metadata>`, keeping CDATA literal and skipping comments.
+        let mut body = String::new();
+        while i < bytes.len() {
+            if xml[i..].starts_with("</metadata>") {
+                return body;
+            }
+            if xml[i..].starts_with("<!--") {
+                match xml[i + 4..].find("-->") {
+                    Some(end) => {
+                        i += 4 + end + 3;
+                        continue;
+                    }
+                    None => return String::new(),
+                }
+            }
+            if xml[i..].starts_with("<![CDATA[") {
+                match xml[i + 9..].find("]]>") {
+                    Some(end) => {
+                        body.push_str(&xml[i + 9..i + 9 + end]);
+                        i += 9 + end + 3;
+                        continue;
+                    }
+                    None => return String::new(),
+                }
+            }
+            let next_lt = xml[i..].find('<').unwrap_or(bytes.len() - i);
+            if next_lt == 0 {
+                // Unclosed or unexpected `<`
+                let ch = xml[i..].chars().next().unwrap_or('\0');
+                body.push(ch);
+                i += ch.len_utf8();
+            } else {
+                body.push_str(&decode_xml_entities(&xml[i..i + next_lt]));
+                i += next_lt;
+            }
+        }
+        // Unterminated `<metadata name="Title">`
+        return String::new();
+    }
+    String::new()
+}
+
+fn parse_xml_attr(attrs: &str, want_key: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let k_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let key = &attrs[k_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let q = bytes[i];
+        i += 1;
+        let v_start = i;
+        while i < bytes.len() && bytes[i] != q {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = &attrs[v_start..i];
+        i += 1;
+        if key == want_key {
+            return Some(decode_xml_entities(val));
+        }
+    }
+    None
+}
+
+/// Extract `<metadata name="Title">` from `3D/3dmodel.model` XML (OBN `model_title_test.cpp`).
+pub fn model_title_from_3dmodel(xml: &str) -> String {
+    xml_metadata_value(xml, "Title")
+}
+
+/// Extract `<metadata name="DesignModelId">` from `3D/3dmodel.model` inside a `.3mf` archive
+/// (OBN `model_metadata_test.cpp`). Returns `Err` if file is missing, not a ZIP, or lacks
+/// `3D/3dmodel.model`.
+pub fn makerworld_design_id_from_3mf(path: &std::path::Path) -> Result<String, PackError> {
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let mut model = archive
+        .by_name("3D/3dmodel.model")
+        .map_err(|e| PackError::Message(format!("missing 3D/3dmodel.model: {e}")))?;
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut model, &mut xml)?;
+    Ok(xml_metadata_value(&xml, "DesignModelId"))
+}
+
+/// Extract sliced plate indices (`<metadata key="index" value="N"/>`) from `Metadata/slice_info.config`
+/// (OBN `model_title_test.cpp`).
+pub fn plates_from_slice_info(xml: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<plate>") {
+        let after = &rest[pos + 7..];
+        let block_end = after.find("</plate>").unwrap_or(after.len());
+        let block = &after[..block_end];
+        let mut scan = block;
+        while let Some(mpos) = scan.find("<metadata") {
+            let mrest = &scan[mpos + 9..];
+            let Some(mend) = mrest.find('>') else {
+                break;
+            };
+            let attrs = &mrest[..mend];
+            if parse_xml_attr(attrs, "key").as_deref() == Some("index") {
+                if let Some(idx) =
+                    parse_xml_attr(attrs, "value").and_then(|v| v.parse::<u32>().ok())
+                {
+                    if idx > 0 && !out.contains(&idx) {
+                        out.push(idx);
+                    }
+                }
+            }
+            scan = &mrest[mend + 1..];
+        }
+        rest = &after[block_end..];
+    }
+    out
+}
+
+/// Extract a named entry from a `.3mf` ZIP archive in memory (OBN `cover_cache_test.cpp`).
+pub fn read_3mf_entry(bytes: &[u8], entry_name: &str) -> Result<Option<Vec<u8>>, PackError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let result = match archive.by_name(entry_name) {
+        Ok(mut entry) => {
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut out)?;
+            Ok(Some(out))
+        }
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(e) => Err(PackError::Zip(e)),
+    };
+    result
+}
+
+/// Candidate file metadata for title-based cover matching (OBN `model_title_test.cpp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverFileCandidate {
+    pub storage: String,
+    pub path: String,
+    pub mtime: i64,
+}
+
+/// Walk merged storage listings newest-first (deduplicating paths across storages, capping at 64
+/// newest `.gcode.3mf` files) and return the first file whose 3MF title equals `model_name` and
+/// whose `slice_info.config` lists `plate_idx` (OBN `model_title_test.cpp`).
+pub fn match_model_by_title<FRead, FPlates>(
+    listings: &[CoverFileCandidate],
+    model_name: &str,
+    plate_idx: u32,
+    mut read_title: FRead,
+    mut read_plates: FPlates,
+) -> Option<CoverFileCandidate>
+where
+    FRead: FnMut(&str, &str) -> Option<String>,
+    FPlates: FnMut(&str) -> Vec<u32>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut sorted: Vec<CoverFileCandidate> = listings
+        .iter()
+        .filter(|c| c.path.ends_with(".gcode.3mf") && seen.insert(c.path.clone()))
+        .cloned()
+        .collect();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.mtime));
+    for cand in sorted.into_iter().take(64) {
+        if let Some(title) = read_title(&cand.path, &cand.storage) {
+            if title == model_name {
+                let plates = read_plates(&cand.path);
+                if plates.is_empty() || plates.contains(&plate_idx) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,8 +1242,11 @@ mod tests {
         assert!(slice_info.contains("extruder_type\" value=\"dual\""));
         assert!(slice_info.contains("nozzle_volume_type\" value=\"Standard,Standard\""));
         assert!(slice_info.contains("filament_maps\" value=\"1 2\""));
-        assert!(slice_info.contains("<nozzle index=\"1\" diameter=\"0.4\" type=\"hardened_steel\" extruder_id=\"1\"/>"));
-        assert!(slice_info.contains("<layer_filament_list filament_list=\"0 1\" layer_ranges=\"0 99\"/>"));
+        assert!(slice_info.contains(
+            "<nozzle index=\"1\" diameter=\"0.4\" type=\"hardened_steel\" extruder_id=\"1\"/>"
+        ));
+        assert!(slice_info
+            .contains("<layer_filament_list filament_list=\"0 1\" layer_ranges=\"0 99\"/>"));
         let fil_seq: Value =
             serde_json::from_str(&read_entry(&mut zip, "Metadata/filament_sequence.json")).unwrap();
         assert_eq!(fil_seq["plate_1"]["sequence"], json!([1, 2, 1]));

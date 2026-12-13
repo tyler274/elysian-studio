@@ -10,17 +10,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
+use hkdf::Hkdf;
 use openh264::decoder::Decoder;
 use rand::Rng;
+use sha2::Sha256;
 
 use elysian_device::Frame;
 
 use crate::agora::{
-    encryption_config, on_encoded_video_frame, AgoraJoin, RtcSession, AREA_CODE_AS, AREA_CODE_CN,
-    AREA_CODE_EU, AREA_CODE_NA, AREA_CODE_US, CLIENT_ROLE_AUDIENCE, ENCRYPTION_AES_256_GCM2,
+    agora_rdt_ctrl_hello, encryption_config, on_encoded_video_frame, AgoraJoin, EncryptionConfig,
+    RtcSession, AREA_CODE_AS, AREA_CODE_CN, AREA_CODE_EU, AREA_CODE_NA, AREA_CODE_US,
+    CLIENT_ROLE_AUDIENCE, ENCRYPTION_AES_256_GCM2, RDT_MTYPE_CTRL, RDT_MTYPE_SETUP,
 };
 use crate::camera::{new_h264_decoder, CameraError};
 use crate::https;
@@ -378,6 +383,64 @@ pub fn stream_vos_frames_cancellable(
     )))
 }
 
+/// Derive a 32-byte AES-256-GCM2 media key from `EncryptionConfig` (`stream_key` + 32-byte `salt`)
+/// using HKDF-SHA256 (RFC 5869, pure safe Rust).
+pub fn derive_gcm2_key(enc: &EncryptionConfig) -> Result<[u8; 32], CameraError> {
+    if enc.key.is_empty() && enc.salt.is_empty() {
+        return Err(CameraError::Message(
+            "agora gcm2: missing encryption key and salt".into(),
+        ));
+    }
+    let hk = Hkdf::<Sha256>::new(Some(&enc.salt), enc.key.as_bytes());
+    let mut key = [0u8; 32];
+    hk.expand(b"agora-aes-256-gcm2-media", &mut key)
+        .map_err(|_| CameraError::Message("agora gcm2: hkdf expand failed".into()))?;
+    Ok(key)
+}
+
+/// Encrypt an Agora media payload under AES-256-GCM2 (`[12-byte nonce][ciphertext || 16-byte tag]`).
+pub fn encrypt_gcm2_packet(
+    enc: &EncryptionConfig,
+    nonce: &[u8; 12],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CameraError> {
+    let key = derive_gcm2_key(enc)?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| CameraError::Message("agora gcm2: invalid key length".into()))?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(nonce), plaintext)
+        .map_err(|_| CameraError::Message("agora gcm2: encrypt failed".into()))?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypt an Agora AES-256-GCM2 packet (`[12-byte nonce][ciphertext || 16-byte tag]`).
+pub fn decrypt_gcm2_packet(enc: &EncryptionConfig, packet: &[u8]) -> Result<Vec<u8>, CameraError> {
+    // Minimum size: 12-byte nonce + 16-byte GCM authentication tag.
+    if packet.len() < 28 {
+        return Err(CameraError::Message("agora gcm2: packet too short".into()));
+    }
+    let key = derive_gcm2_key(enc)?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| CameraError::Message("agora gcm2: invalid key length".into()))?;
+    cipher
+        .decrypt(Nonce::from_slice(&packet[..12]), &packet[12..])
+        .map_err(|_| CameraError::Message("agora gcm2: authentication failed".into()))
+}
+
+/// Frame an RDT JSON handshake (`agora_rdt_hello` / `agora_rdt_ctrl_hello`) for VOS delivery.
+pub fn encode_rdt_frame(mtype: u32, json_body: &str) -> Vec<u8> {
+    let payload = json_body.as_bytes();
+    let mut out = Vec::with_capacity(6 + payload.len());
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(mtype as u16).to_be_bytes());
+    out.extend_from_slice(&(RDT_MTYPE_SETUP as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
 fn subscribe_edge(
     edge: &VosEdge,
     join: &AgoraJoin,
@@ -395,6 +458,13 @@ fn subscribe_edge(
     let login = encode_vos_login(join, session, edge);
     sock.send(&login)?;
     sock.send(&login[4..])?;
+    // Send RDT video + ctrl handshakes matching BambuTunnelAgora::start / sendRdtMessage.
+    let rdt_video = encode_rdt_frame(RDT_MTYPE_SETUP, &session.rdt_hello);
+    let _ = sock.send(&rdt_video);
+    let ctrl_json = agora_rdt_ctrl_hello(join.rdt_pid(), join.rdt_ver());
+    let rdt_ctrl = encode_rdt_frame(RDT_MTYPE_CTRL, &ctrl_json);
+    let _ = sock.send(&rdt_ctrl);
+
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut buf = [0u8; 2048];
     let mut saw = false;
@@ -410,14 +480,22 @@ fn subscribe_edge(
             Err(err) => return Err(err.into()),
         };
         saw = true;
-        for nal in annexb_or_rtp(depay, &buf[..n]) {
-            match on_encoded_video_frame(decoder, &nal) {
-                Ok(Some(frame)) => {
-                    if !on_frame(frame) {
-                        return Ok(());
-                    }
+        let decrypted;
+        let media_slice = if let Some(enc) = session.encryption.as_ref() {
+            if let Ok(plain) = decrypt_gcm2_packet(enc, &buf[..n]) {
+                decrypted = plain;
+                decrypted.as_slice()
+            } else {
+                &buf[..n]
+            }
+        } else {
+            &buf[..n]
+        };
+        for nal in annexb_or_rtp(depay, media_slice) {
+            if let Ok(Some(frame)) = on_encoded_video_frame(decoder, &nal) {
+                if !on_frame(frame) {
+                    return Ok(());
                 }
-                Ok(None) | Err(_) => {}
             }
         }
     }
