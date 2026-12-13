@@ -655,7 +655,14 @@ fn rewrite_feature_fans(
             }
             continue;
         }
-        out.push_str(line);
+        if line.contains(";_EXTRUDE_SET_SPEED") || line.contains(";_EXTERNAL_PERIMETER") {
+            let cleaned = line
+                .replace(";_EXTRUDE_SET_SPEED", "")
+                .replace(";_EXTERNAL_PERIMETER", "");
+            out.push_str(cleaned.trim_end());
+        } else {
+            out.push_str(line);
+        }
         out.push('\n');
     }
     out
@@ -731,12 +738,14 @@ mod tests {
 
     #[test]
     fn first_layers_use_closed_fan() {
-        let mut s = SliceSettings::default();
-        s.close_fan_the_first_x_layers = 2;
-        s.first_x_layer_part_fan_speed = 0;
-        s.fan_min_speed = 100;
-        s.fan_max_speed = 100;
-        s.reduce_fan_stop_start_freq = true;
+        let s = SliceSettings {
+            close_fan_the_first_x_layers: 2,
+            first_x_layer_part_fan_speed: 0,
+            fan_min_speed: 100,
+            fan_max_speed: 100,
+            reduce_fan_stop_start_freq: true,
+            ..SliceSettings::default()
+        };
         assert_eq!(part_fan_percent(0, 1.0, &s), 0);
         assert_eq!(part_fan_percent(1, 1.0, &s), 0);
         assert_eq!(part_fan_percent(2, 1.0, &s), 100);
@@ -752,13 +761,15 @@ mod tests {
 
     #[test]
     fn interpolates_between_min_and_max() {
-        let mut s = SliceSettings::default();
-        s.close_fan_the_first_x_layers = 0;
-        s.fan_min_speed = 20;
-        s.fan_max_speed = 100;
-        s.reduce_fan_stop_start_freq = true;
-        s.slow_down_layer_time_s = 8.0;
-        s.fan_cooling_layer_time_s = 60.0;
+        let s = SliceSettings {
+            close_fan_the_first_x_layers: 0,
+            fan_min_speed: 20,
+            fan_max_speed: 100,
+            reduce_fan_stop_start_freq: true,
+            slow_down_layer_time_s: 8.0,
+            fan_cooling_layer_time_s: 60.0,
+            ..SliceSettings::default()
+        };
         assert_eq!(part_fan_percent(1, 4.0, &s), 100);
         assert_eq!(part_fan_percent(1, 80.0, &s), 20);
         let mid = part_fan_percent(1, 34.0, &s);
@@ -775,10 +786,12 @@ mod tests {
 
     #[test]
     fn slows_short_layer_toward_target_time() {
-        let mut s = SliceSettings::default();
-        s.slow_down_for_layer_cooling = true;
-        s.slow_down_layer_time_s = 8.0;
-        s.slow_down_min_speed_mm_s = 20.0;
+        let s = SliceSettings {
+            slow_down_for_layer_cooling: true,
+            slow_down_layer_time_s: 8.0,
+            slow_down_min_speed_mm_s: 20.0,
+            ..SliceSettings::default()
+        };
         let gcode =
             "; CHANGE_LAYER\n;LAYER:1\nG1 Z0.400 F600\nG0 X0 Y0 F24000\nG1 X400 Y0 E10 F12000\n";
         let out = apply_layer_cooling_slowdown(gcode, &s);
@@ -794,10 +807,12 @@ mod tests {
 
     #[test]
     fn cooling_slowdown_respects_min_speed() {
-        let mut s = SliceSettings::default();
-        s.slow_down_for_layer_cooling = true;
-        s.slow_down_layer_time_s = 8.0;
-        s.slow_down_min_speed_mm_s = 20.0;
+        let s = SliceSettings {
+            slow_down_for_layer_cooling: true,
+            slow_down_layer_time_s: 8.0,
+            slow_down_min_speed_mm_s: 20.0,
+            ..SliceSettings::default()
+        };
         let gcode = "; CHANGE_LAYER\n;LAYER:1\nG1 X10 Y0 E1 F6000\n";
         let out = apply_layer_cooling_slowdown(gcode, &s);
         assert!(out.contains(" F1200"), "{out}");
@@ -805,9 +820,11 @@ mod tests {
 
     #[test]
     fn cooling_slowdown_skips_when_disabled() {
-        let mut s = SliceSettings::default();
-        s.slow_down_for_layer_cooling = false;
-        s.slow_down_layer_time_s = 8.0;
+        let s = SliceSettings {
+            slow_down_for_layer_cooling: false,
+            slow_down_layer_time_s: 8.0,
+            ..SliceSettings::default()
+        };
         let gcode = "; CHANGE_LAYER\n;LAYER:1\nG1 X400 Y0 E10 F12000\n";
         let out = apply_layer_cooling_slowdown(gcode, &s);
         assert!(out.contains(" F12000"), "{out}");
@@ -815,11 +832,13 @@ mod tests {
 
     #[test]
     fn cooling_skips_outer_walls_when_flag_set() {
-        let mut s = SliceSettings::default();
-        s.slow_down_for_layer_cooling = true;
-        s.slow_down_layer_time_s = 8.0;
-        s.slow_down_min_speed_mm_s = 20.0;
-        s.no_slow_down_for_cooling_on_outwalls = true;
+        let s = SliceSettings {
+            slow_down_for_layer_cooling: true,
+            slow_down_layer_time_s: 8.0,
+            slow_down_min_speed_mm_s: 20.0,
+            no_slow_down_for_cooling_on_outwalls: true,
+            ..SliceSettings::default()
+        };
         let gcode = "; CHANGE_LAYER\n;LAYER:1\nG1 X400 Y0 E10 F12000;_EXTRUDE_SET_SPEED;_EXTERNAL_PERIMETER\nG1 X400 Y400 E20 F18000\n";
         let out = apply_layer_cooling_slowdown(gcode, &s);
         assert!(
@@ -831,14 +850,16 @@ mod tests {
 
     #[test]
     fn overhang_fan_markers_become_pwm() {
-        let mut s = SliceSettings::default();
-        s.close_fan_the_first_x_layers = 0;
-        s.fan_min_speed = 20;
-        s.fan_max_speed = 20;
-        s.reduce_fan_stop_start_freq = true;
-        s.enable_overhang_bridge_fan = true;
-        s.overhang_fan_speed = 100;
-        s.slow_down_layer_time_s = 0.0;
+        let s = SliceSettings {
+            close_fan_the_first_x_layers: 0,
+            fan_min_speed: 20,
+            fan_max_speed: 20,
+            reduce_fan_stop_start_freq: true,
+            enable_overhang_bridge_fan: true,
+            overhang_fan_speed: 100,
+            slow_down_layer_time_s: 0.0,
+            ..SliceSettings::default()
+        };
         let gcode = "; CHANGE_LAYER\n;LAYER:1\nG1 Z0.400 F600\n;_OVERHANG_FAN_START\nG1 X1 Y0 E1 F3000\n;_OVERHANG_FAN_END\n";
         let out = apply_part_cooling(gcode, &s);
         assert!(!out.contains(";_OVERHANG_FAN"), "{out}");
@@ -852,13 +873,15 @@ mod tests {
 
     #[test]
     fn ironing_fan_markers_become_pwm() {
-        let mut s = SliceSettings::default();
-        s.close_fan_the_first_x_layers = 0;
-        s.fan_min_speed = 100;
-        s.fan_max_speed = 100;
-        s.reduce_fan_stop_start_freq = true;
-        s.ironing_fan_speed = 40;
-        s.slow_down_layer_time_s = 0.0;
+        let s = SliceSettings {
+            close_fan_the_first_x_layers: 0,
+            fan_min_speed: 100,
+            fan_max_speed: 100,
+            reduce_fan_stop_start_freq: true,
+            ironing_fan_speed: 40,
+            slow_down_layer_time_s: 0.0,
+            ..SliceSettings::default()
+        };
         let gcode = "; CHANGE_LAYER\n;LAYER:1\nG1 Z0.400 F600\n;_IRONING_FAN_START\nG1 X1 Y0 E1 F1800\n;_IRONING_FAN_END\n";
         let out = apply_part_cooling(gcode, &s);
         assert!(!out.contains(";_IRONING_FAN"), "{out}");
@@ -876,11 +899,13 @@ mod tests {
 
     #[test]
     fn additional_fan_ramps_to_full() {
-        let mut s = SliceSettings::default();
-        s.close_additional_fan_first_x_layers = 1;
-        s.additional_fan_full_speed_layer = 5;
-        s.first_x_layer_fan_speed = 0;
-        s.additional_cooling_fan_speed = 100;
+        let s = SliceSettings {
+            close_additional_fan_first_x_layers: 1,
+            additional_fan_full_speed_layer: 5,
+            first_x_layer_fan_speed: 0,
+            additional_cooling_fan_speed: 100,
+            ..SliceSettings::default()
+        };
         assert_eq!(additional_fan_percent(0, &s), 0);
         assert_eq!(additional_fan_percent(1, &s), 25);
         assert_eq!(additional_fan_percent(4, &s), 100);
@@ -897,16 +922,18 @@ mod tests {
 
     #[test]
     fn auxiliary_fan_emits_p2_after_layer_z() {
-        let mut s = SliceSettings::default();
-        s.auxiliary_fan = true;
-        s.additional_cooling_fan_speed = 75;
-        s.close_additional_fan_first_x_layers = 1;
-        s.first_x_layer_fan_speed = 0;
-        s.close_fan_the_first_x_layers = 1;
-        s.fan_min_speed = 100;
-        s.fan_max_speed = 100;
-        s.reduce_fan_stop_start_freq = true;
-        s.slow_down_layer_time_s = 0.0;
+        let s = SliceSettings {
+            auxiliary_fan: true,
+            additional_cooling_fan_speed: 75,
+            close_additional_fan_first_x_layers: 1,
+            first_x_layer_fan_speed: 0,
+            close_fan_the_first_x_layers: 1,
+            fan_min_speed: 100,
+            fan_max_speed: 100,
+            reduce_fan_stop_start_freq: true,
+            slow_down_layer_time_s: 0.0,
+            ..SliceSettings::default()
+        };
         let gcode = "; CHANGE_LAYER\n;LAYER:0\nG1 Z0.200 F600\nG1 X1 Y0 E1 F3000\n\
                      ; CHANGE_LAYER\n;LAYER:1\nG1 Z0.400 F600\nG1 X2 Y0 E1 F3000\n";
         let out = apply_part_cooling(gcode, &s);
@@ -927,9 +954,11 @@ mod tests {
 
     #[test]
     fn no_p2_without_auxiliary_fan() {
-        let mut s = SliceSettings::default();
-        s.additional_cooling_fan_speed = 75;
-        s.slow_down_layer_time_s = 0.0;
+        let s = SliceSettings {
+            additional_cooling_fan_speed: 75,
+            slow_down_layer_time_s: 0.0,
+            ..SliceSettings::default()
+        };
         let gcode = "; CHANGE_LAYER\n;LAYER:0\nG1 Z0.200 F600\nG1 X1 Y0 E1 F3000\n";
         let out = apply_part_cooling(gcode, &s);
         assert!(!out.contains("M106 P2"), "{out}");
@@ -937,15 +966,17 @@ mod tests {
 
     #[test]
     fn pre_start_overhang_fan_spins_up_early() {
-        let mut s = SliceSettings::default();
-        s.close_fan_the_first_x_layers = 0;
-        s.fan_min_speed = 20;
-        s.fan_max_speed = 20;
-        s.reduce_fan_stop_start_freq = true;
-        s.enable_overhang_bridge_fan = true;
-        s.overhang_fan_speed = 100;
-        s.pre_start_fan_time_s = 2.0;
-        s.slow_down_layer_time_s = 0.0;
+        let s = SliceSettings {
+            close_fan_the_first_x_layers: 0,
+            fan_min_speed: 20,
+            fan_max_speed: 20,
+            reduce_fan_stop_start_freq: true,
+            enable_overhang_bridge_fan: true,
+            overhang_fan_speed: 100,
+            pre_start_fan_time_s: 2.0,
+            slow_down_layer_time_s: 0.0,
+            ..SliceSettings::default()
+        };
         // 75 mm at 50 mm/s = 1.5 s of travel before the overhang marker.
         let gcode = "; CHANGE_LAYER\n;LAYER:1\nG1 Z0.400 F600\nG1 X0 Y0 E1 F3000\n\
                      G1 X75 Y0 E1 F3000\n;_OVERHANG_FAN_START\nG1 X76 Y0 E0.1 F3000\n;_OVERHANG_FAN_END\n";

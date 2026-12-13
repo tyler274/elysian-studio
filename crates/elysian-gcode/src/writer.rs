@@ -15,12 +15,17 @@ use crate::paths::{overhang_rings, Extrude};
 use crate::processor::ProcessedToolpath;
 use crate::GcodeError;
 
-/// Optional overrides for G-code generation (H2C toolchange templates, etc.).
+/// Optional overrides for G-code generation (H2C toolchange templates, origin, by-object G-code).
 #[derive(Debug, Clone, Default)]
 pub struct GcodeOptions<'a> {
     /// Custom `change_filament_gcode` template expanded on every toolchange.
     /// When `None` or empty, falls back to standard `T{t}` + optional standby `M104`.
     pub change_filament_gcode: Option<&'a str>,
+    /// XY coordinate translation applied to emitted G-code (`GCode::set_origin`).
+    pub origin_xy: (f64, f64),
+    /// Custom G-code template emitted between sequential objects when
+    /// `print_sequence = "by object"` (`complete_objects`).
+    pub between_objects_gcode: Option<&'a str>,
 }
 
 /// Placeholder context values for [`expand_change_filament_gcode`].
@@ -47,10 +52,8 @@ pub fn expand_change_filament_gcode(
     tc: &ToolchangeContext,
 ) -> String {
     let mut ctx = PlaceholderContext::new();
-    let prev_nozzle = settings
-        .filament_extruder_index(tc.previous_filament.max(0) as usize) as i32;
-    let next_nozzle = settings
-        .filament_extruder_index(tc.next_filament.max(0) as usize) as i32;
+    let prev_nozzle = settings.filament_extruder_index(tc.previous_filament.max(0) as usize) as i32;
+    let next_nozzle = settings.filament_extruder_index(tc.next_filament.max(0) as usize) as i32;
     ctx.set("previous_extruder", tc.previous_extruder);
     ctx.set("next_extruder", tc.next_extruder);
     ctx.set("current_extruder", tc.next_extruder);
@@ -90,6 +93,7 @@ pub fn expand_change_filament_gcode(
         settings.initial_layer_acceleration_mm_s2,
     );
     ctx.set("default_acceleration", settings.default_acceleration_mm_s2);
+    ctx.set("travel_acceleration", settings.travel_acceleration_mm_s2);
 
     let temp = i32::from(settings.temperature_c);
     let temp_init = i32::from(settings.temperature_initial_layer_c);
@@ -104,6 +108,18 @@ pub fn expand_change_filament_gcode(
     ctx.set("nozzle_temperature_initial_layer", temp_init);
     ctx.set("nozzle_temperature_range_high", temp_high);
     ctx.set("flush_temperatures", temp_high);
+    ctx.set_list(
+        "filament_pre_cooling_temperature",
+        [settings.filament_pre_cooling_temperature],
+    );
+    ctx.set_list(
+        "filament_pre_cooling_temperature_nc",
+        [settings.filament_pre_cooling_temperature_nc],
+    );
+    ctx.set(
+        "temperature_vitrification",
+        settings.temperature_vitrification_c,
+    );
     ctx.set("filament_tower_interface_print_temp", temp);
     ctx.set("filament_tower_interface_purge_volume", 0.0);
     ctx.set("is_prime_tower_interface", 0);
@@ -117,6 +133,7 @@ pub fn expand_change_filament_gcode(
     ctx.set("filament_max_volumetric_speed", vol_speed);
 
     let retract_tc = settings.retraction_length_mm.max(0.8);
+    ctx.set("retract_length_toolchange", retract_tc);
     ctx.set("old_retract_length_toolchange", retract_tc);
     ctx.set("new_retract_length_toolchange", retract_tc);
     ctx.set("new_extruder_retracted_length", retract_tc);
@@ -126,7 +143,15 @@ pub fn expand_change_filament_gcode(
         i32::from(settings.long_retraction_when_cut),
     );
     ctx.set(
+        "long_retractions_when_cut",
+        i32::from(settings.long_retraction_when_cut),
+    );
+    ctx.set(
         "long_retraction_when_ec",
+        i32::from(settings.long_retraction_when_ec),
+    );
+    ctx.set(
+        "long_retractions_when_ec",
         i32::from(settings.long_retraction_when_ec),
     );
     ctx.set(
@@ -141,6 +166,8 @@ pub fn expand_change_filament_gcode(
         "retraction_distance_when_ec",
         settings.retraction_distance_when_ec,
     );
+    ctx.set("nozzle_diameter", settings.nozzle_diameter_mm);
+    ctx.set("filament_ids", "GFA00");
 
     let (wt_x, wt_y) = settings.wipe_tower_center_mm();
     ctx.set("x_after_toolchange", wt_x);
@@ -332,18 +359,18 @@ fn merge_objects_by_layer(objects: &[SliceResult], settings: &SliceSettings) -> 
                             .region_settings
                             .push(layer.region_settings[r].clone());
                         if has_reg_walls {
-                            combined.region_infill.push(
-                                layer.region_infill.get(r).cloned().unwrap_or_default(),
-                            );
-                            combined.region_outer_walls.push(
-                                layer.region_outer_walls.get(r).cloned().unwrap_or_default(),
-                            );
-                            combined.region_inner_walls.push(
-                                layer.region_inner_walls.get(r).cloned().unwrap_or_default(),
-                            );
-                            combined.region_gap_infill.push(
-                                layer.region_gap_infill.get(r).cloned().unwrap_or_default(),
-                            );
+                            combined
+                                .region_infill
+                                .push(layer.region_infill.get(r).cloned().unwrap_or_default());
+                            combined
+                                .region_outer_walls
+                                .push(layer.region_outer_walls.get(r).cloned().unwrap_or_default());
+                            combined
+                                .region_inner_walls
+                                .push(layer.region_inner_walls.get(r).cloned().unwrap_or_default());
+                            combined
+                                .region_gap_infill
+                                .push(layer.region_gap_infill.get(r).cloned().unwrap_or_default());
                         } else {
                             combined.region_infill.push(layer.infill_region.clone());
                             combined.region_outer_walls.push(layer.outer_walls.clone());
@@ -351,9 +378,9 @@ fn merge_objects_by_layer(objects: &[SliceResult], settings: &SliceSettings) -> 
                             combined.region_gap_infill.push(layer.gap_infill.clone());
                         }
                         if has_reg_fills {
-                            combined.region_fills.push(
-                                layer.region_fills.get(r).cloned().unwrap_or_default(),
-                            );
+                            combined
+                                .region_fills
+                                .push(layer.region_fills.get(r).cloned().unwrap_or_default());
                         } else {
                             combined.region_fills.push(RegionFills {
                                 sparse: layer.infill.clone(),
@@ -414,8 +441,32 @@ pub fn write_gcode_for_objects_with_options(
         [] => write_gcode_with_options(settings, &SliceResult { layers: Vec::new() }, options),
         [one] => write_gcode_with_options(settings, one, options),
         many if settings.print_sequence_by_object() => {
+            // C++ `complete_objects` prints shorter objects before taller objects so
+            // the gantry clears already-printed parts when resetting Z to layer 0.
+            let mut order: Vec<usize> = (0..many.len()).collect();
+            order.sort_by(|&a, &b| {
+                let ha = many[a]
+                    .layers
+                    .iter()
+                    .map(|l| l.print_z_mm)
+                    .fold(0.0_f64, f64::max);
+                let hb = many[b]
+                    .layers
+                    .iter()
+                    .map(|l| l.print_z_mm)
+                    .fold(0.0_f64, f64::max);
+                ha.total_cmp(&hb)
+            });
             let mut layers = Vec::new();
-            for (oi, obj) in many.iter().enumerate() {
+            let mut object_starts = Vec::new();
+            for (oi, &idx) in order.iter().enumerate() {
+                let obj = &many[idx];
+                if obj.layers.is_empty() {
+                    continue;
+                }
+                if !layers.is_empty() {
+                    object_starts.push(layers.len());
+                }
                 let mut obj_layers = obj.layers.clone();
                 if !settings.skirt_per_object && oi > 0 {
                     for layer in &mut obj_layers {
@@ -424,7 +475,13 @@ pub fn write_gcode_for_objects_with_options(
                 }
                 layers.extend(obj_layers);
             }
-            write_gcode_with_options(settings, &SliceResult { layers }, options)
+            Ok(write_gcode_and_process_inner(
+                settings,
+                &SliceResult { layers },
+                options,
+                &object_starts,
+            )?
+            .0)
         }
         many => {
             let merged = merge_objects_by_layer(many, settings);
@@ -452,8 +509,46 @@ pub fn write_gcode_and_process(
     sliced: &SliceResult,
     options: &GcodeOptions<'_>,
 ) -> Result<(String, ProcessedToolpath), GcodeError> {
-    let max_z = sliced.layers.last().map(|l| l.print_z_mm).unwrap_or(0.0);
+    write_gcode_and_process_inner(settings, sliced, options, &[])
+}
+
+fn initial_active_extruder(settings: &SliceSettings, sliced: &SliceResult) -> i32 {
+    for layer in &sliced.layers {
+        for (r, cfg) in layer.region_settings.iter().enumerate() {
+            if region_has_walls(layer, r) || region_has_fills(layer, r) {
+                let fil = cfg.wall_filament.max(1);
+                return (fil - 1).max(0);
+            }
+        }
+    }
+    for fil in [
+        settings.wall_filament,
+        settings.sparse_infill_filament,
+        settings.solid_infill_filament,
+        settings.support_filament,
+        settings.support_interface_filament,
+    ] {
+        if fil > 0 {
+            return (fil - 1).max(0);
+        }
+    }
+    0
+}
+
+fn write_gcode_and_process_inner(
+    settings: &SliceSettings,
+    sliced: &SliceResult,
+    options: &GcodeOptions<'_>,
+    object_starts: &[usize],
+) -> Result<(String, ProcessedToolpath), GcodeError> {
+    let max_z = sliced
+        .layers
+        .iter()
+        .map(|l| l.print_z_mm)
+        .fold(0.0_f64, f64::max);
+    let last_z = sliced.layers.last().map(|l| l.print_z_mm).unwrap_or(max_z);
     let mut w = Writer::new(settings);
+    w.origin_xy = options.origin_xy;
     w.change_filament_gcode = options.change_filament_gcode.or_else(|| {
         let tpl = settings.change_filament_gcode.trim();
         (!tpl.is_empty()).then_some(tpl)
@@ -461,20 +556,36 @@ pub fn write_gcode_and_process(
     w.state.total_layers = sliced.layers.len();
     w.state.max_z = max_z;
     w.emit_header(max_z)?;
-    let custom_ctx =
+    let (start_ctx, end_ctx) =
         if settings.machine_start_gcode.is_empty() && settings.machine_end_gcode.is_empty() {
-            None
+            (None, None)
         } else {
             let (first_min, first_size) = first_layer_print_box(sliced);
-            Some(settings.placeholder_custom_gcode_context(
+            let mut s_ctx = settings.placeholder_custom_gcode_context(
+                0,
+                sliced.layers.len(),
+                max_z,
+                first_min,
+                first_size,
+            );
+            let init_ext = initial_active_extruder(settings, sliced);
+            s_ctx.set("current_extruder", init_ext);
+            s_ctx.set("current_extruder_id", init_ext);
+            s_ctx.set("initial_extruder", init_ext);
+            s_ctx.set("current_filament_id", init_ext);
+            s_ctx.set("initial_filament_id", init_ext);
+
+            let mut e_ctx = settings.placeholder_custom_gcode_context(
                 sliced.layers.len().saturating_sub(1),
                 sliced.layers.len(),
                 max_z,
                 first_min,
                 first_size,
-            ))
+            );
+            e_ctx.set("layer_z", last_z);
+            (Some(s_ctx), Some(e_ctx))
         };
-    w.emit_start(custom_ctx.as_ref())?;
+    w.emit_start(start_ctx.as_ref())?;
 
     let (object_min, object_max) = crate::timelapse::object_xy_bbox(sliced);
     let layer_active_tools: Vec<Vec<(i32, i32)>> = sliced
@@ -483,7 +594,8 @@ pub fn write_gcode_and_process(
         .map(|l| active_layer_region_tools(l, settings))
         .collect();
     for (layer_i, layer) in sliced.layers.iter().enumerate() {
-        let first = layer_i == 0;
+        let is_new_object = object_starts.contains(&layer_i);
+        let first = layer_i == 0 || is_new_object;
         w.state.layer_index = layer_i;
         w.state.lift_overhangs = lift_overhangs_in_window(&sliced.layers, layer.print_z_mm);
         // Grow internal_islands by overlap margin so infill endpoints extended by
@@ -513,12 +625,24 @@ pub fn write_gcode_and_process(
             layer.region_inner_walls.iter().flatten().cloned().collect()
         };
         w.state.outer_wall_paths = outer_walls.clone();
-        w.state.wall_paths = outer_walls
-            .into_iter()
-            .chain(inner_walls)
-            .collect();
-        if layer_i > 0 && settings.retract_when_changing_layer {
+        w.state.wall_paths = outer_walls.into_iter().chain(inner_walls).collect();
+        if layer_i > 0 && (settings.retract_when_changing_layer || is_new_object) {
             w.retract()?;
+        }
+        if is_new_object {
+            if let Some(tpl) = options.between_objects_gcode.filter(|s| !s.is_empty()) {
+                let mut b_ctx = PlaceholderContext::new();
+                b_ctx.set("layer_num", layer_i);
+                b_ctx.set("total_layer_count", sliced.layers.len());
+                b_ctx.set("layer_z", layer.print_z_mm);
+                b_ctx.set("max_layer_z", max_z);
+                let expanded = expand_placeholders(tpl, &b_ctx);
+                let trimmed = expanded.trim_end();
+                if !trimmed.is_empty() {
+                    w.out.push_str(trimmed);
+                    w.out.push('\n');
+                }
+            }
         }
         w.begin_layer();
         writeln!(w.out, "; CHANGE_LAYER")?;
@@ -685,8 +809,7 @@ pub fn write_gcode_and_process(
         let infill_first = settings.is_infill_first && !first;
         let emit_outer = |w: &mut Writer<'_>, paths: &[Polyline]| {
             w.set_print_role(PrintAccel::OuterWall);
-            let flow =
-                Flow::for_role(settings, FlowRole::ExternalPerimeter, flow_h, object_first);
+            let flow = Flow::for_role(settings, FlowRole::ExternalPerimeter, flow_h, object_first);
             let factor = settings.gcode_path_flow_factor(FlowRole::ExternalPerimeter, first);
             w.emit_wall_paths(
                 "Outer wall",
@@ -947,7 +1070,7 @@ pub fn write_gcode_and_process(
         w.emit_time_lapse(layer_i, layer, object_min, object_max, max_z)?;
     }
 
-    w.emit_end(custom_ctx.as_ref())?;
+    w.emit_end(end_ctx.as_ref())?;
     Ok(w.finish_processed(sliced.layers.len()))
 }
 

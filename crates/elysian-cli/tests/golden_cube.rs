@@ -7,8 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use elysian_config::{
-    bbl_oracle_paths, load_bbl_process, overlay_bbl_profile, write_flattened_bbl_profile,
-    SliceSettings,
+    load_bbl_process, overlay_bbl_profile, write_flattened_bbl_profile, SliceSettings,
 };
 use elysian_gcode::{
     assert_matches_cpp, layer_stats, parse_config_comments, parse_gcode, write_gcode,
@@ -17,7 +16,10 @@ use elysian_geom::TriangleMesh;
 use elysian_io::write_stl;
 use elysian_slicer::slice_mesh;
 
-use common::{find_bambu_studio, find_gcode, require_oracle};
+use common::{
+    assert_golden_invariants, assert_ratio_in_bounds, bambu_studio_or_skip,
+    bbl_oracle_paths_or_skip, find_gcode,
+};
 
 #[test]
 fn cube_gcode_layer_count() {
@@ -27,31 +29,24 @@ fn cube_gcode_layer_count() {
     let gcode = write_gcode(&settings, &sliced).expect("gcode");
     let stats = layer_stats(&gcode);
     assert!(
-        (90..=105).contains(&stats.layer_comments),
+        (95..=105).contains(&stats.layer_comments),
         "unexpected layer comments: {stats:?}\n{}",
         &gcode[..gcode.len().min(800)]
     );
     assert!(gcode.contains("G1 X"), "missing extrusion moves");
     assert!(gcode.contains("; CHANGE_LAYER"));
+    let report = parse_gcode(&gcode);
+    assert_golden_invariants("cube_default", &gcode, &report);
 }
 
 #[test]
 fn cube_matches_cpp_bambu_studio() {
-    let Some(bin) = find_bambu_studio() else {
-        if require_oracle() {
-            panic!(
-                "BAMBU_STUDIO_REQUIRE_ORACLE=1 but no C++ bambu-studio CLI was found. Set BAMBU_STUDIO or install Bambu Studio."
-            );
-        }
-        eprintln!("skipping C++ oracle: bambu-studio not on PATH (set BAMBU_STUDIO_REQUIRE_ORACLE=1 to fail)");
+    let Some(bin) = bambu_studio_or_skip() else {
         return;
     };
-
-    let profiles = bbl_oracle_paths().unwrap_or_else(|| {
-        panic!(
-            "upstream BambuStudio profiles not found; set BAMBU_STUDIO_RESOURCES or keep ../BambuStudio checked out"
-        );
-    });
+    let Some(profiles) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
 
     let run = common::OracleRunDir::new("cube");
     let dir = run.path();
@@ -131,25 +126,24 @@ fn cube_matches_cpp_bambu_studio() {
     );
 
     eprintln!(
-        "[golden_cube] RS: layers={} time={:?}s weight={:?}g wipes={} m204={} tc={} | CPP: layers={:?} time={:?}s weight={:?}g wipes={} m204={}",
+        "[golden_cube] RS: layers={} time={:?}s weight={:?}g ext_mm={:.1} wipes={} m204={} tc={} | CPP: layers={:?} time={:?}s weight={:?}g ext_mm={:.1} wipes={} m204={}",
         ours.layer_changes,
         ours.estimated_seconds,
         ours.filament_g,
+        ours.total_extruded_mm,
         ours.wipe_count,
         ours.m204_count,
         ours.toolchange_commands,
         cpp.total_layer_number,
         cpp.estimated_seconds,
         cpp.filament_g,
+        cpp.total_extruded_mm,
         cpp.wipe_count,
         cpp.m204_count,
     );
 
+    assert_golden_invariants("golden_cube", &ours_gcode, &ours);
     assert_matches_cpp(&ours, &cpp);
-    assert_eq!(
-        ours.unexpanded_placeholders, 0,
-        "executable G-code must not contain unexpanded placeholders"
-    );
     assert!(
         !ours.features.contains("Brim") && !cpp.features.contains("Brim"),
         "stable 20mm PLA cube should omit AutoBrim like C++ Bambu Studio: ours={:?} cpp={:?}",
@@ -157,24 +151,16 @@ fn cube_matches_cpp_bambu_studio() {
         cpp.features
     );
     assert!(
-        ours.wipe_count <= 400,
+        ours.wipe_count <= 300,
         "20mm cube wipes should stay near C++ ({}), got {}",
         cpp.wipe_count,
         ours.wipe_count
     );
     if let (Some(rs_g), Some(cpp_g)) = (ours.filament_g, cpp.filament_g) {
-        let ratio = rs_g / cpp_g.max(1e-6);
-        assert!(
-            (0.75..=1.25).contains(&ratio),
-            "20mm cube weight diverged: rust={rs_g:.2}g cpp={cpp_g:.2}g (ratio={ratio:.2})"
-        );
+        assert_ratio_in_bounds("golden_cube", "weight [g]", rs_g, cpp_g, 0.85, 1.15);
     }
     if let (Some(rs_s), Some(cpp_s)) = (ours.estimated_seconds, cpp.estimated_seconds) {
-        let ratio = rs_s / cpp_s.max(1.0);
-        assert!(
-            ratio <= 1.65,
-            "20mm cube print time diverged: rust={rs_s:.0}s cpp={cpp_s:.0}s (ratio={ratio:.2})"
-        );
+        assert_ratio_in_bounds("golden_cube", "time [s]", rs_s, cpp_s, 0.80, 1.25);
     }
 }
 

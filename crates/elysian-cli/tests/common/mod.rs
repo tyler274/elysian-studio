@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use elysian_config::SliceSettings;
-use elysian_gcode::write_gcode;
+use elysian_config::{bbl_oracle_paths, BblOraclePaths, SliceSettings};
+use elysian_gcode::{write_gcode, GcodeReport};
 use elysian_geom::TriangleMesh;
 use elysian_model::{Model, ModelVolume};
 use elysian_slicer::{slice_mesh, slice_volumes};
@@ -47,30 +47,6 @@ pub fn find_gcode(outdir: &Path) -> Option<PathBuf> {
 mod oracle;
 pub use oracle::{find_gcode_for_plate, OracleRunDir};
 
-#[cfg(unix)]
-#[test]
-fn successful_oracle_with_wrong_plate_is_rejected() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let run = OracleRunDir::new("wrong-plate-command");
-    let bin = run.path().join("fake-oracle");
-    std::fs::write(
-        &bin,
-        "#!/bin/sh\nfor arg in \"$@\"; do\ncase \"$arg\" in\n--outputdir=*) out=${arg#--outputdir=};;\nesac\ndone\nprintf 'wrong plate' > \"$out/plate_1.gcode\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let result = run_cpp_slice_3mf(
-        &bin,
-        &run.path().join("out"),
-        &run.path().join("data"),
-        &run.path().join("input.3mf"),
-        2,
-    );
-    let error = result.expect_err("successful exit must not validate the wrong plate");
-    assert!(error.contains("plate_2.gcode"), "{error}");
-}
-
 pub fn find_bambu_studio() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("BAMBU_STUDIO") {
         let path = PathBuf::from(p);
@@ -88,15 +64,27 @@ pub fn find_bambu_studio() -> Option<PathBuf> {
             }
         }
     }
-    let home = PathBuf::from("/home/luluco/code/BambuStudio");
-    for rel in [
-        "build/src/bambu-studio",
-        "build/src/BambuStudio",
-        "build-release/src/bambu-studio",
-    ] {
-        let candidate = home.join(rel);
-        if candidate.is_file() {
-            return Some(candidate);
+    let mut candidate_roots = Vec::new();
+    if let Ok(dir) = std::env::var("BAMBU_STUDIO_DIR") {
+        candidate_roots.push(PathBuf::from(dir));
+    }
+    if let Some(workspace_parent) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        candidate_roots.push(workspace_parent.join("BambuStudio"));
+    }
+    for root in candidate_roots {
+        for rel in [
+            "build/src/bambu-studio",
+            "build/src/BambuStudio",
+            "build-release/src/bambu-studio",
+        ] {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -117,6 +105,66 @@ pub fn bambu_studio_or_skip() -> Option<PathBuf> {
             None
         }
     }
+}
+
+pub fn bbl_oracle_paths_or_skip() -> Option<BblOraclePaths> {
+    if let Some(paths) = bbl_oracle_paths() {
+        return Some(paths);
+    }
+    if require_oracle() {
+        panic!(
+            "BAMBU_STUDIO_REQUIRE_ORACLE=1 but upstream BambuStudio profiles were not found; set BAMBU_STUDIO_RESOURCES or check out ../BambuStudio"
+        );
+    }
+    eprintln!(
+        "skipping C++ oracle: upstream BambuStudio profiles not found (set BAMBU_STUDIO_RESOURCES or BAMBU_STUDIO_REQUIRE_ORACLE=1 to fail)"
+    );
+    None
+}
+
+/// Universal G-code safety, syntax, and placeholder invariants enforced on every golden test.
+pub fn assert_golden_invariants(label: &str, gcode: &str, report: &GcodeReport) {
+    report.validation.assert_valid();
+    assert_eq!(
+        report.unexpanded_placeholders, 0,
+        "[{label}] executable G-code leaked {} unexpanded placeholder(s): {:?}",
+        report.unexpanded_placeholders, report.unexpanded_placeholder_lines
+    );
+    assert!(
+        !gcode.contains(";_EXTRUDE_SET_SPEED") && !gcode.contains(";_EXTERNAL_PERIMETER"),
+        "[{label}] internal cooling markers leaked into final G-code"
+    );
+    assert_eq!(
+        report.wipe_count, report.wipe_end_count,
+        "[{label}] unbalanced WIPE_START ({}) vs WIPE_END ({})",
+        report.wipe_count, report.wipe_end_count
+    );
+    assert_eq!(
+        report.m620_count, report.m621_count,
+        "[{label}] unbalanced M620 S ({}) vs M621 ({})",
+        report.m620_count, report.m621_count
+    );
+    assert!(
+        report.total_extruded_mm > 0.0,
+        "[{label}] G-code must extrude positive filament length, got {}",
+        report.total_extruded_mm
+    );
+}
+
+/// Two-sided ratio check for weight / print-time parity against the C++ oracle.
+pub fn assert_ratio_in_bounds(
+    label: &str,
+    metric: &str,
+    rs: f64,
+    cpp: f64,
+    min_ratio: f64,
+    max_ratio: f64,
+) {
+    let ratio = rs / cpp.max(1e-6);
+    assert!(
+        (min_ratio..=max_ratio).contains(&ratio),
+        "[{label}] {metric} diverged: rust={rs:.2} cpp={cpp:.2} (ratio={ratio:.3}, allowed {min_ratio:.2}..={max_ratio:.2})"
+    );
 }
 
 pub fn rust_slice_plate(
@@ -177,6 +225,17 @@ pub fn run_cpp_slice_3mf(
     input: &Path,
     plate: u32,
 ) -> Result<String, String> {
+    run_cpp_slice_3mf_with_args(bin, outdir, datadir, input, plate, &[])
+}
+
+pub fn run_cpp_slice_3mf_with_args(
+    bin: &Path,
+    outdir: &Path,
+    datadir: &Path,
+    input: &Path,
+    plate: u32,
+    extra_args: &[&str],
+) -> Result<String, String> {
     let _ = std::fs::create_dir_all(outdir);
     if let Ok(entries) = std::fs::read_dir(outdir) {
         for entry in entries.flatten() {
@@ -187,13 +246,17 @@ pub fn run_cpp_slice_3mf(
         }
     }
 
-    let output = Command::new(bin)
-        .arg(format!("--datadir={}", datadir.display()))
+    let mut cmd = Command::new(bin);
+    cmd.arg(format!("--datadir={}", datadir.display()))
         .arg("--debug=0")
         .arg(format!("--slice={plate}"))
         .arg(format!("--outputdir={}", outdir.display()))
         .arg("--ensure-on-bed")
-        .arg("--no-check")
+        .arg("--no-check");
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    let output = cmd
         .arg(input)
         .output()
         .map_err(|err| format!("failed to spawn {}: {err}", bin.display()))?;

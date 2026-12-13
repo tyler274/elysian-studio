@@ -21,6 +21,203 @@ const LIFT_PROTECT_Z_MM: f64 = 0.4;
 /// Half-width of the travel stroke used to emulate C++ `intersection_pl`.
 const TRAVEL_HIT_HALF_WIDTH_MM: f64 = 0.02;
 
+/// C++ `EPSILON` used in `GCodeWriter::will_move_z` / `travel_to_z`.
+const Z_EPSILON: f64 = 1e-4;
+
+/// Format a floating-point axis/feed value in fixed-point notation with at most
+/// `decimals` fractional digits and trailing zeros (and bare `.`) trimmed,
+/// matching C++ `GCodeFormatter::emit_axis` (`to_chars` / `XYZF_EXPORT_DIGITS`).
+pub fn format_fixed_point(v: f64, decimals: usize) -> String {
+    let mut s = format!("{v:.decimals$}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if s == "-0" {
+        return String::from("0");
+    }
+    s
+}
+
+/// Low-level C++ `GCodeWriter` kinematics and formatting mirror.
+///
+/// Tracks origin translation, current XYZ position, Z-lift state, extruder
+/// selection, and fixed-point feedrate emission.
+#[derive(Debug, Clone)]
+pub struct GCodeWriter<'a> {
+    settings: &'a SliceSettings,
+    origin: (f64, f64),
+    pos: (f64, f64, f64),
+    lifted: f64,
+    extruders: Vec<usize>,
+    current_extruder: Option<usize>,
+    current_speed: f64,
+}
+
+impl<'a> GCodeWriter<'a> {
+    pub fn new(settings: &'a SliceSettings) -> Self {
+        Self {
+            settings,
+            origin: (0.0, 0.0),
+            pos: (0.0, 0.0, 0.0),
+            lifted: 0.0,
+            extruders: Vec::new(),
+            current_extruder: None,
+            current_speed: 0.0,
+        }
+    }
+
+    /// Current XY origin offset (`GCode::origin()`).
+    pub fn origin(&self) -> (f64, f64) {
+        self.origin
+    }
+
+    /// Set the XY origin offset (`GCode::set_origin()`).
+    pub fn set_origin(&mut self, origin: (f64, f64)) {
+        self.origin = origin;
+    }
+
+    /// Translate the current XY origin offset by `delta`.
+    pub fn translate_origin(&mut self, delta: (f64, f64)) {
+        self.origin.0 += delta.0;
+        self.origin.1 += delta.1;
+    }
+
+    /// Register available extruder IDs (`GCodeWriter::set_extruders`).
+    pub fn set_extruders(&mut self, ids: &[usize]) {
+        self.extruders = ids.to_vec();
+    }
+
+    /// Select an active extruder (`GCodeWriter::set_extruder`).
+    pub fn set_extruder(&mut self, id: usize) -> String {
+        if self.current_extruder == Some(id) {
+            return String::new();
+        }
+        self.current_extruder = Some(id);
+        format!("T{id}\n")
+    }
+
+    /// Active extruder ID, or `None` before initial tool selection.
+    pub fn current_extruder(&self) -> Option<usize> {
+        self.current_extruder
+    }
+
+    /// Current physical Z coordinate (including any active Z-lift).
+    pub fn z(&self) -> f64 {
+        self.pos.2
+    }
+
+    /// Current active Z-lift amount.
+    pub fn lifted(&self) -> f64 {
+        self.lifted
+    }
+
+    /// Format a speed-only `G1 F...` line with fixed-point rounding (`GCodeWriter::set_speed`).
+    pub fn set_speed(&mut self, f_mm_min: f64) -> String {
+        self.current_speed = f_mm_min;
+        format!("G1 F{}\n", format_fixed_point(f_mm_min, 3))
+    }
+
+    /// Whether moving to `z` requires emitting an actual Z travel move
+    /// (`GCodeWriter::will_move_z`).
+    pub fn will_move_z(&self, z: f64) -> bool {
+        if self.lifted > 0.0 {
+            let nominal_z = self.pos.2 - self.lifted;
+            if z >= nominal_z - Z_EPSILON && z <= self.pos.2 + Z_EPSILON {
+                return false;
+            }
+        } else if (self.pos.2 - z).abs() < Z_EPSILON {
+            return false;
+        }
+        true
+    }
+
+    /// Emit an XY travel move using the default process travel speed even before
+    /// initial tool selection (`GCodeWriter::travel_to_xy`).
+    pub fn travel_to_xy(&mut self, xy: (f64, f64)) -> String {
+        self.pos.0 = xy.0;
+        self.pos.1 = xy.1;
+        let gx = xy.0 + self.origin.0;
+        let gy = xy.1 + self.origin.1;
+        let speed = self.settings.travel_speed_mm_s * 60.0;
+        self.current_speed = speed;
+        format!(
+            "G1 X{} Y{} F{}\n",
+            format_fixed_point(gx, 3),
+            format_fixed_point(gy, 3),
+            format_fixed_point(speed, 3),
+        )
+    }
+
+    /// Move to nominal height `z`, adjusting or clearing `lifted` when `z` lies
+    /// within `[nominal_z, current_z]` (`GCodeWriter::travel_to_z`).
+    pub fn travel_to_z(&mut self, z: f64) -> String {
+        if !self.will_move_z(z) {
+            let nominal_z = self.pos.2 - self.lifted;
+            self.lifted -= z - nominal_z;
+            if self.lifted.abs() < Z_EPSILON {
+                self.lifted = 0.0;
+            }
+            return String::new();
+        }
+        self.lifted = 0.0;
+        self.pos.2 = z;
+        let speed = self.settings.z_travel_speed_mm_s() * 60.0;
+        self.current_speed = speed;
+        format!(
+            "G1 Z{} F{}\n",
+            format_fixed_point(z, 3),
+            format_fixed_point(speed, 3),
+        )
+    }
+
+    /// Immediately perform a Z-lift if not already lifted and within configured
+    /// `retract_lift_above` / `retract_lift_below` bounds (`GCodeWriter::lift`).
+    pub fn lift(&mut self) -> String {
+        if self.lifted > 0.0 || self.settings.z_hop_mm <= 0.0 {
+            return String::new();
+        }
+        let above = self.settings.retract_lift_above_mm;
+        let below = self.settings.retract_lift_below_mm;
+        let in_range =
+            self.pos.2 + Z_EPSILON >= above && (below <= 0.0 || self.pos.2 <= below + Z_EPSILON);
+        if !in_range {
+            return String::new();
+        }
+        let hop = self.settings.z_hop_mm;
+        self.lifted = hop;
+        self.pos.2 += hop;
+        let speed = self.settings.z_travel_speed_mm_s() * 60.0;
+        self.current_speed = speed;
+        format!(
+            "G1 Z{} F{}\n",
+            format_fixed_point(self.pos.2, 3),
+            format_fixed_point(speed, 3),
+        )
+    }
+
+    /// Restore Z from an active Z-lift (`GCodeWriter::unlift`).
+    pub fn unlift(&mut self) -> String {
+        if self.lifted <= 0.0 {
+            return String::new();
+        }
+        let target_z = self.pos.2 - self.lifted;
+        self.lifted = 0.0;
+        self.pos.2 = target_z;
+        let speed = self.settings.z_travel_speed_mm_s() * 60.0;
+        self.current_speed = speed;
+        format!(
+            "G1 Z{} F{}\n",
+            format_fixed_point(target_z, 3),
+            format_fixed_point(speed, 3),
+        )
+    }
+}
+
 /// Accumulates G-code and the C++ writer kinematics for one export.
 pub(crate) struct Writer<'a> {
     pub(crate) settings: &'a SliceSettings,
@@ -29,6 +226,7 @@ pub(crate) struct Writer<'a> {
     pub(crate) layer_chunks: Vec<String>,
     pub(crate) in_layers: bool,
     pub(crate) change_filament_gcode: Option<&'a str>,
+    pub(crate) origin_xy: (f64, f64),
     pub(crate) state: WriterState,
     pub(crate) travel_f: f64,
 }
@@ -102,12 +300,18 @@ impl<'a> Writer<'a> {
             layer_chunks: Vec::new(),
             in_layers: false,
             change_filament_gcode: None,
+            origin_xy: (0.0, 0.0),
             state: WriterState {
                 print_accel: settings.print_acceleration_mm_s2(true, PrintAccel::Default),
                 ..WriterState::default()
             },
             travel_f: settings.travel_speed_mm_s * 60.0,
         }
+    }
+
+    #[inline]
+    fn gcode_xy(&self, pt: (f64, f64)) -> (f64, f64) {
+        (pt.0 + self.origin_xy.0, pt.1 + self.origin_xy.1)
     }
 
     /// Flush the previous buffer (preamble or prior layer) and start a new layer buffer.
@@ -219,10 +423,11 @@ impl<'a> Writer<'a> {
             let d_e = remaining * (seg / actual) * 0.95;
             self.state.e -= d_e;
             self.state.retracted += d_e;
+            let g = self.gcode_xy(window[1]);
             writeln!(
                 self.out,
                 "G1 X{:.3} Y{:.3} E{:.5} F{:.0} ;_WIPE",
-                window[1].0, window[1].1, self.state.e, wipe_f
+                g.0, g.1, self.state.e, wipe_f
             )?;
             self.state.last = Some(window[1]);
         }
@@ -325,13 +530,11 @@ impl<'a> Writer<'a> {
                         let run = hop / SLOPE_THRESHOLD_RAD.tan();
                         let ux = (dest.0 - from.0) / dist;
                         let uy = (dest.1 - from.1) / dist;
+                        let g = self.gcode_xy((from.0 + ux * run, from.1 + uy * run));
                         writeln!(
                             self.out,
                             "G1 X{:.3} Y{:.3} Z{:.3} F{:.0} ; slope lift Z",
-                            from.0 + ux * run,
-                            from.1 + uy * run,
-                            hop_z,
-                            self.travel_f
+                            g.0, g.1, hop_z, self.travel_f
                         )?;
                     }
                 }
@@ -430,18 +633,15 @@ impl<'a> Writer<'a> {
     }
 
     fn emit_xy_travel(&mut self, dest: (f64, f64)) -> Result<(), GcodeError> {
+        let g = self.gcode_xy(dest);
         if self.state.lifted > 1e-9 {
             writeln!(
                 self.out,
                 "G1 X{:.3} Y{:.3} Z{:.3} F{:.0}",
-                dest.0, dest.1, self.state.z, self.travel_f
+                g.0, g.1, self.state.z, self.travel_f
             )?;
         } else {
-            writeln!(
-                self.out,
-                "G1 X{:.3} Y{:.3} F{:.0}",
-                dest.0, dest.1, self.travel_f
-            )?;
+            writeln!(self.out, "G1 X{:.3} Y{:.3} F{:.0}", g.0, g.1, self.travel_f)?;
         }
         Ok(())
     }
@@ -667,10 +867,11 @@ impl<'a> Writer<'a> {
                     if (self.state.last != Some(dest))
                         || (self.state.z - start_z).abs() > TRAVEL_EPS_MM
                     {
+                        let g = self.gcode_xy(dest);
                         writeln!(
                             self.out,
                             "G1 X{:.3} Y{:.3} Z{:.3} F{:.0}",
-                            dest.0, dest.1, start_z, print_f
+                            g.0, g.1, start_z, print_f
                         )?;
                         self.state.last = Some(dest);
                         self.state.z = start_z;
@@ -773,10 +974,11 @@ impl<'a> Writer<'a> {
         trail: &mut Vec<(f64, f64)>,
     ) -> Result<(), GcodeError> {
         self.state.e += de;
+        let g = self.gcode_xy(dest);
         writeln!(
             self.out,
             "G1 X{:.3} Y{:.3} E{:.5} F{:.0}{marker}",
-            dest.0, dest.1, self.state.e, print_f
+            g.0, g.1, self.state.e, print_f
         )?;
         self.state.last = Some(dest);
         trail.push(dest);
@@ -793,10 +995,11 @@ impl<'a> Writer<'a> {
         trail: &mut Vec<(f64, f64)>,
     ) -> Result<(), GcodeError> {
         self.state.e += de;
+        let g = self.gcode_xy(dest);
         writeln!(
             self.out,
             "G1 X{:.3} Y{:.3} Z{:.3} E{:.5} F{:.0}{marker}",
-            dest.0, dest.1, z, self.state.e, print_f
+            g.0, g.1, z, self.state.e, print_f
         )?;
         self.state.last = Some(dest);
         self.state.z = z;
@@ -820,10 +1023,11 @@ impl<'a> Writer<'a> {
                 continue;
             }
             self.state.e += dist * e_per_mm;
+            let g = self.gcode_xy(b);
             writeln!(
                 self.out,
                 "G1 X{:.3} Y{:.3} E{:.5} F{:.0}{marker}",
-                b.0, b.1, self.state.e, print_f
+                g.0, g.1, self.state.e, print_f
             )?;
             self.state.last = Some(b);
             trail.push(b);
@@ -855,10 +1059,11 @@ impl<'a> Writer<'a> {
                             continue;
                         }
                         self.state.e += dist * e_per_mm;
+                        let g = self.gcode_xy(b);
                         writeln!(
                             self.out,
                             "G1 X{:.3} Y{:.3} E{:.5} F{:.0}{marker}",
-                            b.0, b.1, self.state.e, print_f
+                            g.0, g.1, self.state.e, print_f
                         )?;
                         self.state.last = Some(b);
                         trail.push(b);
@@ -877,10 +1082,11 @@ impl<'a> Writer<'a> {
                         ArcDir::Cw => "G2",
                     };
                     self.state.e += arc.length_mm * e_per_mm;
+                    let g = self.gcode_xy(end);
                     writeln!(
                         self.out,
                         "{cmd} X{:.3} Y{:.3} I{:.3} J{:.3} E{:.5} F{:.0}{marker}",
-                        end.0, end.1, i, j, self.state.e, print_f
+                        g.0, g.1, i, j, self.state.e, print_f
                     )?;
                     self.state.last = Some(end);
                     for p in pts
@@ -1398,9 +1604,11 @@ mod tests {
 
     #[test]
     fn skip_retract_inside_infill_islands() {
-        let mut settings = SliceSettings::default();
-        settings.reduce_infill_retraction_mode = ReduceInfillRetractionMode::Enabled;
-        settings.infill_density = 0.2;
+        let settings = SliceSettings {
+            reduce_infill_retraction_mode: ReduceInfillRetractionMode::Enabled,
+            infill_density: 0.2,
+            ..SliceSettings::default()
+        };
         let mut w = Writer::new(&settings);
         w.state.internal_islands = island_square();
         w.state.dest_is_perimeter = false;
@@ -1410,9 +1618,11 @@ mod tests {
 
     #[test]
     fn leaving_external_perimeter_forces_retract() {
-        let mut settings = SliceSettings::default();
-        settings.reduce_infill_retraction_mode = ReduceInfillRetractionMode::Enabled;
-        settings.infill_density = 0.2;
+        let settings = SliceSettings {
+            reduce_infill_retraction_mode: ReduceInfillRetractionMode::Enabled,
+            infill_density: 0.2,
+            ..SliceSettings::default()
+        };
         let mut w = Writer::new(&settings);
         w.state.internal_islands = island_square();
         w.state.dest_is_perimeter = false;
@@ -1466,10 +1676,12 @@ mod tests {
 
     #[test]
     fn reduce_crossing_wall_emits_multi_hop_travel() {
-        let mut settings = SliceSettings::default();
-        settings.reduce_crossing_wall = true;
-        settings.retraction_minimum_travel_mm = 1.0;
-        settings.wipe = false;
+        let mut settings = SliceSettings {
+            reduce_crossing_wall: true,
+            retraction_minimum_travel_mm: 1.0,
+            wipe: false,
+            ..SliceSettings::default()
+        };
         let mut w = Writer::new(&settings);
         w.state.last = Some((-1.0, 5.0));
         w.state.layer_contours = island_square();
@@ -1499,10 +1711,12 @@ mod tests {
 
     #[test]
     fn avoid_crossing_wall_includes_support_islands() {
-        let mut settings = SliceSettings::default();
-        settings.reduce_crossing_wall = true;
-        settings.retraction_minimum_travel_mm = 1.0;
-        settings.wipe = false;
+        let mut settings = SliceSettings {
+            reduce_crossing_wall: true,
+            retraction_minimum_travel_mm: 1.0,
+            wipe: false,
+            ..SliceSettings::default()
+        };
         let mut without = Writer::new(&settings);
         without.state.last = Some((-1.0, 5.0));
         without.state.support_islands = island_square();
