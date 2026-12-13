@@ -73,8 +73,7 @@ pub(crate) const CAMERA_CLOUD_TUTK: &str =
 pub(crate) const CAMERA_H2C_CONNECTING: &str =
     "connecting camera (native TUTK 1080p / LAN RTSPS :322)…";
 pub(crate) const CAMERA_TUTK_ONLY: &str = "connecting camera (native TUTK 1080p)…";
-pub(crate) const CAMERA_CLOUD_P2P: &str =
-    "connecting camera (pure Bambu Cloud TUTK P2P / Relay)…";
+pub(crate) const CAMERA_CLOUD_P2P: &str = "connecting camera (pure Bambu Cloud TUTK P2P / Relay)…";
 pub(crate) const CAMERA_CLOUD_RELAY: &str =
     "connecting camera (forced Bambu Cloud TUTK Relay :3478)…";
 pub(crate) const CAMERA_RTSPS_ONLY: &str = "connecting camera (LAN RTSPS :322)…";
@@ -144,7 +143,9 @@ pub(crate) fn camera_preview_rgba(width: u32, height: u32, rgba: Vec<u8>) -> (u3
     if rgba.len() < ICED_MAX_SYNC_RGBA_BYTES || width < 2 || height < 2 {
         return (width, height, rgba);
     }
-    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
     if rgba.len() < expected {
         return (width, height, rgba);
     }
@@ -421,7 +422,8 @@ impl crate::App {
     #[allow(dead_code)]
     pub(crate) fn ams_load_row(&self) -> Element<'_, Message> {
         let mut r = row![];
-        if self.ams.trays.is_empty() && self.ams.vt_tray.is_none() && self.ams.vir_slots.is_empty() {
+        if self.ams.trays.is_empty() && self.ams.vt_tray.is_none() && self.ams.vir_slots.is_empty()
+        {
             r = r.push(text("Load / Unload: —").size(11).color(theme::TEXT_MUTED));
         }
         let mut unloaded = Vec::new();
@@ -429,29 +431,24 @@ impl crate::App {
             let ams_id = tray.ams_id;
             let slot_id = tray.id;
             let tag = format_ams_slot_name(ams_id, slot_id);
-            r = r.push(
-                quiet_btn(text(format!("Load {tag}")).size(11)).on_press(Message::DeviceExt(
-                    DeviceExtMsg::AmsLoadWithExtruder { ams_id, slot_id },
-                )),
-            );
+            r = r.push(quiet_btn(text(format!("Load {tag}")).size(11)).on_press(
+                Message::DeviceExt(DeviceExtMsg::AmsLoadWithExtruder { ams_id, slot_id }),
+            ));
             if !unloaded.contains(&ams_id) {
                 unloaded.push(ams_id);
                 r = r.push(
-                    quiet_btn(text(format!("Unload AMS {}", ams_id + 1)).size(11)).on_press(
-                        Message::DeviceExt(DeviceExtMsg::AmsUnloadActive { ams_id }),
-                    ),
+                    quiet_btn(text(format!("Unload AMS {}", ams_id + 1)).size(11))
+                        .on_press(Message::DeviceExt(DeviceExtMsg::AmsUnloadActive { ams_id })),
                 );
             }
         }
         if let Some(vt) = &self.ams.vt_tray {
-            r = r.push(
-                quiet_btn(text("Load External Spool").size(11)).on_press(Message::DeviceExt(
-                    DeviceExtMsg::AmsLoadWithExtruder {
-                        ams_id: vt.ams_id,
-                        slot_id: vt.id,
-                    },
-                )),
-            );
+            r = r.push(quiet_btn(text("Load External Spool").size(11)).on_press(
+                Message::DeviceExt(DeviceExtMsg::AmsLoadWithExtruder {
+                    ams_id: vt.ams_id,
+                    slot_id: vt.id,
+                }),
+            ));
         }
         r.spacing(4).wrap().into()
     }
@@ -485,10 +482,7 @@ impl crate::App {
                 .content_fit(ContentFit::Contain)
                 .into()
         } else if !display_note.is_empty() {
-            text(display_note)
-                .size(12)
-                .color(theme::TEXT_MUTED)
-                .into()
+            text(display_note).size(12).color(theme::TEXT_MUTED).into()
         } else {
             text("Native TUTK 1080p (H2C/X1/P2/A1) or LAN RTSPS :322 (clean stop on tab leave).")
                 .size(12)
@@ -1029,7 +1023,11 @@ impl crate::App {
                     } else {
                         self.cloud_user.as_str()
                     },
-                    if self.has_bearer { "present" } else { "missing" }
+                    if self.has_bearer {
+                        "present"
+                    } else {
+                        "missing"
+                    }
                 ))
                 .size(12)
                 .color(theme::TEXT_MUTED),
@@ -1175,12 +1173,9 @@ impl crate::App {
             }
         };
 
-        let mut header_row = row![
-            online_dot(is_online),
-            text(printer_name).size(18),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let mut header_row = row![online_dot(is_online), text(printer_name).size(18),]
+            .spacing(8)
+            .align_y(Alignment::Center);
 
         if !device_labels.is_empty() {
             header_row = header_row.push(
@@ -1253,11 +1248,7 @@ impl crate::App {
                 .width(Fill);
 
                 let mut right = column![].spacing(10);
-                right = right.push(
-                    self.device_ext
-                        .view_hms_31b_card()
-                        .map(Message::DeviceExt),
-                );
+                right = right.push(self.device_ext.view_hms_31b_card().map(Message::DeviceExt));
                 if let Some(rack) = self.rack_pane() {
                     right = right.push(rack);
                 }
@@ -1525,16 +1516,16 @@ fn wifi_bars_widget<'a>(signal: &str) -> Element<'a, Message> {
             theme::CARD_BORDER
         };
         let height = f32::from(i) * 3.0 + 2.0;
-        bars = bars.push(container(Space::new().width(3).height(height)).style(move |_| {
-            container::Style {
+        bars = bars.push(
+            container(Space::new().width(3).height(height)).style(move |_| container::Style {
                 background: Some(Background::Color(color)),
                 border: Border {
                     radius: 1.0.into(),
                     ..Border::default()
                 },
                 ..container::Style::default()
-            }
-        }));
+            }),
+        );
     }
     let label = if signal.is_empty() {
         "—".to_string()
@@ -2505,7 +2496,7 @@ mod tests {
     fn camera_preview_rgba_downscales_1080p_below_iced_sync_threshold() {
         // 1680x1080 = 7.25 MiB > 2 MiB -> 2x2 box filter to 840x540 = 1.81 MiB (< 2 MiB)
         let mut src = vec![0u8; 1680 * 1080 * 4];
-        for px in src.chunks_exact_mut(4) {
+        for px in src.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[80, 160, 240, 255]);
         }
         let (dw, dh, out) = camera_preview_rgba(1680, 1080, src);
@@ -2522,23 +2513,25 @@ mod tests {
 
     #[test]
     fn h2c_active_slot_uses_extruder_snow_when_active_slot_is_255() {
-        let mut machine = MachineState::default();
-        machine.extruders = ExtruderSystemState {
-            total_count: 2,
-            current_extruder: 0,
-            extruders: vec![
-                ExtruderInfo {
-                    id: 0,
-                    snow: 0x0003, // AMS 0, slot 3 (A4)
-                    ..Default::default()
-                },
-                ExtruderInfo {
-                    id: 1,
-                    snow: 0x0102, // AMS 1, slot 2 (B3)
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
+        let machine = MachineState {
+            extruders: ExtruderSystemState {
+                total_count: 2,
+                current_extruder: 0,
+                extruders: vec![
+                    ExtruderInfo {
+                        id: 0,
+                        snow: 0x0003, // AMS 0, slot 3 (A4)
+                        ..Default::default()
+                    },
+                    ExtruderInfo {
+                        id: 1,
+                        snow: 0x0102, // AMS 1, slot 2 (B3)
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..MachineState::default()
         };
         let ams = AmsState {
             active_slot: Some(255),
@@ -2660,14 +2653,16 @@ mod tests {
 
     #[test]
     fn retain_machine_preserves_h2c_modules_and_extruders() {
-        let mut prev = MachineState::default();
-        prev.ota_version = "01.01.03.00".into();
-        prev.lan_ip = "192.168.1.42".into();
-        prev.module_versions.push(ModuleVersionInfo {
-            name: "ota".into(),
-            sw_ver: "01.01.03.00".into(),
-            ..Default::default()
-        });
+        let prev = MachineState {
+            ota_version: "01.01.03.00".into(),
+            lan_ip: "192.168.1.42".into(),
+            module_versions: vec![ModuleVersionInfo {
+                name: "ota".into(),
+                sw_ver: "01.01.03.00".into(),
+                ..Default::default()
+            }],
+            ..MachineState::default()
+        };
         let kept = retain_machine(&prev, MachineState::default());
         assert_eq!(kept.ota_version, "01.01.03.00");
         assert_eq!(kept.lan_ip, "192.168.1.42");

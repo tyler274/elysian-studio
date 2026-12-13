@@ -6,7 +6,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Element, Fill};
 
-use elysian_protocol::{remain_percent, remaining_weight, FilamentSpool, Inventory, InventorySpool};
+use elysian_protocol::{
+    remain_percent, remaining_weight, FilamentSpool, Inventory, InventorySpool,
+};
 
 use crate::monitor::{format_ams_slot_name, parse_tray_color};
 use crate::theme;
@@ -14,27 +16,37 @@ use crate::Message;
 
 /// Merge synced Bambu Cloud Filament v2 spools into the local Spoolman-style [`Inventory`]
 /// without duplicating existing spools, populating unified AMS slot locations (`A1`–`D4` / `Shelf`).
+///
+/// STUDIO-18340: Existing spools keep user-facing display identity (`filament_id`, `color_code`,
+/// `colors`, `color_type`) frozen during sync weight/binding updates, and no-op syncs are skipped
+/// (returning the count of spools actually inserted or mutated).
 pub fn merge_cloud_spools_into_inventory(
     inv: &mut Inventory,
     cloud_spools: &[FilamentSpool],
 ) -> usize {
-    let mut merged = 0usize;
+    let mut updated = 0usize;
     for cs in cloud_spools {
         let mut flat = cs.clone();
         flat.cloud_synced = true;
-        let id = inv.upsert_flat(&flat);
+        let (id, mut changed) = inv.upsert_flat_sync(&flat);
         if let Some(sp) = inv.spool_mut(&id) {
-            sp.location = if cs.in_printer && cs.ams_id >= 0 && cs.slot_id >= 0 {
+            let new_loc = if cs.in_printer && cs.ams_id >= 0 && cs.slot_id >= 0 {
                 format_ams_slot_name(cs.ams_id as u8, cs.slot_id as u8)
             } else if sp.location.is_empty() {
                 "Shelf".into()
             } else {
                 sp.location.clone()
             };
+            if sp.location != new_loc {
+                sp.location = new_loc;
+                changed = true;
+            }
         }
-        merged += 1;
+        if changed {
+            updated += 1;
+        }
     }
-    merged
+    updated
 }
 
 fn quiet_btn<'a>(content: impl Into<Element<'a, Message>>) -> button::Button<'a, Message> {
@@ -168,13 +180,11 @@ impl crate::App {
             );
         }
 
-        let mut catalog_col = column![
-            field(
-                "vendor / material / color",
-                &self.catalog_query,
-                Message::CatalogQuery
-            ),
-        ]
+        let mut catalog_col = column![field(
+            "vendor / material / color",
+            &self.catalog_query,
+            Message::CatalogQuery
+        ),]
         .spacing(4);
         for sku in catalog_hits {
             let id = sku.external_id.clone();
@@ -194,7 +204,11 @@ impl crate::App {
             "Local Spool Inventory (Spoolman-style)",
             column![
                 row![
-                    field("search spools", &self.spool_search, Message::InventorySearch),
+                    field(
+                        "search spools",
+                        &self.spool_search,
+                        Message::InventorySearch
+                    ),
                     checkbox(self.show_archived)
                         .label("Archived")
                         .on_toggle(Message::ShowArchived)
@@ -307,5 +321,134 @@ impl crate::App {
         ]
         .spacing(6)
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_cloud_spool(id: &str) -> FilamentSpool {
+        FilamentSpool {
+            spool_id: id.into(),
+            filament_id: "GFA00".into(),
+            brand: "Bambu Lab".into(),
+            material_type: "PLA".into(),
+            series: "PLA Basic".into(),
+            color_name: "Bambu Green".into(),
+            color_code: "#00AE42".into(),
+            colors: Vec::new(),
+            color_type: 2,
+            initial_weight: 1000.0,
+            net_weight: 1000.0,
+            remain_percent: 100,
+            in_printer: true,
+            ams_id: 0,
+            slot_id: 1,
+            cloud_synced: true,
+            ..FilamentSpool::default()
+        }
+    }
+
+    #[test]
+    fn studio_18340_new_gradient_spool_preserves_colors_and_color_type() {
+        let mut inv = Inventory::default();
+        let mut grad = seed_cloud_spool("CLOUD-GRAD-1");
+        grad.color_code = "#0066FF".into();
+        grad.colors = vec!["#0066FF".into(), "#00AA88".into()];
+        grad.color_type = 0; // swagger gradient
+
+        let changed = merge_cloud_spools_into_inventory(&mut inv, &[grad]);
+        assert_eq!(changed, 1);
+        assert_eq!(inv.spools.len(), 1);
+        assert_eq!(inv.spools[0].location, "A2");
+
+        let flat = inv.flatten(&inv.spools[0]);
+        assert_eq!(flat.color_code, "#0066FF");
+        assert_eq!(flat.colors, vec!["#0066FF", "#00AA88"]);
+        assert_eq!(flat.color_type, 0);
+    }
+
+    #[test]
+    fn studio_18340_weight_sync_keeps_display_identity_and_filament_id_frozen() {
+        let mut inv = Inventory::default();
+        let seed = seed_cloud_spool("CLOUD-S1");
+        assert_eq!(
+            merge_cloud_spools_into_inventory(&mut inv, std::slice::from_ref(&seed)),
+            1
+        );
+        let original_filament_id = inv.spools[0].filament_id.clone();
+
+        // Incoming AMS sync updates weight (1000g -> 750g) and tries to mutate color/colors/color_type/filament_id
+        let mut sync_update = seed;
+        sync_update.filament_id = "DIFFERENT_FILA".into();
+        sync_update.color_code = "#FF0000".into();
+        sync_update.colors = vec!["#FF0000".into(), "#0000FF".into()];
+        sync_update.color_type = 1; // multicolor
+        sync_update.net_weight = 750.0;
+        sync_update.remain_percent = 75;
+
+        assert_eq!(
+            merge_cloud_spools_into_inventory(&mut inv, &[sync_update]),
+            1
+        );
+        assert_eq!(inv.spools.len(), 1);
+        assert_eq!(
+            inv.spools[0].filament_id, original_filament_id,
+            "STUDIO-18340: sync weight update must freeze filament_id"
+        );
+        let flat = inv.flatten(&inv.spools[0]);
+        assert!((flat.net_weight - 750.0).abs() < 1e-6);
+        assert_eq!(flat.remain_percent, 75);
+        assert_eq!(flat.color_code, "#00AE42");
+        assert!(flat.colors.is_empty());
+        assert_eq!(flat.color_type, 2);
+    }
+
+    #[test]
+    fn studio_18340_display_only_or_identical_sync_is_noop_write() {
+        let mut inv = Inventory::default();
+        let seed = seed_cloud_spool("CLOUD-S2");
+        assert_eq!(
+            merge_cloud_spools_into_inventory(&mut inv, std::slice::from_ref(&seed)),
+            1
+        );
+
+        // Identical sync -> 0 writes
+        assert_eq!(
+            merge_cloud_spools_into_inventory(&mut inv, std::slice::from_ref(&seed)),
+            0
+        );
+
+        // Changing ONLY color/colors/color_type/filament_id -> 0 writes and display frozen
+        let mut display_only = seed;
+        display_only.filament_id = "OTHER".into();
+        display_only.color_code = "#123456".into();
+        display_only.colors = vec!["#123456".into(), "#654321".into()];
+        display_only.color_type = 0;
+
+        assert_eq!(
+            merge_cloud_spools_into_inventory(&mut inv, &[display_only]),
+            0
+        );
+        let flat = inv.flatten(&inv.spools[0]);
+        assert_eq!(flat.color_code, "#00AE42");
+        assert!(flat.colors.is_empty());
+        assert_eq!(flat.color_type, 2);
+    }
+
+    #[test]
+    fn studio_18340_unmounted_spool_defaults_to_shelf_location() {
+        let mut inv = Inventory::default();
+        let mut shelf_spool = seed_cloud_spool("CLOUD-SHELF");
+        shelf_spool.in_printer = false;
+        shelf_spool.ams_id = -1;
+        shelf_spool.slot_id = -1;
+
+        assert_eq!(
+            merge_cloud_spools_into_inventory(&mut inv, &[shelf_spool]),
+            1
+        );
+        assert_eq!(inv.spools[0].location, "Shelf");
     }
 }

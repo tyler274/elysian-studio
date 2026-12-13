@@ -907,13 +907,11 @@ impl FilesPaneState {
                         let lan = LanBackend::new(host, code)
                             .with_serial(serial.clone())
                             .with_credentials(creds);
-                        let mut params = CloudPrintParams::default();
-                        params.dev_id = serial;
-                        params.project_name = path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&path)
-                            .to_string();
+                        let params = CloudPrintParams {
+                            dev_id: serial,
+                            project_name: path.rsplit('/').next().unwrap_or(&path).to_string(),
+                            ..CloudPrintParams::default()
+                        };
                         start_sdcard_print(&lan, &params, &path)
                             .await
                             .map_err(|e| e.to_string())?;
@@ -973,15 +971,11 @@ impl FilesPaneState {
                                     &ctx_owned.serial,
                                 )
                                 .and_then(|mut client| {
-                                    client
-                                        .download_printer_preview()
-                                        .map_err(|e| e.to_string())
+                                    client.download_printer_preview().map_err(|e| e.to_string())
                                 }) {
                                     Ok(out) => {
-                                        let img = decode_preview_image(
-                                            &out,
-                                            "Bed preview (mem:/26)",
-                                        )?;
+                                        let img =
+                                            decode_preview_image(&out, "Bed preview (mem:/26)")?;
                                         return Ok((img, FileTransport::LanTunnel6000));
                                     }
                                     Err(lan_err) if !ctx_owned.cloud_tutk_ready() => {
@@ -1153,22 +1147,20 @@ impl FilesPaneState {
 
         if let Some(notice) = &self.internal_read_notice {
             top = top.push(
-                container(
-                    text(notice.as_str())
-                        .size(11)
-                        .color(theme::PLATE_ORANGE),
-                )
-                .padding([6, 10])
-                .width(Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(1.0, 0.54, 0.10, 0.12))),
-                    border: Border {
-                        color: theme::PLATE_ORANGE,
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    ..container::Style::default()
-                }),
+                container(text(notice.as_str()).size(11).color(theme::PLATE_ORANGE))
+                    .padding([6, 10])
+                    .width(Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            1.0, 0.54, 0.10, 0.12,
+                        ))),
+                        border: Border {
+                            color: theme::PLATE_ORANGE,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..container::Style::default()
+                    }),
             );
         } else if !machine.fun2_hex.is_empty() && !machine.supports_model_internal_storage() {
             top = top.push(
@@ -1239,8 +1231,12 @@ impl FilesPaneState {
                 );
             }
             actions = actions.push(
-                quiet_btn(text("Delete").size(11).color(Color::from_rgb8(0xE0, 0x6C, 0x69)))
-                    .on_press(FilesPaneMsg::RequestDelete(del_path)),
+                quiet_btn(
+                    text("Delete")
+                        .size(11)
+                        .color(Color::from_rgb8(0xE0, 0x6C, 0x69)),
+                )
+                .on_press(FilesPaneMsg::RequestDelete(del_path)),
             );
 
             let inferred_storage = infer_storage_from_path(&entry.path, &entry.storage);
@@ -1252,7 +1248,11 @@ impl FilesPaneState {
                             "{} · {} · {}",
                             storage_display_label(&inferred_storage),
                             format_bytes(entry.size),
-                            if entry.date.is_empty() { "—" } else { &entry.date }
+                            if entry.date.is_empty() {
+                                "—"
+                            } else {
+                                &entry.date
+                            }
                         ))
                         .size(11)
                         .color(theme::TEXT_MUTED),
@@ -1270,23 +1270,19 @@ impl FilesPaneState {
             .spacing(8)
             .align_y(Alignment::Center);
 
-            list_col = list_col.push(
-                container(card_body)
-                    .padding(8)
-                    .width(Fill)
-                    .style(move |_| {
-                        let p = theme::tokens();
-                        container::Style {
-                            background: Some(Background::Color(p.inactive)),
-                            border: Border {
-                                color: if selected { p.prepare } else { p.card_border },
-                                width: if selected { 1.5 } else { 1.0 },
-                                radius: 4.0.into(),
-                            },
-                            ..container::Style::default()
-                        }
-                    }),
-            );
+            list_col =
+                list_col.push(container(card_body).padding(8).width(Fill).style(move |_| {
+                    let p = theme::tokens();
+                    container::Style {
+                        background: Some(Background::Color(p.inactive)),
+                        border: Border {
+                            color: if selected { p.prepare } else { p.card_border },
+                            width: if selected { 1.5 } else { 1.0 },
+                            radius: 4.0.into(),
+                        },
+                        ..container::Style::default()
+                    }
+                }));
         }
 
         let files_card = container(
@@ -1299,9 +1295,7 @@ impl FilesPaneState {
                     ))
                     .size(theme::TITLE_SIZE),
                     Space::new().width(Fill),
-                    text(self.status.as_str())
-                        .size(11)
-                        .color(theme::TEXT_MUTED),
+                    text(self.status.as_str()).size(11).color(theme::TEXT_MUTED),
                 ]
                 .align_y(Alignment::Center),
                 list_col,
@@ -1321,9 +1315,14 @@ impl FilesPaneState {
                         .width(Fill)
                         .height(170)
                         .content_fit(ContentFit::Contain),
-                    text(format!("{}×{} · {}", img.width, img.height, format_bytes(img.bytes as u64)))
-                        .size(11)
-                        .color(theme::TEXT_MUTED),
+                    text(format!(
+                        "{}×{} · {}",
+                        img.width,
+                        img.height,
+                        format_bytes(img.bytes as u64)
+                    ))
+                    .size(11)
+                    .color(theme::TEXT_MUTED),
                 ]
                 .spacing(6)
                 .into()
@@ -1530,7 +1529,9 @@ fn cat_btn(active: bool, cat: FileCategory) -> Element<'static, FilesPaneMsg> {
         .into()
 }
 
-fn quiet_btn<'a>(content: impl Into<Element<'a, FilesPaneMsg>>) -> button::Button<'a, FilesPaneMsg> {
+fn quiet_btn<'a>(
+    content: impl Into<Element<'a, FilesPaneMsg>>,
+) -> button::Button<'a, FilesPaneMsg> {
     button(content)
         .padding([4, 9])
         .style(|_, status| theme::quiet(status))
@@ -1603,9 +1604,9 @@ fn synthetic_bed_preview_image() -> PreviewImage {
         for x in 0..w {
             let idx = ((y * w + x) * 4) as usize;
             // Subtle dark chamber perspective grid + buildplate silhouette
-            let in_plate = x >= 44 && x <= 276 && y >= 28 && y <= 156;
+            let in_plate = (44..=276).contains(&x) && (28..=156).contains(&y);
             let grid = in_plate && ((x - 44) % 24 == 0 || (y - 28) % 24 == 0);
-            let model_box = x >= 128 && x <= 192 && y >= 64 && y <= 120;
+            let model_box = (128..=192).contains(&x) && (64..=120).contains(&y);
             let (r, g, b) = if model_box {
                 (0x1A, 0x9B, 0x8A)
             } else if grid {

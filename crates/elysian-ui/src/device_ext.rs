@@ -20,8 +20,8 @@ use iced::widget::{
     text_input, Space,
 };
 use iced::{
-    Alignment, Background, Border, Color, ContentFit, Element, Event, Fill, Length, Rectangle, Size,
-    Subscription, Task, Vector,
+    Alignment, Background, Border, Color, ContentFit, Element, Event, Fill, Length, Rectangle,
+    Size, Subscription, Task, Vector,
 };
 use serde_json::Value;
 
@@ -769,7 +769,10 @@ impl DeviceExtState {
                 skipped: true,
             },
         ];
-        st.skip_pick_canvas = Some(synthetic_skip_pick_canvas(&st.skip_objects, &st.selected_skip_ids));
+        st.skip_pick_canvas = Some(synthetic_skip_pick_canvas(
+            &st.skip_objects,
+            &st.selected_skip_ids,
+        ));
         st.skip_fetch_status =
             "Plate 1 pick map loaded via mem:/16 · click an object to toggle skip.".into();
         st.cloud_fw_updates = vec![CloudFirmwareUpdate {
@@ -916,8 +919,7 @@ impl DeviceExtState {
             target_spool_id: 880102,
             label: "AMS 2 Pro(1) Slot C → Bambu PETG HF Cobalt Blue (61%)".into(),
         }];
-        st.filament_v2_status =
-            "Synced 3 cloud spools (RFID tray_uuid matched).".into();
+        st.filament_v2_status = "Synced 3 cloud spools (RFID tray_uuid matched).".into();
         st.filament_config_summary =
             "Filament v2 config active · RFID tray_uuid matching enabled".into();
         st.slot_mapping_summary = "3/8 AMS trays matched by tray_uuid".into();
@@ -1556,8 +1558,8 @@ impl DeviceExtState {
                 let subtask_id = snap.machine.subtask_id.trim().to_string();
                 let gcode_file = snap.machine.gcode_file.trim().to_string();
                 let plate_idx = snap.machine.active_plate_index();
-                let supports_partskip = snap.machine.supports_partskip()
-                    || snap.machine.xcam.allow_skip_parts;
+                let supports_partskip =
+                    snap.machine.supports_partskip() || snap.machine.xcam.allow_skip_parts;
                 let has_job = is_printing || (!subtask_id.is_empty() && subtask_id != "0");
                 let job_key = if has_job {
                     format!("{subtask_id}:{gcode_file}:{plate_idx}")
@@ -1919,11 +1921,9 @@ impl DeviceExtState {
                 mqtt::ams_control(mqtt::next_sequence_id(), param),
                 &format!("ams_control({param})"),
             ),
-            DeviceExtMsg::AmsReset => self.dispatch_mqtt(
-                ctx,
-                mqtt::ams_reset(mqtt::next_sequence_id()),
-                "ams_reset",
-            ),
+            DeviceExtMsg::AmsReset => {
+                self.dispatch_mqtt(ctx, mqtt::ams_reset(mqtt::next_sequence_id()), "ams_reset")
+            }
             DeviceExtMsg::OpenTrayEditor { ams_id, slot_id } => {
                 let tray = ctx
                     .ams
@@ -2050,8 +2050,10 @@ impl DeviceExtState {
             // Skip Objects (real mem:/16 get_project_file + interactive pick-image canvas)
             DeviceExtMsg::FetchSkipObjects => {
                 if self.demo_mode {
-                    self.skip_pick_canvas =
-                        Some(synthetic_skip_pick_canvas(&self.skip_objects, &self.selected_skip_ids));
+                    self.skip_pick_canvas = Some(synthetic_skip_pick_canvas(
+                        &self.skip_objects,
+                        &self.selected_skip_ids,
+                    ));
                     self.skip_fetch_status =
                         "Demo mode: refreshed plate 1 pick map (mem:/16).".into();
                     return Task::none();
@@ -2168,7 +2170,8 @@ impl DeviceExtState {
                         .min(canvas.width.saturating_sub(1));
                     let py = ((v.clamp(0.0, 0.9999) * canvas.height as f32) as u32)
                         .min(canvas.height.saturating_sub(1));
-                    let id = pick_image_id_at(&canvas.pick_rgba, canvas.width, canvas.height, px, py);
+                    let id =
+                        pick_image_id_at(&canvas.pick_rgba, canvas.width, canvas.height, px, py);
                     if id > 0 {
                         let already_skipped = self
                             .skip_objects
@@ -2176,8 +2179,7 @@ impl DeviceExtState {
                             .find(|o| o.id == id)
                             .is_some_and(|o| o.skipped);
                         if already_skipped {
-                            self.skip_fetch_status =
-                                format!("Object #{id} is already skipped.");
+                            self.skip_fetch_status = format!("Object #{id} is already skipped.");
                             return Task::none();
                         }
                         if !self.skip_objects.iter().any(|o| o.id == id) {
@@ -2271,7 +2273,9 @@ impl DeviceExtState {
                 if ids.is_empty() {
                     return Task::none();
                 }
-                if !self.skip_label_object_enabled || self.skip_objects.len() > SKIP_OBJECTS_MAX_COUNT {
+                if !self.skip_label_object_enabled
+                    || self.skip_objects.len() > SKIP_OBJECTS_MAX_COUNT
+                {
                     self.set_feedback("Skip objects blocked by firmware plate constraint.");
                     return Task::none();
                 }
@@ -2793,16 +2797,20 @@ impl DeviceExtState {
                                 let _ = std::fs::create_dir_all(&cache_dir);
                                 let mut downloaded = Vec::with_capacity(metas.len());
                                 for meta in metas {
-                                    let values = get_user_preset(api, &meta.setting_id)
-                                        .unwrap_or_default();
+                                    let values =
+                                        get_user_preset(api, &meta.setting_id).unwrap_or_default();
                                     if !values.is_empty() {
                                         let safe_id: String = meta
                                             .setting_id
                                             .chars()
-                                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                                            .filter(|c| {
+                                                c.is_ascii_alphanumeric() || *c == '_' || *c == '-'
+                                            })
                                             .collect();
                                         if !safe_id.is_empty() {
-                                            if let Ok(json_str) = serde_json::to_string_pretty(&values) {
+                                            if let Ok(json_str) =
+                                                serde_json::to_string_pretty(&values)
+                                            {
                                                 let _ = std::fs::write(
                                                     cache_dir.join(format!("{safe_id}.json")),
                                                     json_str,
@@ -2824,7 +2832,8 @@ impl DeviceExtState {
             DeviceExtMsg::PresetsLoaded(res) => {
                 match res {
                     Ok(downloaded) => {
-                        let with_values = downloaded.iter().filter(|d| !d.values.is_empty()).count();
+                        let with_values =
+                            downloaded.iter().filter(|d| !d.values.is_empty()).count();
                         self.presets_status = format!(
                             "Synced {} cloud user preset(s) ({with_values} downloaded into Prepare).",
                             downloaded.len()
@@ -3110,8 +3119,7 @@ impl DeviceExtState {
             DeviceExtMsg::FilamentV2SoftMatchLoaded(res) => {
                 match res {
                     Ok(items) => {
-                        self.filament_v2_status =
-                            format!("Pending soft-matches: {}", items.len());
+                        self.filament_v2_status = format!("Pending soft-matches: {}", items.len());
                         self.soft_matches = items;
                     }
                     Err(err) => {
@@ -3458,7 +3466,10 @@ impl DeviceExtState {
                     res.map(|_| format!("{label_owned} (cloud)"))
                         .map_err(|e| e.to_string())
                 } else {
-                    Err("No printer connected (configure LAN IP + access code or Cloud login)".into())
+                    Err(
+                        "No printer connected (configure LAN IP + access code or Cloud login)"
+                            .into(),
+                    )
                 }
             },
             DeviceExtMsg::CommandFinished,
@@ -3757,35 +3768,31 @@ impl DeviceExtState {
         let xy_pad = column![
             row![
                 Space::new().width(56),
-                quiet_btn("+Y").width(56).on_press(DeviceExtMsg::JogAxis {
-                    axis: "Y",
-                    dir: 1
-                }),
+                quiet_btn("+Y")
+                    .width(56)
+                    .on_press(DeviceExtMsg::JogAxis { axis: "Y", dir: 1 }),
                 Space::new().width(56),
             ]
             .spacing(4),
             row![
-                quiet_btn("-X").width(56).on_press(DeviceExtMsg::JogAxis {
-                    axis: "X",
-                    dir: -1
-                }),
+                quiet_btn("-X")
+                    .width(56)
+                    .on_press(DeviceExtMsg::JogAxis { axis: "X", dir: -1 }),
                 button(text("Home").size(11))
                     .width(56)
                     .padding([4, 6])
                     .style(|_, s| theme::slice_plate(s))
                     .on_press(DeviceExtMsg::HomeAxes),
-                quiet_btn("+X").width(56).on_press(DeviceExtMsg::JogAxis {
-                    axis: "X",
-                    dir: 1
-                }),
+                quiet_btn("+X")
+                    .width(56)
+                    .on_press(DeviceExtMsg::JogAxis { axis: "X", dir: 1 }),
             ]
             .spacing(4),
             row![
                 Space::new().width(56),
-                quiet_btn("-Y").width(56).on_press(DeviceExtMsg::JogAxis {
-                    axis: "Y",
-                    dir: -1
-                }),
+                quiet_btn("-Y")
+                    .width(56)
+                    .on_press(DeviceExtMsg::JogAxis { axis: "Y", dir: -1 }),
                 Space::new().width(56),
             ]
             .spacing(4),
@@ -3794,14 +3801,12 @@ impl DeviceExtState {
 
         let z_col = column![
             text("Z Axis").size(11).color(theme::TEXT_MUTED),
-            quiet_btn("Z +").width(64).on_press(DeviceExtMsg::JogAxis {
-                axis: "Z",
-                dir: 1
-            }),
-            quiet_btn("Z -").width(64).on_press(DeviceExtMsg::JogAxis {
-                axis: "Z",
-                dir: -1
-            }),
+            quiet_btn("Z +")
+                .width(64)
+                .on_press(DeviceExtMsg::JogAxis { axis: "Z", dir: 1 }),
+            quiet_btn("Z -")
+                .width(64)
+                .on_press(DeviceExtMsg::JogAxis { axis: "Z", dir: -1 }),
         ]
         .spacing(4);
 
@@ -4008,9 +4013,7 @@ impl DeviceExtState {
             }
             col = col.push(
                 column![
-                    text("External Spools")
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
+                    text("External Spools").size(12).color(theme::TEXT_MUTED),
                     ext_row.wrap(),
                 ]
                 .spacing(4),
@@ -4020,8 +4023,7 @@ impl DeviceExtState {
         // AMS recovery controls: Resume / Abort / Reset (per-unit Unload lives on each AMS card)
         col = col.push(
             row![
-                quiet_btn(text("Resume AMS").size(11))
-                    .on_press(DeviceExtMsg::AmsControl("resume")),
+                quiet_btn(text("Resume AMS").size(11)).on_press(DeviceExtMsg::AmsControl("resume")),
                 quiet_btn(text("Abort").size(11)).on_press(DeviceExtMsg::AmsControl("abort")),
                 quiet_btn(text("Reset AMS").size(11)).on_press(DeviceExtMsg::AmsReset),
             ]
@@ -4109,13 +4111,15 @@ impl DeviceExtState {
                     "Click Load Plate (mem:/16) to fetch live object map."
                 })
                 .size(11)
-                .color(if !self.skip_label_object_enabled
-                    || self.skip_objects.len() > SKIP_OBJECTS_MAX_COUNT
-                {
-                    theme::PLATE_ORANGE
-                } else {
-                    theme::TEXT_MUTED
-                })
+                .color(
+                    if !self.skip_label_object_enabled
+                        || self.skip_objects.len() > SKIP_OBJECTS_MAX_COUNT
+                    {
+                        theme::PLATE_ORANGE
+                    } else {
+                        theme::TEXT_MUTED
+                    }
+                )
                 .width(Fill),
                 quiet_btn(if self.skip_fetching {
                     "Loading…"
@@ -4129,7 +4133,8 @@ impl DeviceExtState {
         );
 
         if let Some(canvas) = &self.skip_pick_canvas {
-            let aspect = (canvas.height.max(1) as f32 / canvas.width.max(1) as f32).clamp(0.45, 1.0);
+            let aspect =
+                (canvas.height.max(1) as f32 / canvas.width.max(1) as f32).clamp(0.45, 1.0);
             let canvas_h = (220.0 * aspect).clamp(130.0, 220.0);
             let surface: Element<'_, DeviceExtMsg> = Element::new(PickSurface::new(
                 image(canvas.display_handle.clone())
@@ -4207,11 +4212,9 @@ impl DeviceExtState {
                     .style(theme::field),
                 quiet_btn("Add ID").on_press(DeviceExtMsg::AddSkipObjectId),
                 Space::new().width(Fill),
-                quiet_btn(text(format!(
-                    "Skip Selected ({})",
-                    self.selected_skip_ids.len()
-                ))
-                .size(11))
+                quiet_btn(
+                    text(format!("Skip Selected ({})", self.selected_skip_ids.len())).size(11)
+                )
                 .on_press(DeviceExtMsg::RequestSkipObjects),
             ]
             .spacing(6)
@@ -4219,11 +4222,7 @@ impl DeviceExtState {
         );
 
         if self.confirm_skip_open {
-            let ids: Vec<String> = self
-                .selected_skip_ids
-                .iter()
-                .map(u32::to_string)
-                .collect();
+            let ids: Vec<String> = self.selected_skip_ids.iter().map(u32::to_string).collect();
             let will_abort = self.skip_would_abort_print();
             let prompt = if will_abort {
                 "Skipping ALL remaining objects will STOP the entire print job. Confirm abort?"
@@ -4377,7 +4376,10 @@ impl DeviceExtState {
                 ));
             }
             if machine.supports_filament_manual_multi_color() {
-                cap_pills = cap_pills.push(status_pill("Manual Multi-Color".into(), theme::PLATE_ORANGE));
+                cap_pills = cap_pills.push(status_pill(
+                    "Manual Multi-Color".into(),
+                    theme::PLATE_ORANGE,
+                ));
             }
 
             let mut fs_col = column![
@@ -4388,11 +4390,19 @@ impl DeviceExtState {
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    text(format!("Track A: {} → {}", fmt_in(fs.in_a), fmt_out(fs.out_a_extruder)))
-                        .size(11),
+                    text(format!(
+                        "Track A: {} → {}",
+                        fmt_in(fs.in_a),
+                        fmt_out(fs.out_a_extruder)
+                    ))
+                    .size(11),
                     Space::new().width(Fill),
-                    text(format!("Track B: {} → {}", fmt_in(fs.in_b), fmt_out(fs.out_b_extruder)))
-                        .size(11),
+                    text(format!(
+                        "Track B: {} → {}",
+                        fmt_in(fs.in_b),
+                        fmt_out(fs.out_b_extruder)
+                    ))
+                    .size(11),
                 ]
                 .spacing(8)
                 .wrap(),
@@ -4518,21 +4528,23 @@ impl DeviceExtState {
             .spacing(8),
         );
 
-        let mut bind_col = column![
-            row![
-                text_input("Printer PIN code", &self.bind_pin_input)
-                    .on_input(DeviceExtMsg::BindPinInput)
-                    .width(180)
-                    .style(theme::field),
-                quiet_btn("PIN Bind").on_press(DeviceExtMsg::SubmitPinBind),
-                quiet_btn("Detect LAN (:3000)").on_press(DeviceExtMsg::DetectLanBind),
-                quiet_btn("Check Bind Status").on_press(DeviceExtMsg::QueryBindStatus),
-                quiet_btn(text("Unbind Printer").size(12).color(Color::from_rgb8(0xE0, 0x6C, 0x69)))
-                    .on_press(DeviceExtMsg::RequestUnbind),
-            ]
-            .spacing(6)
-            .wrap(),
+        let mut bind_col = column![row![
+            text_input("Printer PIN code", &self.bind_pin_input)
+                .on_input(DeviceExtMsg::BindPinInput)
+                .width(180)
+                .style(theme::field),
+            quiet_btn("PIN Bind").on_press(DeviceExtMsg::SubmitPinBind),
+            quiet_btn("Detect LAN (:3000)").on_press(DeviceExtMsg::DetectLanBind),
+            quiet_btn("Check Bind Status").on_press(DeviceExtMsg::QueryBindStatus),
+            quiet_btn(
+                text("Unbind Printer")
+                    .size(12)
+                    .color(Color::from_rgb8(0xE0, 0x6C, 0x69))
+            )
+            .on_press(DeviceExtMsg::RequestUnbind),
         ]
+        .spacing(6)
+        .wrap(),]
         .spacing(8);
 
         if self.confirm_unbind {
@@ -4572,26 +4584,23 @@ impl DeviceExtState {
         machine: &'a MachineState,
     ) -> Element<'a, DeviceExtMsg> {
         // --- Firmware OTA Card ---
-        let mut ota_col = column![
-            row![
-                text(format!(
-                    "Current OTA: {}",
-                    if machine.ota_version.is_empty() {
-                        "—"
-                    } else {
-                        &machine.ota_version
-                    }
-                ))
-                .size(13),
-                Space::new().width(Fill),
-                quiet_btn("Refresh Modules").on_press(DeviceExtMsg::RequestVersion),
-                quiet_btn("Check for Updates")
-                    .on_press(DeviceExtMsg::CheckCloudFirmware),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .wrap(),
+        let mut ota_col = column![row![
+            text(format!(
+                "Current OTA: {}",
+                if machine.ota_version.is_empty() {
+                    "—"
+                } else {
+                    &machine.ota_version
+                }
+            ))
+            .size(13),
+            Space::new().width(Fill),
+            quiet_btn("Refresh Modules").on_press(DeviceExtMsg::RequestVersion),
+            quiet_btn("Check for Updates").on_press(DeviceExtMsg::CheckCloudFirmware),
         ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .wrap(),]
         .spacing(8);
 
         if machine.upgrade_state.is_in_progress() {
@@ -4643,7 +4652,11 @@ impl DeviceExtState {
                 column![text("Available Updates").size(12).color(theme::PREPARE)].spacing(4);
             for item in &newer_mqtt {
                 upd_box = upd_box.push(
-                    text(format!("• {} : {} → {}", item.name, item.cur_ver, item.new_ver)).size(11),
+                    text(format!(
+                        "• {} : {} → {}",
+                        item.name, item.cur_ver, item.new_ver
+                    ))
+                    .size(11),
                 );
             }
             for item in &newer_cloud {
@@ -4681,10 +4694,8 @@ impl DeviceExtState {
             } else {
                 "Up to date".into()
             };
-            ota_col = ota_col.push(
-                row![status_pill(ver_label, theme::PREPARE)]
-                    .align_y(Alignment::Center),
-            );
+            ota_col = ota_col
+                .push(row![status_pill(ver_label, theme::PREPARE)].align_y(Alignment::Center));
         }
 
         if let Some(pending) = &self.pending_ota {
@@ -4795,16 +4806,14 @@ impl DeviceExtState {
         let account_card = card("Account & Printer Management", acct_col);
 
         // --- Print History Card (/my/tasks) ---
-        let mut hist_col = column![
-            row![
-                text(format!("Total cloud tasks: {}", self.history_total))
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                Space::new().width(Fill),
-                quiet_btn("Refresh History").on_press(DeviceExtMsg::RefreshHistory),
-            ]
-            .align_y(Alignment::Center),
+        let mut hist_col = column![row![
+            text(format!("Total cloud tasks: {}", self.history_total))
+                .size(12)
+                .color(theme::TEXT_MUTED),
+            Space::new().width(Fill),
+            quiet_btn("Refresh History").on_press(DeviceExtMsg::RefreshHistory),
         ]
+        .align_y(Alignment::Center),]
         .spacing(6);
         if self.history.is_empty() {
             hist_col = hist_col.push(
@@ -4842,16 +4851,14 @@ impl DeviceExtState {
         let history_card = card("Cloud Print History", hist_col);
 
         // --- Cloud User Presets Sync Card (/slicer/setting) ---
-        let mut preset_col = column![
-            row![
-                text(self.presets_status.as_str())
-                    .size(11)
-                    .color(theme::TEXT_MUTED),
-                Space::new().width(Fill),
-                quiet_btn("Sync Cloud Presets").on_press(DeviceExtMsg::RefreshPresets),
-            ]
-            .align_y(Alignment::Center),
+        let mut preset_col = column![row![
+            text(self.presets_status.as_str())
+                .size(11)
+                .color(theme::TEXT_MUTED),
+            Space::new().width(Fill),
+            quiet_btn("Sync Cloud Presets").on_press(DeviceExtMsg::RefreshPresets),
         ]
+        .align_y(Alignment::Center),]
         .spacing(6);
         for p in &self.presets {
             preset_col = preset_col.push(
@@ -4860,9 +4867,12 @@ impl DeviceExtState {
                         status_pill(p.preset_type.clone(), theme::PREVIEW),
                         column![
                             text(&p.name).size(12),
-                            text(format!("{} · v{} · {}", p.setting_id, p.version, p.update_time))
-                                .size(10)
-                                .color(theme::TEXT_MUTED),
+                            text(format!(
+                                "{} · v{} · {}",
+                                p.setting_id, p.version, p.update_time
+                            ))
+                            .size(10)
+                            .color(theme::TEXT_MUTED),
                         ]
                         .spacing(1)
                         .width(Fill),
@@ -4930,10 +4940,7 @@ impl DeviceExtState {
         }
 
         // Cloud v2 spools list with tray_uuid RFID badge
-        col = col.push(
-            text(format!("Cloud Spools ({})", self.cloud_spools.len()))
-                .size(13),
-        );
+        col = col.push(text(format!("Cloud Spools ({})", self.cloud_spools.len())).size(13));
         if self.cloud_spools.is_empty() {
             col = col.push(
                 text("No cloud v2 spools synced yet.")
@@ -4961,7 +4968,8 @@ impl DeviceExtState {
                             "Shelf".into()
                         }
                     });
-                let in_ams = slot_match.is_some() || (s.in_printer && s.ams_id >= 0 && s.slot_id >= 0);
+                let in_ams =
+                    slot_match.is_some() || (s.in_printer && s.ams_id >= 0 && s.slot_id >= 0);
                 col = col.push(
                     container(
                         row![
@@ -4977,11 +4985,22 @@ impl DeviceExtState {
                                 }
                             }),
                             column![
-                                text(format!("{} {}", s.brand, if s.series.is_empty() { &s.material_type } else { &s.series }))
-                                    .size(12),
+                                text(format!(
+                                    "{} {}",
+                                    s.brand,
+                                    if s.series.is_empty() {
+                                        &s.material_type
+                                    } else {
+                                        &s.series
+                                    }
+                                ))
+                                .size(12),
                                 text(format!(
                                     "{} · {:.0}g / {:.0}g ({}%) · {rfid_badge}",
-                                    s.material_type, s.net_weight, s.initial_weight, s.remain_percent
+                                    s.material_type,
+                                    s.net_weight,
+                                    s.initial_weight,
+                                    s.remain_percent
                                 ))
                                 .size(10)
                                 .color(theme::TEXT_MUTED),
@@ -5256,7 +5275,11 @@ pub fn material_load_temp(tray: Option<&AmsTray>) -> u16 {
         if mat.contains("PPS") || mat.contains("PPA") || mat.contains("PEEK") {
             return 310;
         }
-        if mat.contains("PA") || mat.contains("NYLON") || mat.contains("PC") || mat.contains("PET-CF") {
+        if mat.contains("PA")
+            || mat.contains("NYLON")
+            || mat.contains("PC")
+            || mat.contains("PET-CF")
+        {
             return 280;
         }
         if mat.contains("ABS") || mat.contains("ASA") || mat.contains("HIPS") {
@@ -5466,13 +5489,19 @@ fn parse_soft_match_items(hits: &[FilamentSpool], candidates: &[Value]) -> Vec<S
             let sid = cand
                 .get("spoolId")
                 .or_else(|| cand.get("spool_id"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0);
             let tid = cand
                 .get("targetSpoolId")
                 .or_else(|| cand.get("target_spool_id"))
                 .or_else(|| cand.get("candidateSpoolId"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(sid);
             let spool = hits
                 .iter()
@@ -5581,12 +5610,12 @@ fn synthetic_h2c_camera_rgba() -> (image::Handle, u32, u32) {
         for x in 0..w {
             let idx = ((y * w + x) * 4) as usize;
             // Subtle dark chamber walls + illuminated buildplate + dual toolhead gantry silhouette
-            let gantry = y >= 32 && y <= 54 && x >= 36 && x <= 444;
-            let toolhead = y >= 48 && y <= 96 && x >= 210 && x <= 284;
-            let plate = y >= 170 && y <= 248 && x >= 68 && x <= 412;
+            let gantry = (32..=54).contains(&y) && (36..=444).contains(&x);
+            let toolhead = (48..=96).contains(&y) && (210..=284).contains(&x);
+            let plate = (170..=248).contains(&y) && (68..=412).contains(&x);
             let plate_grid = plate && ((x - 68) % 28 == 0 || (y - 170) % 20 == 0);
-            let part = y >= 122 && y <= 202 && x >= 198 && x <= 282;
-            let led_bar = y >= 8 && y <= 13 && x >= 60 && x <= 420;
+            let part = (122..=202).contains(&y) && (198..=282).contains(&x);
+            let led_bar = (8..=13).contains(&y) && (60..=420).contains(&x);
             let (r, g, b) = if led_bar {
                 (0xE8, 0xF2, 0xF0)
             } else if part {
@@ -5616,7 +5645,10 @@ fn synthetic_h2c_camera_rgba() -> (image::Handle, u32, u32) {
 // UI Widget Helpers
 // =============================================================================
 
-fn card<'a>(title: &'a str, body: impl Into<Element<'a, DeviceExtMsg>>) -> Element<'a, DeviceExtMsg> {
+fn card<'a>(
+    title: &'a str,
+    body: impl Into<Element<'a, DeviceExtMsg>>,
+) -> Element<'a, DeviceExtMsg> {
     container(column![text(title).size(theme::TITLE_SIZE), body.into()].spacing(8))
         .padding(12)
         .width(Fill)
@@ -5770,27 +5802,23 @@ fn hms_alert_box<'a>(
                     wiki_url: wiki_url.to_string(),
                 }),
             )
-            .push(
-                quiet_btn(text("Dismiss (uiop)").size(11)).on_press(
-                    DeviceExtMsg::HmsExecuteAction {
-                        err_code: code_owned,
-                        action: HmsActionButton::from_code(10004),
-                        wiki_url: wiki_url.to_string(),
-                    },
-                ),
-            );
+            .push(quiet_btn(text("Dismiss (uiop)").size(11)).on_press(
+                DeviceExtMsg::HmsExecuteAction {
+                    err_code: code_owned,
+                    action: HmsActionButton::from_code(10004),
+                    wiki_url: wiki_url.to_string(),
+                },
+            ));
     } else {
         let err_raw = code.replace('-', "");
         for btn in actions {
-            act_row = act_row.push(
-                quiet_btn(text(btn.label.as_str()).size(11)).on_press(
-                    DeviceExtMsg::HmsExecuteAction {
-                        err_code: err_raw.clone(),
-                        action: btn.clone(),
-                        wiki_url: wiki_url.to_string(),
-                    },
-                ),
-            );
+            act_row = act_row.push(quiet_btn(text(btn.label.as_str()).size(11)).on_press(
+                DeviceExtMsg::HmsExecuteAction {
+                    err_code: err_raw.clone(),
+                    action: btn.clone(),
+                    wiki_url: wiki_url.to_string(),
+                },
+            ));
         }
     }
 
@@ -5988,7 +6016,12 @@ fn render_skip_pick_display(
     selected: &BTreeSet<u32>,
     skipped: &BTreeSet<u32>,
 ) -> image::Handle {
-    let mut out = vec![0u8; (width as usize).saturating_mul(height as usize).saturating_mul(4)];
+    let mut out = vec![
+        0u8;
+        (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4)
+    ];
     for y in 0..height {
         for x in 0..width {
             let idx = ((y * width + x) * 4) as usize;
@@ -6151,7 +6184,9 @@ fn fetch_skip_objects_blocking(
             creds.device = serial.to_string();
         }
         let pick_rel = format!("Metadata/pick_{plate_idx}.png");
-        if let Ok(out) = tutk_download_project_file(&creds, lan_hint, &pick_rel, Duration::from_secs(15)) {
+        if let Ok(out) =
+            tutk_download_project_file(&creds, lan_hint, &pick_rel, Duration::from_secs(15))
+        {
             if !out.data.is_empty() {
                 pick_png = Some(out.data);
             }
@@ -6169,7 +6204,9 @@ fn fetch_skip_objects_blocking(
     }
 
     if slice_xml.is_none() && pick_png.is_none() {
-        return Err("printer returned neither pick_<N>.png nor slice_info.config over mem:/16".into());
+        return Err(
+            "printer returned neither pick_<N>.png nor slice_info.config over mem:/16".into(),
+        );
     }
 
     let (label_object_enabled, objects) = if let Some(xml) = &slice_xml {
@@ -6244,10 +6281,9 @@ fn fetch_active_job_cover_blocking(
         let rel = format!("Metadata/plate_{plate_idx}.png");
         if let Ok(out) = client.download_project_file(&rel, None) {
             if !out.data.is_empty() {
-                if let Ok(img) = decode_preview_image(
-                    &out.data,
-                    &format!("Plate {plate_idx} cover (mem:/16)"),
-                ) {
+                if let Ok(img) =
+                    decode_preview_image(&out.data, &format!("Plate {plate_idx} cover (mem:/16)"))
+                {
                     return Ok(img);
                 }
             }
@@ -6376,8 +6412,10 @@ mod tests {
             Ordering::Less
         );
 
-        let mut machine = MachineState::default();
-        machine.ota_version = "01.03.00.00".into();
+        let machine = MachineState {
+            ota_version: "01.03.00.00".into(),
+            ..MachineState::default()
+        };
         let same = vec![CloudFirmwareUpdate {
             module: "ota".into(),
             version: "01.03.00.00".into(),
@@ -6546,12 +6584,18 @@ mod tests {
 
         // Clicking object 2 center (160/256 = 0.625, 75/160 ≈ 0.47) selects last remaining object
         // (object 3 is already skipped in demo) => skipping all remaining objects triggers abort!
-        let _ = st.update(DeviceExtMsg::SkipCanvasClick(160.0 / 256.0, 75.0 / 160.0), &ctx);
+        let _ = st.update(
+            DeviceExtMsg::SkipCanvasClick(160.0 / 256.0, 75.0 / 160.0),
+            &ctx,
+        );
         assert!(st.selected_skip_ids.contains(&2));
         assert!(st.skip_would_abort_print());
 
         // Clicking already-skipped object 3 (218/256, 118/160) does not add it to selection
-        let _ = st.update(DeviceExtMsg::SkipCanvasClick(218.0 / 256.0, 118.0 / 160.0), &ctx);
+        let _ = st.update(
+            DeviceExtMsg::SkipCanvasClick(218.0 / 256.0, 118.0 / 160.0),
+            &ctx,
+        );
         assert!(!st.selected_skip_ids.contains(&3));
 
         // Loading slice_info with label_object_enabled=false blocks RequestSkipObjects

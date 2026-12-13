@@ -101,6 +101,7 @@ impl PreviewPaneState {
 
     /// Return `(active_1based_line, rows)` with ±`radius` surrounding G-code lines
     /// for the current Preview layer & horizontal move slider position.
+    #[allow(clippy::type_complexity)]
     pub fn active_gcode_window(
         &self,
         scene: &ViewportScene,
@@ -190,9 +191,7 @@ impl PreviewPaneState {
                 scene.set_preview_layer_range(min_l, next);
             }
             PreviewMsg::SetMoveInLayer(mv) => {
-                let total = scene
-                    .toolpaths
-                    .moves_in_layer(scene.preview_layer as usize) as u32;
+                let total = scene.toolpaths.moves_in_layer(scene.preview_layer as usize) as u32;
                 if total == 0 || mv >= total {
                     scene.set_preview_move_in_layer(None);
                 } else {
@@ -200,9 +199,7 @@ impl PreviewPaneState {
                 }
             }
             PreviewMsg::StepMove(delta) => {
-                let total = scene
-                    .toolpaths
-                    .moves_in_layer(scene.preview_layer as usize) as u32;
+                let total = scene.toolpaths.moves_in_layer(scene.preview_layer as usize) as u32;
                 if total == 0 {
                     return;
                 }
@@ -232,9 +229,7 @@ impl PreviewPaneState {
                 if !self.playing {
                     return;
                 }
-                let total = scene
-                    .toolpaths
-                    .moves_in_layer(scene.preview_layer as usize) as u32;
+                let total = scene.toolpaths.moves_in_layer(scene.preview_layer as usize) as u32;
                 if total == 0 {
                     self.playing = false;
                     return;
@@ -415,7 +410,9 @@ impl PreviewPaneState {
                 row![
                     text("G-code Line Viewer").size(12).color(tok.text),
                     Space::new().width(Fill),
-                    text(format!("Line {active_no}")).size(10).color(tok.preview),
+                    text(format!("Line {active_no}"))
+                        .size(10)
+                        .color(tok.preview),
                 ]
                 .align_y(Alignment::Center),
             );
@@ -423,9 +420,11 @@ impl PreviewPaneState {
                 let clipped = truncate_gcode_line(line, 34);
                 let line_color = if is_active { tok.text } else { tok.text_muted };
                 let row_el = row![
-                    text(format!("{line_no:>5}"))
-                        .size(10)
-                        .color(if is_active { tok.preview } else { tok.text_muted }),
+                    text(format!("{line_no:>5}")).size(10).color(if is_active {
+                        tok.preview
+                    } else {
+                        tok.text_muted
+                    }),
                     text(clipped).size(10).color(line_color),
                 ]
                 .spacing(6)
@@ -482,7 +481,11 @@ impl PreviewPaneState {
                     .style(move |_, s| theme::notebook_tab(true, tok.preview, s))
                     .on_press(PreviewMsg::TogglePlayback)
                     .into(),
-                if self.playing { "Pause playback" } else { "Play layer moves" },
+                if self.playing {
+                    "Pause playback"
+                } else {
+                    "Play layer moves"
+                },
             ),
             preview_tip(
                 button(text("‹").size(12))
@@ -553,27 +556,21 @@ impl PreviewPaneState {
             } => {
                 let mut bar = row![].spacing(0).height(12).width(Fill);
                 if stops.is_empty() {
-                    bar = bar.push(
-                        container(Space::new())
-                            .width(Fill)
-                            .height(12)
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(tok.preview)),
-                                ..container::Style::default()
-                            }),
-                    );
+                    bar = bar.push(container(Space::new()).width(Fill).height(12).style(
+                        move |_| container::Style {
+                            background: Some(Background::Color(tok.preview)),
+                            ..container::Style::default()
+                        },
+                    ));
                 } else {
                     for stop in stops {
                         let c = Color::from_rgb(stop.color[0], stop.color[1], stop.color[2]);
-                        bar = bar.push(
-                            container(Space::new())
-                                .width(Fill)
-                                .height(12)
-                                .style(move |_| container::Style {
-                                    background: Some(Background::Color(c)),
-                                    ..container::Style::default()
-                                }),
-                        );
+                        bar = bar.push(container(Space::new()).width(Fill).height(12).style(
+                            move |_| container::Style {
+                                background: Some(Background::Color(c)),
+                                ..container::Style::default()
+                            },
+                        ));
                     }
                 }
                 let mid = (min + max) * 0.5;
@@ -694,17 +691,18 @@ impl PreviewPaneState {
                 } else {
                     tok.card_border
                 };
-                let dot = container(Space::new())
-                    .width(8)
-                    .height(8)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(dot_color)),
-                        border: Border {
-                            radius: 4.0.into(),
-                            ..Border::default()
-                        },
-                        ..container::Style::default()
-                    });
+                let dot =
+                    container(Space::new())
+                        .width(8)
+                        .height(8)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(dot_color)),
+                            border: Border {
+                                radius: 4.0.into(),
+                                ..Border::default()
+                            },
+                            ..container::Style::default()
+                        });
                 let txt_color = if on { tok.text } else { tok.text_muted };
                 let chip = button(
                     row![dot, text(label).size(10).color(txt_color)]
@@ -790,10 +788,7 @@ impl PreviewPaneState {
             .align_y(Alignment::Center),
             row![
                 metric_pill("Layers", format!("{}", summary.layer_count)),
-                metric_pill(
-                    "Filament",
-                    format!("{:.1}g", summary.total_filament_g),
-                ),
+                metric_pill("Filament", format!("{:.1}g", summary.total_filament_g),),
                 metric_pill("Cost", format!("${:.2}", summary.total_cost)),
             ]
             .spacing(4)
@@ -842,11 +837,9 @@ impl PreviewPaneState {
 
         // H2C L/R Dual-Nozzle breakdown
         if !summary.nozzle_stats.is_empty() {
-            let mut n_col = column![
-                text("Nozzle Breakdown (H2C L/R)")
-                    .size(11)
-                    .color(tok.text_muted),
-            ]
+            let mut n_col = column![text("Nozzle Breakdown (H2C L/R)")
+                .size(11)
+                .color(tok.text_muted),]
             .spacing(3);
             for ns in &summary.nozzle_stats {
                 let badge_col = if ns.extruder_id == 0 {
@@ -867,13 +860,9 @@ impl PreviewPaneState {
                                 ..container::Style::default()
                             }),
                         Space::new().width(Fill),
-                        text(format!(
-                            "{} · {:.1}g",
-                            format_eta(ns.time_s),
-                            ns.filament_g
-                        ))
-                        .size(10)
-                        .color(tok.text),
+                        text(format!("{} · {:.1}g", format_eta(ns.time_s), ns.filament_g))
+                            .size(10)
+                            .color(tok.text),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -884,7 +873,8 @@ impl PreviewPaneState {
 
         // Per-filament usage rows
         if !summary.filament_usage.is_empty() {
-            let mut f_col = column![text("Filament Usage").size(11).color(tok.text_muted)].spacing(3);
+            let mut f_col =
+                column![text("Filament Usage").size(11).color(tok.text_muted)].spacing(3);
             for u in &summary.filament_usage {
                 let c = Color::from_rgb(u.color[0], u.color[1], u.color[2]);
                 f_col = f_col.push(
@@ -922,28 +912,32 @@ impl PreviewPaneState {
 
         // Top feature time percentages
         if !summary.feature_breakdown.is_empty() {
-            let mut feat_col = column![text("Time by Feature").size(11).color(tok.text_muted)].spacing(3);
+            let mut feat_col =
+                column![text("Time by Feature").size(11).color(tok.text_muted)].spacing(3);
             for feat in summary.feature_breakdown.iter().take(6) {
                 let rgb = feat.role.line_type_color();
                 let c = Color::from_rgb(rgb[0], rgb[1], rgb[2]);
                 feat_col = feat_col.push(
                     row![
-                        container(Space::new())
-                            .width(8)
-                            .height(8)
-                            .style(move |_| container::Style {
+                        container(Space::new()).width(8).height(8).style(move |_| {
+                            container::Style {
                                 background: Some(Background::Color(c)),
                                 border: Border {
                                     radius: 2.0.into(),
                                     ..Border::default()
                                 },
                                 ..container::Style::default()
-                            }),
+                            }
+                        }),
                         text(feat.role.label()).size(10).color(tok.text),
                         Space::new().width(Fill),
-                        text(format!("{} ({:.0}%)", format_eta(feat.time_s), feat.percent))
-                            .size(10)
-                            .color(tok.text_muted),
+                        text(format!(
+                            "{} ({:.0}%)",
+                            format_eta(feat.time_s),
+                            feat.percent
+                        ))
+                        .size(10)
+                        .color(tok.text_muted),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -986,12 +980,9 @@ fn is_gcode_motion_line(line: &str) -> bool {
     if !(is_g && is_move && sep) {
         return false;
     }
-    code[3..].bytes().any(|b| {
-        matches!(
-            b,
-            b'X' | b'x' | b'Y' | b'y' | b'Z' | b'z' | b'E' | b'e'
-        )
-    })
+    code[3..]
+        .bytes()
+        .any(|b| matches!(b, b'X' | b'x' | b'Y' | b'y' | b'Z' | b'z' | b'E' | b'e'))
 }
 
 fn truncate_gcode_line(line: &str, max_chars: usize) -> String {
@@ -1184,16 +1175,24 @@ mod tests {
         assert_eq!(pane.color_scheme, ColorScheme::Speed);
         assert_eq!(scene.preview_color_scheme, ColorScheme::Speed);
 
-        pane.update(PreviewMsg::ToggleRole(ExtrusionRole::SparseInfill), &mut scene);
+        pane.update(
+            PreviewMsg::ToggleRole(ExtrusionRole::SparseInfill),
+            &mut scene,
+        );
         assert!(!pane.visibility.is_visible(ExtrusionRole::SparseInfill));
-        assert!(!scene.preview_visibility.is_visible(ExtrusionRole::SparseInfill));
+        assert!(!scene
+            .preview_visibility
+            .is_visible(ExtrusionRole::SparseInfill));
         // Legacy hide_infill flag must NOT be clobbered by PreviewPaneState::apply_to_scene
         assert!(!scene.hide_infill);
 
         pane.update(PreviewMsg::ToggleTravel(true), &mut scene);
         assert!(pane.visibility.is_visible(ExtrusionRole::Travel));
 
-        pane.update(PreviewMsg::ToggleRole(ExtrusionRole::OverhangWall), &mut scene);
+        pane.update(
+            PreviewMsg::ToggleRole(ExtrusionRole::OverhangWall),
+            &mut scene,
+        );
         assert!(!pane.visibility.is_visible(ExtrusionRole::OverhangWall));
     }
 
