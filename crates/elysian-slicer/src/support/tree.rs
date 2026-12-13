@@ -191,13 +191,8 @@ fn draw(
             if !roof_zone.is_empty() {
                 let fill = offset_polygons(&roof_zone, -inset);
                 if !fill.is_empty() {
-                    layer.support_interface = super::fill_support_interface(
-                        &fill,
-                        interface_spacing,
-                        i,
-                        settings,
-                        false,
-                    );
+                    layer.support_interface =
+                        super::fill_support_interface(&fill, interface_spacing, i, settings, false);
                 }
             }
             if !trunk_zone.is_empty() {
@@ -422,4 +417,71 @@ fn dist_sq(a: Point, b: Point) -> i128 {
 fn sq(v: i64) -> i128 {
     let v = v as i128;
     v * v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
+        vec![
+            Point::from_mm(x0, y0),
+            Point::from_mm(x1, y0),
+            Point::from_mm(x1, y1),
+            Point::from_mm(x0, y1),
+        ]
+    }
+
+    #[test]
+    fn sample_contacts_empty_and_populated() {
+        assert!(sample_contacts(&[], scale(2.0)).is_empty());
+        assert!(sample_contacts(&[rect(0.0, 0.0, 10.0, 10.0)], 0).is_empty());
+
+        let pts = sample_contacts(&[rect(0.0, 0.0, 10.0, 10.0)], scale(3.0));
+        assert!(
+            pts.len() >= 4,
+            "10x10 overhang at 3mm spacing should produce multiple contacts, got {}",
+            pts.len()
+        );
+        // After merge_close(spacing/2), no two contacts should coincide.
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                assert_ne!(pts[i], pts[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_close_collapses_nearby_points_and_keeps_far_clusters() {
+        let pts = vec![
+            Point::from_mm(0.0, 0.0),
+            Point::from_mm(0.2, 0.1),
+            Point::from_mm(10.0, 10.0),
+            Point::from_mm(10.1, 10.2),
+        ];
+        let merged = merge_close(&pts, scale(1.0));
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn closest_on_polygons_projects_onto_nearest_edge() {
+        let poly = vec![rect(0.0, 0.0, 10.0, 10.0)];
+        let q = closest_on_polygons(Point::from_mm(5.0, 13.0), &poly).unwrap();
+        let (qx, qy) = q.to_mm();
+        assert!((qx - 5.0).abs() < 1e-3 && (qy - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn push_out_evicts_branch_node_from_forbidden_contour() {
+        let forbidden = vec![rect(0.0, 0.0, 10.0, 10.0)];
+        let inside = Point::from_mm(8.5, 5.0);
+        let pushed = push_out(inside, &forbidden, scale(5.0));
+        assert!(
+            !point_in_polygons(pushed, &forbidden),
+            "pushed point {:?} should exit forbidden region",
+            pushed.to_mm()
+        );
+        let outside = Point::from_mm(15.0, 5.0);
+        assert_eq!(push_out(outside, &forbidden, scale(5.0)), outside);
+    }
 }

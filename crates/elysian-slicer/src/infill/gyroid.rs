@@ -97,3 +97,67 @@ fn make_wave(
     }
     pts
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(size: f64) -> Polygon {
+        vec![
+            Point::from_mm(0.0, 0.0),
+            Point::from_mm(size, 0.0),
+            Point::from_mm(size, size),
+            Point::from_mm(0.0, size),
+        ]
+    }
+
+    #[test]
+    fn empty_region_and_zero_spacing_return_empty() {
+        assert!(fill(&[], 2.0, 0.15, 1.0).is_empty());
+        assert!(fill(&[square(20.0)], 0.0, 0.15, 1.0).is_empty());
+    }
+
+    #[test]
+    fn waves_stay_inside_region_across_vertical_and_horizontal_z() {
+        let reg = vec![square(25.0)];
+        for &z in &[0.2, 1.5, 3.0, 4.7] {
+            let paths = fill(&reg, 2.5, 0.2, z);
+            assert!(!paths.is_empty(), "expected gyroid waves at z={z}");
+            for path in &paths {
+                assert!(path.len() >= 2);
+                for p in path {
+                    let (x, y) = p.to_mm();
+                    assert!(
+                        (-0.05..=25.05).contains(&x) && (-0.05..=25.05).contains(&y),
+                        "point ({x}, {y}) escaped 25x25 region at z={z}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn higher_density_emits_more_total_wave_length() {
+        let reg = vec![square(30.0)];
+        let total_len = |paths: &[Polyline]| -> f64 {
+            paths
+                .iter()
+                .map(|p| {
+                    p.windows(2)
+                        .map(|w| {
+                            let (x0, y0) = w[0].to_mm();
+                            let (x1, y1) = w[1].to_mm();
+                            (x1 - x0).hypot(y1 - y0)
+                        })
+                        .sum::<f64>()
+                })
+                .sum()
+        };
+        let low = total_len(&fill(&reg, 2.5, 0.10, 0.6));
+        let high = total_len(&fill(&reg, 2.5, 0.35, 0.6));
+        assert!(
+            high > low * 1.5,
+            "higher gyroid density should increase path length: low={low} high={high}"
+        );
+    }
+}

@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn thin_strip_keeps_an_open_midline() {
         let strip = rect(0.3, 20.0);
-        let keep = collapse_gap_areas(&[strip.clone()], 0.05, 0.84);
+        let keep = collapse_gap_areas(std::slice::from_ref(&strip), 0.05, 0.84);
         assert_eq!(keep.len(), 1);
         assert!(is_thin_corridor(&keep[0], 0.84));
         let path = open_centerline(&keep[0]).expect("midline");

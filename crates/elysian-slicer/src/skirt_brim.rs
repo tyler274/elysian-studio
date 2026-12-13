@@ -98,7 +98,9 @@ pub fn auto_brim_width_mm(
 
     let height = object_height_mm;
     let height_to_area = (height / i_xx * bbox_y).max(height / i_yy * bbox_x) * height / 1920.0;
-    let mut width = (adhesion * (height_to_area * max_speed)).min(18.0).min(1.5 * thermal_len);
+    let mut width = (adhesion * (height_to_area * max_speed))
+        .min(18.0)
+        .min(1.5 * thermal_len);
     // C++ Brim.cpp:800: small brims (< 5 mm and < 1.5 * diagonal) are omitted.
     if width < 5.0 && width < 1.5 * thermal_len {
         width = 0.0;
@@ -218,13 +220,15 @@ mod tests {
     #[test]
     fn brim_object_gap_offsets_innermost_loop() {
         let contour = square(20.0);
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = 0.42;
-        settings.brim_width_mm = 1.26;
-        let flush = brim(&[contour.clone()], &settings);
+        let mut settings = SliceSettings {
+            line_width_mm: 0.42,
+            brim_width_mm: 1.26,
+            ..SliceSettings::default()
+        };
+        let flush = brim(std::slice::from_ref(&contour), &settings);
         assert_eq!(flush.len(), 3);
         settings.brim_object_gap_mm = 0.5;
-        let gapped = brim(&[contour.clone()], &settings);
+        let gapped = brim(std::slice::from_ref(&contour), &settings);
         assert_eq!(gapped.len(), 3);
         let flush_inner = min_x(flush.last().unwrap());
         let gapped_inner = min_x(gapped.last().unwrap());
@@ -239,13 +243,15 @@ mod tests {
     #[test]
     fn skirt_clears_gapped_brim() {
         let contour = square(20.0);
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = 0.42;
-        settings.brim_width_mm = 1.26;
-        settings.brim_object_gap_mm = 0.5;
-        settings.skirt_loops = 1;
-        settings.skirt_distance_mm = 2.0;
-        let brim_paths = brim(&[contour.clone()], &settings);
+        let settings = SliceSettings {
+            line_width_mm: 0.42,
+            brim_width_mm: 1.26,
+            brim_object_gap_mm: 0.5,
+            skirt_loops: 1,
+            skirt_distance_mm: 2.0,
+            ..SliceSettings::default()
+        };
+        let brim_paths = brim(std::slice::from_ref(&contour), &settings);
         let skirt_paths = skirt(&[contour], &settings);
         let brim_outer = brim_paths.iter().map(min_x).fold(f64::INFINITY, f64::min);
         let skirt_inner = min_x(skirt_paths.last().unwrap());
@@ -258,32 +264,38 @@ mod tests {
     #[test]
     fn skirt_height_zero_emits_no_loops() {
         let contour = square(20.0);
-        let mut settings = SliceSettings::default();
-        settings.skirt_loops = 2;
-        settings.skirt_height = 0;
+        let settings = SliceSettings {
+            skirt_loops: 2,
+            skirt_height: 0,
+            ..SliceSettings::default()
+        };
         assert!(skirt(&[contour], &settings).is_empty());
     }
 
     #[test]
     fn draft_shield_limited_height_zero_still_emits() {
         let contour = square(20.0);
-        let mut settings = SliceSettings::default();
-        settings.skirt_loops = 2;
-        settings.skirt_height = 0;
-        settings.draft_shield = elysian_config::DraftShield::Limited;
+        let settings = SliceSettings {
+            skirt_loops: 2,
+            skirt_height: 0,
+            draft_shield: elysian_config::DraftShield::Limited,
+            ..SliceSettings::default()
+        };
         assert_eq!(skirt(&[contour], &settings).len(), 2);
     }
 
     #[test]
     fn draft_shield_ignores_brim_when_placing_skirt() {
         let contour = square(20.0);
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = 0.42;
-        settings.brim_width_mm = 5.0;
-        settings.brim_object_gap_mm = 0.5;
-        settings.skirt_loops = 1;
-        settings.skirt_distance_mm = 2.0;
-        let with_brim = skirt(&[contour.clone()], &settings);
+        let mut settings = SliceSettings {
+            line_width_mm: 0.42,
+            brim_width_mm: 5.0,
+            brim_object_gap_mm: 0.5,
+            skirt_loops: 1,
+            skirt_distance_mm: 2.0,
+            ..SliceSettings::default()
+        };
+        let with_brim = skirt(std::slice::from_ref(&contour), &settings);
         settings.draft_shield = elysian_config::DraftShield::Enabled;
         let shielded = skirt(&[contour], &settings);
         let brim_clearance = min_x(with_brim.last().unwrap());
@@ -310,22 +322,24 @@ mod tests {
     }
 
     fn shield_brim_settings() -> (Polygon, SliceSettings) {
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = 0.5;
-        settings.initial_layer_line_width_mm = 0.0;
-        settings.brim_width_mm = 5.0;
-        settings.brim_object_gap_mm = 0.0;
-        settings.skirt_loops = 1;
-        settings.skirt_height = 1;
-        settings.skirt_distance_mm = 2.0;
-        settings.draft_shield = elysian_config::DraftShield::Enabled;
+        let settings = SliceSettings {
+            line_width_mm: 0.5,
+            initial_layer_line_width_mm: 0.0,
+            brim_width_mm: 5.0,
+            brim_object_gap_mm: 0.0,
+            skirt_loops: 1,
+            skirt_height: 1,
+            skirt_distance_mm: 2.0,
+            draft_shield: elysian_config::DraftShield::Enabled,
+            ..SliceSettings::default()
+        };
         (square(20.0), settings)
     }
 
     #[test]
     fn draft_shield_drops_brim_rings_that_overlap_skirt() {
         let (contour, settings) = shield_brim_settings();
-        let raw = brim(&[contour.clone()], &settings);
+        let raw = brim(std::slice::from_ref(&contour), &settings);
         let skirt_paths = skirt(&[contour], &settings);
         let trimmed = trim_brim_for_draft_shield(raw.clone(), &skirt_paths, &settings);
         let annulus = skirt_annulus(&skirt_paths, skirt_spacing_mm(&settings));
@@ -349,7 +363,7 @@ mod tests {
     fn draft_shield_keeps_brim_when_skirt_clears_it() {
         let (contour, mut settings) = shield_brim_settings();
         settings.brim_width_mm = 1.0;
-        let raw = brim(&[contour.clone()], &settings);
+        let raw = brim(std::slice::from_ref(&contour), &settings);
         let skirt_paths = skirt(&[contour], &settings);
         let trimmed = trim_brim_for_draft_shield(raw.clone(), &skirt_paths, &settings);
         assert_eq!(trimmed.len(), raw.len());
@@ -360,7 +374,7 @@ mod tests {
     fn no_draft_shield_leaves_brim_intact() {
         let (contour, mut settings) = shield_brim_settings();
         settings.draft_shield = elysian_config::DraftShield::Disabled;
-        let raw = brim(&[contour.clone()], &settings);
+        let raw = brim(std::slice::from_ref(&contour), &settings);
         let skirt_paths = skirt(&[contour], &settings);
         let trimmed = trim_brim_for_draft_shield(raw.clone(), &skirt_paths, &settings);
         assert_eq!(trimmed.len(), raw.len());

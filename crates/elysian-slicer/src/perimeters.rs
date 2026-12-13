@@ -643,10 +643,12 @@ mod tests {
     #[test]
     fn infill_wall_overlap_grows_fill_region() {
         let contours = vec![rect(20.0, 20.0)];
-        let mut off = SliceSettings::default();
-        off.wall_loops = 2;
-        off.gap_infill_speed_mm_s = 0.0;
-        off.infill_wall_overlap = 0.0;
+        let off = SliceSettings {
+            wall_loops: 2,
+            gap_infill_speed_mm_s: 0.0,
+            infill_wall_overlap: 0.0,
+            ..SliceSettings::default()
+        };
         let mut on = off.clone();
         on.infill_wall_overlap = 0.15;
         let a = generate(&contours, &off, None, None, 1, None);
@@ -669,11 +671,13 @@ mod tests {
     #[test]
     fn infill_wall_overlap_does_not_refill_gaps() {
         let contours = vec![rect(0.7, 20.0)];
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = 0.42;
-        settings.wall_loops = 2;
-        settings.gap_infill_speed_mm_s = 45.0;
-        settings.infill_wall_overlap = 0.15;
+        let settings = SliceSettings {
+            line_width_mm: 0.42,
+            wall_loops: 2,
+            gap_infill_speed_mm_s: 45.0,
+            infill_wall_overlap: 0.15,
+            ..SliceSettings::default()
+        };
         let peri = generate(&contours, &settings, None, None, 1, None);
         assert!(!peri.gap_infill.is_empty());
         assert!(
@@ -685,9 +689,11 @@ mod tests {
     #[test]
     fn arachne_matches_classic_on_thick_square() {
         let contours = vec![rect(20.0, 20.0)];
-        let mut classic = SliceSettings::default();
-        classic.wall_loops = 2;
-        classic.wall_generator = WallGenerator::Classic;
+        let classic = SliceSettings {
+            wall_loops: 2,
+            wall_generator: WallGenerator::Classic,
+            ..SliceSettings::default()
+        };
         let mut arachne = classic.clone();
         arachne.wall_generator = WallGenerator::Arachne;
         let a = generate(&contours, &classic, None, None, 1, None);
@@ -704,10 +710,12 @@ mod tests {
     fn arachne_keeps_centerline_in_thin_leftover() {
         let w = 0.42;
         let contours = vec![rect(0.7, 20.0)];
-        let mut classic = SliceSettings::default();
-        classic.line_width_mm = w;
-        classic.wall_loops = 2;
-        classic.wall_generator = WallGenerator::Classic;
+        let classic = SliceSettings {
+            line_width_mm: w,
+            wall_loops: 2,
+            wall_generator: WallGenerator::Classic,
+            ..SliceSettings::default()
+        };
         let mut arachne = classic.clone();
         arachne.wall_generator = WallGenerator::Arachne;
         let a = generate(&contours, &classic, None, None, 1, None);
@@ -736,11 +744,13 @@ mod tests {
     fn classic_gap_fill_is_open_centerline() {
         let w = 0.42;
         let contours = vec![rect(0.7, 20.0)];
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = w;
-        settings.wall_loops = 2;
-        settings.wall_generator = WallGenerator::Classic;
-        settings.gap_infill_speed_mm_s = 45.0;
+        let settings = SliceSettings {
+            line_width_mm: w,
+            wall_loops: 2,
+            wall_generator: WallGenerator::Classic,
+            gap_infill_speed_mm_s: 45.0,
+            ..SliceSettings::default()
+        };
         let peri = generate(&contours, &settings, None, None, 1, None);
         assert!(!peri.gap_infill.is_empty());
         let path = &peri.gap_infill[0];
@@ -758,11 +768,13 @@ mod tests {
     #[test]
     fn filter_out_gap_fill_drops_short_paths() {
         let contours = vec![rect(0.7, 20.0)];
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = 0.42;
-        settings.wall_loops = 2;
-        settings.gap_infill_speed_mm_s = 45.0;
-        settings.filter_out_gap_fill_mm = 100.0;
+        let settings = SliceSettings {
+            line_width_mm: 0.42,
+            wall_loops: 2,
+            gap_infill_speed_mm_s: 45.0,
+            filter_out_gap_fill_mm: 100.0,
+            ..SliceSettings::default()
+        };
         let peri = generate(&contours, &settings, None, None, 1, None);
         assert!(
             peri.gap_infill.is_empty(),
@@ -773,12 +785,14 @@ mod tests {
     #[test]
     fn arachne_skips_features_thinner_than_min_feature() {
         let contours = vec![rect(0.08, 10.0)];
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = 0.42;
-        settings.wall_loops = 2;
-        settings.min_feature_size = 0.25;
-        settings.nozzle_diameter_mm = 0.4;
-        settings.wall_generator = WallGenerator::Arachne;
+        let settings = SliceSettings {
+            line_width_mm: 0.42,
+            wall_loops: 2,
+            min_feature_size: 0.25,
+            nozzle_diameter_mm: 0.4,
+            wall_generator: WallGenerator::Arachne,
+            ..SliceSettings::default()
+        };
         let peri = generate(&contours, &settings, None, None, 1, None);
         assert!(peri.outer.is_empty());
         assert!(peri.inner.is_empty());
@@ -787,11 +801,13 @@ mod tests {
     #[test]
     fn inner_wall_follows_inner_wall_line_width() {
         let contours = vec![rect(20.0, 20.0)];
-        let mut settings = SliceSettings::default();
-        settings.wall_loops = 2;
-        settings.gap_infill_speed_mm_s = 0.0;
-        settings.outer_wall_line_width_mm = 0.42;
-        settings.inner_wall_line_width_mm = 0.42;
+        let mut settings = SliceSettings {
+            wall_loops: 2,
+            gap_infill_speed_mm_s: 0.0,
+            outer_wall_line_width_mm: 0.42,
+            inner_wall_line_width_mm: 0.42,
+            ..SliceSettings::default()
+        };
         let same = generate(&contours, &settings, None, None, 1, None);
         settings.inner_wall_line_width_mm = 0.60;
         let wide = generate(&contours, &settings, None, None, 1, None);
@@ -819,9 +835,11 @@ mod tests {
     #[test]
     fn alternate_extra_wall_adds_an_inner_on_odd_layers() {
         let contours = vec![rect(20.0, 20.0)];
-        let mut settings = SliceSettings::default();
-        settings.wall_loops = 2;
-        settings.gap_infill_speed_mm_s = 0.0;
+        let mut settings = SliceSettings {
+            wall_loops: 2,
+            gap_infill_speed_mm_s: 0.0,
+            ..SliceSettings::default()
+        };
         let even = generate(&contours, &settings, None, None, 0, None);
         settings.alternate_extra_wall = true;
         let odd = generate(&contours, &settings, None, None, 1, None);
