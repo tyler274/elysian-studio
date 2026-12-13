@@ -5,27 +5,38 @@ no-default-features = false
 [advisories]
 unmaintained = "workspace"
 yanked = "deny"
+# Advisory status (tracked for follow-up Cargo.toml / Cargo.lock upgrade PR;
+# keep `ignore = []` so advisories stay visible until upgraded or explicitly accepted):
+#
+# 1. Patch/minor upgrades in follow-up dependency PR (15 vulnerabilities/unsound + 3 yanked):
+#    - rustls 0.23.43 -> >=0.23.46 (RUSTSEC-2026-0285, -0346, -0348, -0349)
+#    - rustls-webpki 0.102.8 & 0.103.15 -> >=0.103.16 (RUSTSEC-2026-0049, -0098, -0099, -0104, -0382 x2)
+#    - serde_json 1.0.151 -> >=1.0.157 (RUSTSEC-2026-0649, -0650, -0659)
+#    - tokio 1.53.1 -> >=1.53.3 (RUSTSEC-2026-0386, unsound AsyncFd::new)
+#    - url 2.5.8 -> >=2.5.9 (RUSTSEC-2026-0592)
+#    - yanked lockfile entries: async-executor 1.14.0, clipboard-win 5.4.1, pin-project-lite 0.2.17
+#
+# 2. Major API-migration upgrades in follow-up dependency PR (8 vulnerabilities):
+#    - quick-xml 0.37.5 -> >=0.41.0 (RUSTSEC-2026-0194, -0195)
+#    - zip 2.4.2 -> >=9.0.5 (RUSTSEC-2026-0367, -0368, -0369, -0429, -0545, -0548)
+#
+# 3. Upstream major release / mitigation decision (1 vulnerability):
+#    - rsa 0.9.10 -> >=0.10.0 (RUSTSEC-2023-0071, Marvin Attack PKCS#1 v1.5 timing sidechannel;
+#      upgrade to rsa 0.10 when stable, or add a documented ignore after confirming no
+#      PKCS#1 v1.5 decryption oracle exposure).
 ignore = []
 
 [licenses]
 allow = [
-    "AGPL-3.0",
-    "AGPL-3.0-only",
     "AGPL-3.0-or-later",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
-    "CC0-1.0",
     "ISC",
     "MIT",
-    "MPL-2.0",
-    "NCSA",
-    "OFL-1.1",
-    "OpenSSL",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Zlib",
 ]
 confidence-threshold = 0.8
