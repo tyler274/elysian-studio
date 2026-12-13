@@ -23,11 +23,7 @@ pub(super) fn load_inherited(
         .get("type")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| {
-            dir.file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-        });
+        .or_else(|| dir.file_name().and_then(|s| s.to_str()).map(str::to_string));
     let includes = take_includes(&mut own);
     let mut out = if let Some(parent) = own.remove("inherits").and_then(|v| match v {
         Value::String(s) => Some(s),

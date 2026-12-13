@@ -58,8 +58,12 @@ impl Aabb3 {
     }
 
     pub fn intersects_sphere(self, center: Vec3, radius: f32) -> bool {
-        let q = center.clamp(self.min, self.max);
-        q.distance_squared(center) <= radius * radius
+        self.squared_distance_to_point(center) <= radius * radius
+    }
+
+    pub fn squared_distance_to_point(self, point: Vec3) -> f32 {
+        let q = point.clamp(self.min, self.max);
+        q.distance_squared(point)
     }
 
     /// Slab test. `inv_dir` is `1 / ray_dir` per axis (inf if parallel).

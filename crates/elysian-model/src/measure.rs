@@ -112,5 +112,9 @@ fn ray_triangle_t(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<
         return None;
     }
     let t = e2.dot(q) * inv;
-    if t > 1e-5 { Some(t) } else { None }
+    if t > 1e-5 {
+        Some(t)
+    } else {
+        None
+    }
 }

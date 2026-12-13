@@ -17,6 +17,13 @@ struct Node {
     leaf: bool,
 }
 
+/// Ray-triangle intersection hit reported by [`Bvh`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayHit {
+    pub tri: usize,
+    pub t: f32,
+}
+
 /// Bounding-volume hierarchy over triangle indices of a [`TriangleMesh`].
 #[derive(Debug, Clone)]
 pub struct Bvh {
@@ -25,6 +32,10 @@ pub struct Bvh {
 }
 
 impl Bvh {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
     pub fn build(mesh: &TriangleMesh) -> Self {
         let n = mesh.indices.len();
         let mut prims: Vec<u32> = (0..n as u32).collect();
@@ -49,35 +60,26 @@ impl Bvh {
 
     /// Closest triangle along a ray, or `None`.
     pub fn pick_triangle(&self, mesh: &TriangleMesh, origin: Vec3, dir: Vec3) -> Option<usize> {
+        self.intersect_ray_first_hit(mesh, origin, dir)
+            .map(|h| h.tri)
+    }
+
+    /// First (closest) ray intersection hit along `origin + t * normalize(dir)`.
+    pub fn intersect_ray_first_hit(
+        &self,
+        mesh: &TriangleMesh,
+        origin: Vec3,
+        dir: Vec3,
+    ) -> Option<RayHit> {
         let dir = dir.normalize_or_zero();
         if dir.length_squared() < 1e-12 || self.nodes.is_empty() {
             return None;
         }
-        let inv = Vec3::new(
-            if dir.x.abs() > 1e-12 {
-                1.0 / dir.x
-            } else {
-                f32::INFINITY
-            },
-            if dir.y.abs() > 1e-12 {
-                1.0 / dir.y
-            } else {
-                f32::INFINITY
-            },
-            if dir.z.abs() > 1e-12 {
-                1.0 / dir.z
-            } else {
-                f32::INFINITY
-            },
-        );
-        let mut stack = [0u32; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-        let mut best = f32::MAX;
-        let mut hit = None;
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp] as usize];
+        let inv = ray_inv_dir(dir);
+        let mut stack = vec![0u32];
+        let mut best: Option<RayHit> = None;
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
             if !node.aabb.intersects_ray(origin, inv) {
                 continue;
             }
@@ -86,19 +88,111 @@ impl Bvh {
                     let tri = self.prims[(node.left + i) as usize] as usize;
                     let [a, b, c] = mesh.triangle(mesh.indices[tri]);
                     if let Some(t) = ray_triangle(origin, dir, a, b, c) {
-                        if t < best {
-                            best = t;
-                            hit = Some(tri);
+                        if best.is_none_or(|b| t < b.t) {
+                            best = Some(RayHit { tri, t });
                         }
                     }
                 }
-            } else if sp + 2 <= stack.len() {
-                stack[sp] = node.left;
-                stack[sp + 1] = node.right;
-                sp += 2;
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
             }
         }
-        hit
+        best
+    }
+
+    /// All ray intersection hits along `origin + t * normalize(dir)`, sorted by ascending `t`.
+    pub fn intersect_ray_all_hits(
+        &self,
+        mesh: &TriangleMesh,
+        origin: Vec3,
+        dir: Vec3,
+    ) -> Vec<RayHit> {
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 1e-12 || self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let inv = ray_inv_dir(dir);
+        let mut stack = vec![0u32];
+        let mut hits = Vec::new();
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if !node.aabb.intersects_ray(origin, inv) {
+                continue;
+            }
+            if node.leaf {
+                for i in 0..node.right {
+                    let tri = self.prims[(node.left + i) as usize] as usize;
+                    let [a, b, c] = mesh.triangle(mesh.indices[tri]);
+                    if let Some(t) = ray_triangle(origin, dir, a, b, c) {
+                        hits.push(RayHit { tri, t });
+                    }
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+        hits.sort_by(|a, b| a.t.total_cmp(&b.t));
+        hits
+    }
+
+    /// Closest point on the mesh surface to `point`.
+    /// Returns `(triangle_index, closest_point, squared_distance)`.
+    pub fn closest_point(&self, mesh: &TriangleMesh, point: Vec3) -> Option<(usize, Vec3, f32)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best_d2 = f32::MAX;
+        let mut best: Option<(usize, Vec3)> = None;
+        let mut stack = vec![(0u32, self.nodes[0].aabb.squared_distance_to_point(point))];
+        while let Some((ni, node_d2)) = stack.pop() {
+            if node_d2 > best_d2 {
+                continue;
+            }
+            let node = &self.nodes[ni as usize];
+            if node.leaf {
+                for i in 0..node.right {
+                    let tri = self.prims[(node.left + i) as usize] as usize;
+                    let [a, b, c] = mesh.triangle(mesh.indices[tri]);
+                    let q = closest_point_on_triangle(point, a, b, c);
+                    let d2 = q.distance_squared(point);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best = Some((tri, q));
+                    }
+                }
+            } else {
+                let dl = self.nodes[node.left as usize]
+                    .aabb
+                    .squared_distance_to_point(point);
+                let dr = self.nodes[node.right as usize]
+                    .aabb
+                    .squared_distance_to_point(point);
+                // Push farther child first so nearer child is popped first.
+                if dl <= dr {
+                    if dr <= best_d2 {
+                        stack.push((node.right, dr));
+                    }
+                    if dl <= best_d2 {
+                        stack.push((node.left, dl));
+                    }
+                } else {
+                    if dl <= best_d2 {
+                        stack.push((node.left, dl));
+                    }
+                    if dr <= best_d2 {
+                        stack.push((node.right, dr));
+                    }
+                }
+            }
+        }
+        best.map(|(tri, q)| (tri, q, best_d2))
+    }
+
+    /// Minimum squared distance from `point` to the mesh surface.
+    pub fn squared_distance(&self, mesh: &TriangleMesh, point: Vec3) -> Option<f32> {
+        self.closest_point(mesh, point).map(|(_, _, d2)| d2)
     }
 
     /// Triangle indices whose centroids lie within `radius` of `point`.
@@ -260,6 +354,75 @@ fn sah_split(
 
 fn centroid(aabb: Aabb3) -> Vec3 {
     (aabb.min + aabb.max) * 0.5
+}
+
+fn ray_inv_dir(dir: Vec3) -> Vec3 {
+    Vec3::new(
+        if dir.x.abs() > 1e-12 {
+            1.0 / dir.x
+        } else {
+            f32::INFINITY
+        },
+        if dir.y.abs() > 1e-12 {
+            1.0 / dir.y
+        } else {
+            f32::INFINITY
+        },
+        if dir.z.abs() > 1e-12 {
+            1.0 / dir.z
+        } else {
+            f32::INFINITY
+        },
+    )
+}
+
+/// Christer Ericson's Voronoi-region closest point on triangle `(a, b, c)` to `p`.
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
 }
 
 #[cfg(test)]

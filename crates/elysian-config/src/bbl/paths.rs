@@ -13,10 +13,22 @@ pub fn bbl_resources_dir() -> Option<PathBuf> {
             return Some(path);
         }
     }
+    if let Ok(dir) = std::env::var("BAMBU_STUDIO_DIR") {
+        let base = PathBuf::from(dir);
+        let res = base.join("resources");
+        if res.is_dir() {
+            return Some(res);
+        }
+        if base.join("profiles/BBL").is_dir() {
+            return Some(base);
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
-        PathBuf::from("/home/luluco/code/BambuStudio/resources"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../BambuStudio/resources"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../BambuStudio/resources"),
+        manifest.join("../../../BambuStudio/resources"),
+        manifest.join("../../BambuStudio/resources"),
+        manifest.join("../BambuStudio/resources"),
+        PathBuf::from("../BambuStudio/resources"),
     ];
     candidates.into_iter().find(|p| p.is_dir())
 }
@@ -52,12 +64,19 @@ pub struct BblProfileEntry {
     pub path: PathBuf,
 }
 
-/// JSON files under `profiles/BBL/{process,filament,machine}`.
+/// JSON files under `profiles/BBL/{process,filament,machine}` (or `~/.config/BambuStudio/system/BBL`).
 pub fn list_bbl_profiles(kind: BblProfileKind) -> Vec<BblProfileEntry> {
-    let Some(root) = bbl_resources_dir() else {
+    let bbl_root = bbl_resources_dir()
+        .map(|r| r.join("profiles/BBL"))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            let sys = studio_system_bbl_dir();
+            sys.is_dir().then_some(sys)
+        });
+    let Some(root) = bbl_root else {
         return Vec::new();
     };
-    let dir = root.join("profiles/BBL").join(kind.dir_name());
+    let dir = root.join(kind.dir_name());
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -389,10 +408,8 @@ fn merge_fallback_entries(target: &mut Vec<BblProfileEntry>, fallback: Vec<BblPr
     if fallback.is_empty() {
         return;
     }
-    let mut by_name: std::collections::BTreeMap<String, PathBuf> = fallback
-        .into_iter()
-        .map(|e| (e.name, e.path))
-        .collect();
+    let mut by_name: std::collections::BTreeMap<String, PathBuf> =
+        fallback.into_iter().map(|e| (e.name, e.path)).collect();
     for e in target.drain(..) {
         by_name.insert(e.name, e.path);
     }
@@ -534,9 +551,14 @@ pub fn read_bambu_studio_bootstrap_from(conf_path: &Path) -> Option<BambuStudioB
             Value::Object(map) => {
                 let mut pairs: Vec<(&String, &str)> = map
                     .iter()
-                    .filter_map(|(k, v)| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| (k, s)))
+                    .filter_map(|(k, v)| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (k, s))
+                    })
                     .collect();
-                pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+                pairs.sort_by_key(|(a, _)| *a);
                 out.recent_projects = pairs.into_iter().map(|(_, p)| PathBuf::from(p)).collect();
             }
             Value::Array(items) => {
@@ -604,15 +626,22 @@ fn xdg_config_home() -> PathBuf {
 }
 
 pub fn bbl_oracle_paths() -> Option<BblOraclePaths> {
-    let bbl = bbl_resources_dir()?.join("profiles/BBL");
-    let paths = BblOraclePaths {
-        process: bbl.join("process/0.20mm Standard @BBL H2C.json"),
-        machine: bbl.join("machine/Bambu Lab H2C 0.4 nozzle.json"),
-        filament: bbl.join("filament/Generic PLA @BBL H2C 0.4 nozzle.json"),
-    };
-    if paths.process.is_file() && paths.machine.is_file() && paths.filament.is_file() {
-        Some(paths)
-    } else {
-        None
+    let roots: Vec<PathBuf> = [
+        bbl_resources_dir().map(|r| r.join("profiles/BBL")),
+        Some(studio_system_bbl_dir()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for bbl in roots {
+        let paths = BblOraclePaths {
+            process: bbl.join("process/0.20mm Standard @BBL H2C.json"),
+            machine: bbl.join("machine/Bambu Lab H2C 0.4 nozzle.json"),
+            filament: bbl.join("filament/Generic PLA @BBL H2C 0.4 nozzle.json"),
+        };
+        if paths.process.is_file() && paths.machine.is_file() && paths.filament.is_file() {
+            return Some(paths);
+        }
     }
+    None
 }

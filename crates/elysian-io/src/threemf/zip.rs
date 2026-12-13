@@ -87,9 +87,7 @@ impl LoadStage {
         match self {
             Self::OpenArchive => 0.04,
             Self::ParseRoot => 0.10,
-            Self::ParseObjects { done, total } => {
-                0.12 + 0.40 * ratio(*done, *total)
-            }
+            Self::ParseObjects { done, total } => 0.12 + 0.40 * ratio(*done, *total),
             Self::Flatten => 0.54,
             Self::Settings => 0.58,
         }
