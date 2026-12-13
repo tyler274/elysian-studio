@@ -168,9 +168,8 @@ pub fn user_print_path() -> &'static str {
 }
 
 pub fn user_tasks_path(dev_id: Option<&str>, status: i32, offset: i32, limit: i32) -> String {
-    let mut path = format!(
-        "/v1/user-service/my/tasks?limit={limit}&offset={offset}&status={status}"
-    );
+    let mut path =
+        format!("/v1/user-service/my/tasks?limit={limit}&offset={offset}&status={status}");
     if let Some(id) = dev_id.map(str::trim).filter(|s| !s.is_empty()) {
         path.push_str("&deviceId=");
         path.push_str(&crate::oauth::percent_encode_query(id));
@@ -228,14 +227,182 @@ pub fn device_region_path() -> &'static str {
     "/v1/user-service/device/region"
 }
 
-pub fn minors_decisions_path(scene_codes: &[&str]) -> String {
-    let mut out = String::from("/v1/user-service/minors/decisions");
+/// Parameters for `POST /v1/user-service/device/region` (`02.08.04`+).
+///
+/// Matching stock `02.08.04.60` / OBN `device_region_test.cpp`, only `ClientType`
+/// is serialized (`device_id`, `country`, and `x_client_country` are intentionally dropped).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceRegionParams {
+    pub device_id: String,
+    pub client_type: String,
+    pub country: String,
+    pub x_client_country: String,
+}
+
+/// Build the `POST /v1/user-service/device/region` JSON body.
+/// Empty `client_type` defaults to `"slicer"`; non-empty values go out raw inside JSON.
+pub fn build_device_region_body(params: &DeviceRegionParams) -> Value {
+    let ct = if params.client_type.is_empty() {
+        "slicer"
+    } else {
+        params.client_type.as_str()
+    };
+    json!({ "ClientType": ct })
+}
+
+fn percent_encode_minors_scene(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Build the `?sceneCodes=...` query string for `GET /v1/user-service/minors/decisions`
+/// (matching OBN `minors_test.cpp`).
+pub fn build_minors_decisions_query(scene_codes: &[&str]) -> String {
+    let mut out = String::new();
     for (idx, code) in scene_codes.iter().enumerate() {
         out.push(if idx == 0 { '?' } else { '&' });
         out.push_str("sceneCodes=");
-        out.push_str(&crate::oauth::percent_encode_query(code));
+        out.push_str(&percent_encode_minors_scene(code));
     }
     out
+}
+
+pub fn minors_decisions_path(scene_codes: &[&str]) -> String {
+    format!(
+        "/v1/user-service/minors/decisions{}",
+        build_minors_decisions_query(scene_codes)
+    )
+}
+
+/// Validate `scene_codes` for `GET /v1/user-service/minors/decisions`:
+/// rejects empty lists and duplicate entries (stock `02.09.01.54` returns `-61` locally).
+pub fn minors_scene_codes_valid(scene_codes: &[&str]) -> bool {
+    if scene_codes.is_empty() {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(scene_codes.len());
+    for &code in scene_codes {
+        if !seen.insert(code) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinorDecision {
+    Allow,
+    Deny,
+    NeedIdv,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinorsDecisionResult {
+    pub scene_code: String,
+    pub family_link_enable: bool,
+    pub family_link_decision: String,
+    pub decision: MinorDecision,
+}
+
+/// Strict parser for `GET /v1/user-service/minors/decisions` matching stock `02.09.01.54` /
+/// OBN `minors_test.cpp`:
+/// - `decisions` must be a JSON array.
+/// - Every entry must carry strictly typed `sceneCode` (string), `familyLinkEnable` (bool),
+///   `familyLinkDecision` (string), and `decision` (`"ALLOW"` | `"DENY"` | `"NEED_IDV"`).
+/// - Returned scenes must match `requested_scenes` 1-to-1 (no duplicates, extras, or missing).
+/// - Results are returned in `requested_scenes` order.
+pub fn parse_minors_decisions(
+    body: &str,
+    requested_scenes: &[&str],
+) -> Result<Vec<MinorsDecisionResult>, CloudApiError> {
+    if !minors_scene_codes_valid(requested_scenes) {
+        return Err(CloudApiError::Message(
+            "minors/decisions (-61): invalid requested scene_codes".into(),
+        ));
+    }
+    let root: Value = serde_json::from_str(body)
+        .map_err(|_| CloudApiError::Message("minors/decisions (-61): invalid JSON".into()))?;
+    let arr = root
+        .get("decisions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CloudApiError::Message("minors/decisions (-61): missing decisions array".into())
+        })?;
+    let mut by_scene = std::collections::HashMap::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| {
+            CloudApiError::Message("minors/decisions (-61): entry is not an object".into())
+        })?;
+        let scene_code = obj
+            .get("sceneCode")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CloudApiError::Message("minors/decisions (-61): invalid sceneCode".into())
+            })?
+            .to_string();
+        let family_link_enable = obj
+            .get("familyLinkEnable")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                CloudApiError::Message("minors/decisions (-61): invalid familyLinkEnable".into())
+            })?;
+        let family_link_decision = obj
+            .get("familyLinkDecision")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CloudApiError::Message("minors/decisions (-61): invalid familyLinkDecision".into())
+            })?
+            .to_string();
+        let decision = match obj.get("decision").and_then(Value::as_str) {
+            Some("ALLOW") => MinorDecision::Allow,
+            Some("DENY") => MinorDecision::Deny,
+            Some("NEED_IDV") => MinorDecision::NeedIdv,
+            _ => {
+                return Err(CloudApiError::Message(
+                    "minors/decisions (-61): invalid decision value".into(),
+                ));
+            }
+        };
+        if by_scene
+            .insert(
+                scene_code.clone(),
+                MinorsDecisionResult {
+                    scene_code,
+                    family_link_enable,
+                    family_link_decision,
+                    decision,
+                },
+            )
+            .is_some()
+        {
+            return Err(CloudApiError::Message(
+                "minors/decisions (-61): duplicate sceneCode in response".into(),
+            ));
+        }
+    }
+    if by_scene.len() != requested_scenes.len() {
+        return Err(CloudApiError::Message(
+            "minors/decisions (-61): response scene set mismatch".into(),
+        ));
+    }
+    let mut ordered = Vec::with_capacity(requested_scenes.len());
+    for &scene in requested_scenes {
+        let res = by_scene.remove(scene).ok_or_else(|| {
+            CloudApiError::Message(format!(
+                "minors/decisions (-61): missing requested scene {scene}"
+            ))
+        })?;
+        ordered.push(res);
+    }
+    Ok(ordered)
 }
 
 pub fn child_registration_key_path() -> &'static str {
@@ -257,7 +424,10 @@ pub struct SubtaskCoverInfo {
 /// Mirrors `DeviceManager.cpp:3985-4003`: extracts `plate_idx` from the JSON-encoded `content`
 /// string (`content.info.plate_idx`) when `hint_plate_idx` is absent, then selects the matching
 /// entry in `context.plates[]` (falling back to the first plate with a `thumbnail.url`).
-pub fn parse_subtask_cover_info(v: &Value, hint_plate_idx: Option<u32>) -> Option<SubtaskCoverInfo> {
+pub fn parse_subtask_cover_info(
+    v: &Value,
+    hint_plate_idx: Option<u32>,
+) -> Option<SubtaskCoverInfo> {
     let root = v.get("data").unwrap_or(v);
     let content_plate_idx = root.get("content").and_then(|c| {
         let parsed_owned;
@@ -276,9 +446,7 @@ pub fn parse_subtask_cover_info(v: &Value, hint_plate_idx: Option<u32>) -> Optio
             .filter(|&n| n > 0)
     });
     let plate_idx = content_plate_idx.or_else(|| hint_plate_idx.filter(|&n| n > 0));
-    let plates = root
-        .pointer("/context/plates")
-        .and_then(Value::as_array)?;
+    let plates = root.pointer("/context/plates").and_then(Value::as_array)?;
     let chosen = plate_idx
         .and_then(|idx| {
             plates.iter().find(|p| {
@@ -316,7 +484,10 @@ pub fn parse_subtask_cover_info(v: &Value, hint_plate_idx: Option<u32>) -> Optio
     let prediction_s = chosen.get("prediction").and_then(Value::as_u64);
     let weight_g = chosen
         .get("weight")
-        .and_then(|w| w.as_f64().or_else(|| w.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|w| {
+            w.as_f64()
+                .or_else(|| w.as_str().and_then(|s| s.parse().ok()))
+        })
         .map(|f| f as f32);
     Some(SubtaskCoverInfo {
         plate_index: resolved_idx,
@@ -863,12 +1034,10 @@ impl CloudApi {
     pub fn from_config_dir_auto_refresh(dir: &std::path::Path) -> Result<Self, CloudApiError> {
         let _ = crate::studio_import::auto_import_if_needed(dir);
         let mut api = Self::from_config_dir(dir)?;
-        let needs_proactive_refresh = api.access_token.is_empty()
-            || jwt_is_expired(&api.access_token, 60);
-        if needs_proactive_refresh && !api.refresh_token.is_empty() {
-            if api.refresh().is_ok() {
-                persist_refreshed_tokens(dir, &api);
-            }
+        let needs_proactive_refresh =
+            api.access_token.is_empty() || jwt_is_expired(&api.access_token, 60);
+        if needs_proactive_refresh && !api.refresh_token.is_empty() && api.refresh().is_ok() {
+            persist_refreshed_tokens(dir, &api);
         }
         Ok(api)
     }
@@ -1317,8 +1486,7 @@ impl CloudApi {
         spool_id: i64,
         target_spool_id: i64,
     ) -> Result<Value, CloudApiError> {
-        let body =
-            crate::spools::soft_match_pending_action_body(action, spool_id, target_spool_id);
+        let body = crate::spools::soft_match_pending_action_body(action, spool_id, target_spool_id);
         self.send_json(
             "POST",
             crate::spools::filament_v2_soft_match_pending_path(),
@@ -1372,6 +1540,21 @@ impl CloudApi {
 
     pub fn sync_ams_weights(&self, body: &Value) -> Result<Value, CloudApiError> {
         self.send_json("POST", crate::filament_v2_ams_sync_path(), Some(body))
+    }
+
+    /// Typed `POST /v1/design-user-service/my/filament/v2/ams/sync` (`02.08.01`+).
+    /// Rejects empty `dev_id` or `items` locally (`-32`) without issuing an HTTP request.
+    pub fn sync_ams_filaments(
+        &self,
+        params: &crate::spools::AmsSyncParams,
+    ) -> Result<Value, CloudApiError> {
+        if !crate::spools::ams_sync_valid(params) {
+            return Err(CloudApiError::Message(
+                "ams/sync (-32): devId and items must be non-empty".into(),
+            ));
+        }
+        let body = crate::spools::ams_sync_body(params);
+        self.send_json("POST", crate::filament_v2_ams_sync_path(), Some(&body))
     }
 
     pub fn login(
@@ -1480,27 +1663,63 @@ impl CloudApi {
 
     /// `POST /v1/user-service/device/region` (`bambu_network_post_device_region`, `02.08.04`+).
     pub fn post_device_region(&self, client_type: &str) -> Result<Value, CloudApiError> {
-        let ct = if client_type.trim().is_empty() {
-            "slicer"
-        } else {
-            client_type.trim()
+        let params = DeviceRegionParams {
+            client_type: client_type.to_string(),
+            ..DeviceRegionParams::default()
         };
-        let body = json!({ "ClientType": ct });
+        self.post_device_region_params(&params)
+    }
+
+    /// `POST /v1/user-service/device/region` with full [`DeviceRegionParams`] (dropping
+    /// `device_id`, `country`, and `x_client_country` to match stock `02.08.04.60`).
+    pub fn post_device_region_params(
+        &self,
+        params: &DeviceRegionParams,
+    ) -> Result<Value, CloudApiError> {
+        let body = build_device_region_body(params);
         self.send_json("POST", device_region_path(), Some(&body))
     }
 
     /// `GET /v1/user-service/minors/decisions?sceneCodes=...` (`bambu_network_get_minors_decisions`, `02.09.01`+).
+    /// Rejects logged-out callers and empty/duplicate `scene_codes` locally (`-61`, no HTTP request),
+    /// and omits `Content-Type` on the `GET` request.
     pub fn get_minors_decisions(&self, scene_codes: &[&str]) -> Result<Value, CloudApiError> {
-        if scene_codes.is_empty() {
+        if self.access_token.is_empty() {
             return Err(CloudApiError::Message(
-                "minors/decisions requires at least one scene code".into(),
+                "minors/decisions (-61): requires signed-in bearer token".into(),
             ));
         }
-        self.send_json("GET", &minors_decisions_path(scene_codes), None)
+        if !minors_scene_codes_valid(scene_codes) {
+            return Err(CloudApiError::Message(
+                "minors/decisions (-61): scene_codes must be non-empty and unique".into(),
+            ));
+        }
+        self.send_json_typed(
+            "GET",
+            &minors_decisions_path(scene_codes),
+            None,
+            false,
+            None,
+        )
+    }
+
+    /// Typed strict-validated `GET /v1/user-service/minors/decisions` returning results in request order.
+    pub fn get_minors_decisions_parsed(
+        &self,
+        scene_codes: &[&str],
+    ) -> Result<Vec<MinorsDecisionResult>, CloudApiError> {
+        let raw = self.get_minors_decisions(scene_codes)?;
+        parse_minors_decisions(&raw.to_string(), scene_codes)
     }
 
     /// `POST /v1/user-service/my/familyhub/child-registration/key` (`bambu_network_get_child_registration_key`, `02.09.01`+).
+    /// Rejects logged-out callers locally (`-62`, no HTTP request).
     pub fn get_child_registration_key(&self) -> Result<Value, CloudApiError> {
+        if self.access_token.is_empty() {
+            return Err(CloudApiError::Message(
+                "child-registration/key (-62): requires signed-in bearer token".into(),
+            ));
+        }
         let body = json!({});
         self.send_json("POST", child_registration_key_path(), Some(&body))
     }
@@ -1597,8 +1816,7 @@ pub(crate) fn jwt_is_expired(token: &str, leeway_secs: u64) -> bool {
 
 fn base64_url_decode(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
     use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(input.trim_end_matches('='))
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(input.trim_end_matches('='))
 }
 
 fn persist_refreshed_tokens(dir: &std::path::Path, api: &CloudApi) {
@@ -2520,7 +2738,10 @@ mod tests {
 
     #[test]
     fn parses_user_print_dev_online_and_new_cloud_endpoints() {
-        assert_eq!(user_print_path(), "/v1/iot-service/api/user/print?force=true");
+        assert_eq!(
+            user_print_path(),
+            "/v1/iot-service/api/user/print?force=true"
+        );
         assert_eq!(
             user_tasks_path(Some("31B1"), 0, 0, 20),
             "/v1/user-service/my/tasks?limit=20&offset=0&status=0&deviceId=31B1"
@@ -2596,8 +2817,14 @@ mod tests {
             }]
         });
         let filtered = filter_device_version_beta(&ver_resp);
-        assert_eq!(filtered["devices"][0]["firmware"].as_array().unwrap().len(), 1);
-        assert_eq!(filtered["devices"][0]["firmware"][0]["version"], "01.02.00.00");
+        assert_eq!(
+            filtered["devices"][0]["firmware"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            filtered["devices"][0]["firmware"][0]["version"],
+            "01.02.00.00"
+        );
         assert_eq!(
             filtered["devices"][0]["ams"][0]["firmware"]
                 .as_array()
@@ -2609,7 +2836,10 @@ mod tests {
 
     #[test]
     fn rea_cloud_rest_paths_and_subtask_cover_parser() {
-        assert_eq!(mw_user_preference_path(), "/v1/design-user-service/my/preference");
+        assert_eq!(
+            mw_user_preference_path(),
+            "/v1/design-user-service/my/preference"
+        );
         assert_eq!(
             mw_user_recommend_path(7, 20),
             "/v1/design-service/my/design/recommend?seed=7&limit=20"
@@ -2622,7 +2852,10 @@ mod tests {
             model_mall_rating_put_path(99),
             "/v1/comment-service/rating/99"
         );
-        assert_eq!(oss_config_path(1), "/v1/user-service/my/ossconfig?useType=1");
+        assert_eq!(
+            oss_config_path(1),
+            "/v1/user-service/my/ossconfig?useType=1"
+        );
         assert_eq!(s3_config_path(1), "/v1/user-service/my/s3config?useType=1");
         assert_eq!(
             user_project_detail_path("123", "456"),

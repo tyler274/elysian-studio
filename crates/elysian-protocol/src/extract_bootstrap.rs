@@ -249,12 +249,11 @@ fn keys_near_glof(data: &[u8], keys: &mut Vec<Vec<u8>>) {
 pub(crate) fn wrap_bytes_to_pem(raw: &[u8]) -> Option<String> {
     let trimmed = raw.trim_ascii();
     if let Ok(text) = std::str::from_utf8(trimmed) {
-        if text.contains("BEGIN PUBLIC") {
-            if RsaPublicKey::from_public_key_pem(text).is_ok()
-                || RsaPublicKey::from_pkcs1_pem(text).is_ok()
-            {
-                return Some(text.trim().to_string() + "\n");
-            }
+        if text.contains("BEGIN PUBLIC")
+            && (RsaPublicKey::from_public_key_pem(text).is_ok()
+                || RsaPublicKey::from_pkcs1_pem(text).is_ok())
+        {
+            return Some(text.trim().to_string() + "\n");
         }
     }
     if let Ok(key) = RsaPublicKey::from_public_key_der(trimmed) {

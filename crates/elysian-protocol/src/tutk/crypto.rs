@@ -179,14 +179,20 @@ pub fn x25519_exchange(server_pub: &[u8; 32]) -> Result<([u8; 32], [u8; 32]), Ca
 }
 
 /// AES-256-CBC encrypt (caller handles TLS padding; `plain.len()` must be a multiple of 16).
-pub fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) -> Result<Vec<u8>, CameraError> {
-    if plain.len() % 16 != 0 {
-        return Err(CameraError::Message("AES-CBC plaintext not block-aligned".into()));
+pub fn aes256_cbc_encrypt(
+    key: &[u8; 32],
+    iv: &[u8; 16],
+    plain: &[u8],
+) -> Result<Vec<u8>, CameraError> {
+    if !plain.len().is_multiple_of(16) {
+        return Err(CameraError::Message(
+            "AES-CBC plaintext not block-aligned".into(),
+        ));
     }
     let cipher = Aes256::new(key.into());
     let mut out = Vec::with_capacity(plain.len());
     let mut prev = *iv;
-    for chunk in plain.chunks_exact(16) {
+    for chunk in plain.as_chunks::<16>().0 {
         let mut block = [0u8; 16];
         for i in 0..16 {
             block[i] = chunk[i] ^ prev[i];
@@ -205,7 +211,7 @@ pub fn aes256_cbc_decrypt(
     iv: &[u8; 16],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, CameraError> {
-    if ciphertext.len() % 16 != 0 {
+    if !ciphertext.len().is_multiple_of(16) {
         return Err(CameraError::Message(
             "AES-CBC ciphertext not block-aligned".into(),
         ));
@@ -213,7 +219,7 @@ pub fn aes256_cbc_decrypt(
     let cipher = Aes256::new(key.into());
     let mut out = Vec::with_capacity(ciphertext.len());
     let mut prev = *iv;
-    for chunk in ciphertext.chunks_exact(16) {
+    for chunk in ciphertext.as_chunks::<16>().0 {
         let mut g = aes_gcm::aes::Block::clone_from_slice(chunk);
         cipher.decrypt_block(&mut g);
         for i in 0..16 {
@@ -247,12 +253,8 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     init[2] = 0x7962_2d32;
     init[3] = 0x6b20_6574;
     for i in 0..8 {
-        init[4 + i] = u32::from_le_bytes([
-            key[i * 4],
-            key[i * 4 + 1],
-            key[i * 4 + 2],
-            key[i * 4 + 3],
-        ]);
+        init[4 + i] =
+            u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
     }
     init[12] = counter;
     init[13] = u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);

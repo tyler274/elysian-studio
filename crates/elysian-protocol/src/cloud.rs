@@ -194,6 +194,111 @@ pub fn save_cloud_session(
     Ok(())
 }
 
+/// JSON-persisted OBN auth session (`auth_persist_test.cpp`), supporting
+/// `firmware_beta_open` (default `false`) and atomic `0600` private file writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuthSession {
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub user_name: String,
+    #[serde(default)]
+    pub nick_name: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub firmware_beta_open: bool,
+}
+
+/// Persistent JSON auth store matching OBN `obn::auth::Store` (`auth_persist_test.cpp`).
+#[derive(Debug, Clone)]
+pub struct AuthStore {
+    path: PathBuf,
+    session: AuthSession,
+}
+
+impl AuthStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            session: AuthSession::default(),
+        }
+    }
+
+    pub fn snapshot(&self) -> AuthSession {
+        self.session.clone()
+    }
+
+    pub fn load(&mut self) -> Result<(), CredentialError> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        if let Ok(parsed) = serde_json::from_str::<AuthSession>(&text) {
+            self.session = parsed;
+        }
+        Ok(())
+    }
+
+    pub fn set(&mut self, session: AuthSession) -> Result<(), CredentialError> {
+        self.session = session;
+        self.persist()
+    }
+
+    pub fn update_firmware_beta(&mut self, open: bool) -> Result<(), CredentialError> {
+        self.session.firmware_beta_open = open;
+        self.persist()
+    }
+
+    pub fn clear(&mut self) -> Result<(), CredentialError> {
+        self.session = AuthSession::default();
+        let _ = std::fs::remove_file(&self.path);
+        Ok(())
+    }
+
+    fn persist(&self) -> Result<(), CredentialError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = PathBuf::from(format!("{}.tmp", self.path.display()));
+        // Remove any stale world-readable `.tmp` before creating a fresh 0600 file.
+        let _ = std::fs::remove_file(&tmp);
+        let json = serde_json::to_vec_pretty(&self.session)
+            .map_err(|e| CredentialError::Message(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, &json)?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CloudBackend {
     pub session: CloudSession,
@@ -344,9 +449,7 @@ impl CloudBackend {
 
         // Retry once on 84033545 if the printer rebooted and wiped its RAM trust store.
         if needs_sign
-            && report
-                .as_deref()
-                .is_some_and(report_needs_cert_install)
+            && report.as_deref().is_some_and(report_needs_cert_install)
             && self.credentials.can_install_app_cert()
         {
             clear_app_cert_installed("cloud", auth.serial);
@@ -355,9 +458,8 @@ impl CloudBackend {
                 .ok()
                 .flatten();
             let bumped = bump_sequence_id(payload);
-            let wire2 =
-                maybe_sign_ex(&bumped, &self.credentials, fresh_cert.as_deref(), secured)
-                    .map_err(Self::map_err)?;
+            let wire2 = maybe_sign_ex(&bumped, &self.credentials, fresh_cert.as_deref(), secured)
+                .map_err(Self::map_err)?;
             report = lan_mqtt::publish_raw(auth, wire2.as_bytes(), wait)
                 .await
                 .map_err(Self::map_err)?;

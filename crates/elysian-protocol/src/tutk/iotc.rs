@@ -105,8 +105,10 @@ impl IotcConn {
         if cancelled.load(Ordering::Relaxed) {
             return Err(CameraError::Message("TUTK DTLS cancelled".into()));
         }
-        let mut ds = DtlsSession::default();
-        ds.relay_tag = self.relay_tag;
+        let mut ds = DtlsSession {
+            relay_tag: self.relay_tag,
+            ..Default::default()
+        };
         rand::rngs::OsRng.fill_bytes(&mut ds.client_random);
 
         let mut transcript = Vec::new();
@@ -471,7 +473,14 @@ fn send_dtls_packet(
     relay_tag: u32,
 ) -> Result<(), CameraError> {
     let is_relay = dst.port() == RELAY_PORT;
-    let pkt = build_dtls_datagram(is_relay, epoch, session_token, dtls_data, pkt_seq, relay_tag)?;
+    let pkt = build_dtls_datagram(
+        is_relay,
+        epoch,
+        session_token,
+        dtls_data,
+        pkt_seq,
+        relay_tag,
+    )?;
     let n = sock.send_to(&pkt, dst)?;
     if n != pkt.len() {
         return Err(CameraError::Message("short UDP send on TUTK DTLS".into()));
@@ -612,7 +621,11 @@ fn send_p2p_session_ctrl(
 }
 
 /// Build an 88-byte `01 06 21` LAN broadcast search packet (scrambled).
-pub fn build_lan_search_packet(uid_upper: &str, session_token: &[u8; 8], authkey: &str) -> [u8; 88] {
+pub fn build_lan_search_packet(
+    uid_upper: &str,
+    session_token: &[u8; 8],
+    authkey: &str,
+) -> [u8; 88] {
     let mut pkt = [0u8; 88];
     write_rdv_hdr(&mut pkt, 72, 0x01, 0x06, 0x21);
     copy_uid(&mut pkt[16..36], uid_upper);
@@ -791,7 +804,7 @@ pub fn iotc_lan_connect(
         if &resp[16..36] != uid_upper.as_bytes() {
             continue;
         }
-        if &resp[188..196] != &session_token {
+        if &resp[188..196] != session_token.as_slice() {
             continue;
         }
         if let SocketAddr::V4(v4) = src {
@@ -1003,12 +1016,7 @@ fn send_rdv_random(
     let _ = sock.send_to(&pkt, dst);
 }
 
-fn send_punch_to_candidate(
-    sock: &UdpSocket,
-    cand: SocketAddrV4,
-    uid_upper: &str,
-    token: &[u8; 8],
-) {
+fn send_punch_to_candidate(sock: &UdpSocket, cand: SocketAddrV4, uid_upper: &str, token: &[u8; 8]) {
     let mut pkt = [0u8; 52];
     write_rdv_hdr(&mut pkt, 36, 0x01, 0x04, 0x33);
     copy_uid(&mut pkt[16..36], uid_upper);
@@ -1056,6 +1064,7 @@ struct RendezvousOutcome {
     punched: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn offlan_rendezvous(
     sock: &UdpSocket,
     master_reply: &[u8],
@@ -1361,9 +1370,7 @@ fn iotc_relay_connect_inner(
             break;
         }
         let remain = active_deadline.saturating_duration_since(now);
-        let Some((n, src)) =
-            recv_cancellable(&sock, &mut resp, remain, cancel_a, cancel_b)
-        else {
+        let Some((n, src)) = recv_cancellable(&sock, &mut resp, remain, cancel_a, cancel_b) else {
             break;
         };
         if n < 16 {
@@ -1427,8 +1434,10 @@ fn iotc_relay_connect_inner(
     }
 
     let is_relay = peer.port() == RELAY_PORT;
-    let mut dtls = DtlsSession::default();
-    dtls.relay_tag = relay_tag;
+    let dtls = DtlsSession {
+        relay_tag,
+        ..Default::default()
+    };
     Ok(IotcConn {
         sock,
         peer,
@@ -1481,13 +1490,7 @@ pub fn iotc_open_path_with_mode(
     if mode != TutkPathMode::Auto {
         let relay_only = mode == TutkPathMode::RelayOnly;
         return iotc_relay_connect_inner(
-            uid_upper,
-            relay_id,
-            region,
-            authkey,
-            relay_only,
-            cancelled,
-            None,
+            uid_upper, relay_id, region, authkey, relay_only, cancelled, None,
         );
     }
 
@@ -1517,7 +1520,9 @@ pub fn iotc_open_path_with_mode(
             let slice = remain.min(Duration::from_millis(300));
             match iotc_lan_connect(&uid_lan, &ak_lan, slice, lan_hint, &lan_stop_t) {
                 Ok(conn) => break Ok(conn),
-                Err(_) if Instant::now() < deadline && !cancel_t.load(Ordering::Relaxed) => continue,
+                Err(_) if Instant::now() < deadline && !cancel_t.load(Ordering::Relaxed) => {
+                    continue
+                }
                 Err(err) => break Err(err),
             }
         };
@@ -1554,9 +1559,11 @@ pub fn iotc_open_path_with_mode(
         relay_res = Some(r);
     }
 
-    let lan_res = lan_handle
-        .join()
-        .unwrap_or_else(|_| Err(CameraError::Message("TUTK LAN search thread panicked".into())));
+    let lan_res = lan_handle.join().unwrap_or_else(|_| {
+        Err(CameraError::Message(
+            "TUTK LAN search thread panicked".into(),
+        ))
+    });
 
     if let Ok(conn) = lan_res {
         if let Some(Ok(mut unused_relay)) = relay_res {
@@ -1620,9 +1627,15 @@ mod tests {
         // Reflexive at [24]: 203.0.113.5:54321
         reply[24..32].copy_from_slice(&[0x02, 0x00, 0xd4, 0x31, 203, 0, 113, 5]);
         let servers = parse_rdv_servers(&reply);
-        assert_eq!(servers, vec![SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 3478)]);
+        assert_eq!(
+            servers,
+            vec![SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 3478)]
+        );
         let refl = parse_reflexive(&reply).unwrap();
-        assert_eq!(refl, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 54321));
+        assert_eq!(
+            refl,
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 54321)
+        );
 
         let mut cand_pkt = vec![0u8; 68];
         // Candidate 0 at [36]: LAN 192.168.1.165:12345 (family 0x00)
