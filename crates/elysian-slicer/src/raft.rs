@@ -221,8 +221,10 @@ mod tests {
 
     #[test]
     fn one_raft_layer_is_first_print_height() {
-        let mut settings = SliceSettings::default();
-        settings.raft_layers = 1;
+        let settings = SliceSettings {
+            raft_layers: 1,
+            ..SliceSettings::default()
+        };
         let slabs = raft_slabs(&settings);
         assert_eq!(slabs.len(), 1);
         assert!((slabs[0].print_z_mm - 0.2).abs() < 1e-9);
@@ -231,8 +233,10 @@ mod tests {
 
     #[test]
     fn two_raft_layers_split_base_and_contact() {
-        let mut settings = SliceSettings::default();
-        settings.raft_layers = 2;
+        let settings = SliceSettings {
+            raft_layers: 2,
+            ..SliceSettings::default()
+        };
         let slabs = raft_slabs(&settings);
         assert_eq!(slabs.len(), 2);
         assert_eq!(slabs[0].kind, RaftKind::Base);

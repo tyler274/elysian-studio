@@ -370,3 +370,58 @@ fn segments_intersect(p1: Point, p2: Point, q1: Point, q2: Point) -> bool {
     let d4 = cross(q1, q2, p2);
     ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(size: f64) -> Polygon {
+        vec![
+            Point::from_mm(0.0, 0.0),
+            Point::from_mm(size, 0.0),
+            Point::from_mm(size, size),
+            Point::from_mm(0.0, size),
+        ]
+    }
+
+    #[test]
+    fn zero_density_or_empty_layers_produce_no_paths() {
+        let mut settings = SliceSettings::default();
+        assert!(generate_layers(&[], &settings).is_empty());
+        settings.infill_density = 0.0;
+        let out = generate_layers(&vec![vec![square(20.0)]; 4], &settings);
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn lightning_grows_top_down_and_propagates_to_lower_layers() {
+        let settings = SliceSettings {
+            infill_density: 0.20,
+            layer_height_mm: 0.2,
+            ..SliceSettings::default()
+        };
+        let layers = vec![vec![square(24.0)]; 6];
+        let out = generate_layers(&layers, &settings);
+        assert_eq!(out.len(), 6);
+        assert!(
+            !out[5].is_empty(),
+            "top sparse layer should grow lightning branches under roof"
+        );
+        assert!(
+            !out[0].is_empty(),
+            "branches should propagate downward to base layer"
+        );
+        for (i, paths) in out.iter().enumerate() {
+            for path in paths {
+                for p in path {
+                    let (x, y) = p.to_mm();
+                    assert!(
+                        (-0.05..=24.05).contains(&x) && (-0.05..=24.05).contains(&y),
+                        "layer {i} point ({x}, {y}) escaped 24x24 sparse region"
+                    );
+                }
+            }
+        }
+    }
+}

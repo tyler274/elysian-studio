@@ -569,10 +569,7 @@ fn scanlines(
 
 type StripSeg = (i64, i64, i64);
 
-fn decompose_monotonic_strips(
-    rows: &[(i64, Vec<(i64, i64)>)],
-    spacing: i64,
-) -> Vec<Vec<StripSeg>> {
+fn decompose_monotonic_strips(rows: &[(i64, Vec<(i64, i64)>)], spacing: i64) -> Vec<Vec<StripSeg>> {
     let mut active: Vec<Vec<StripSeg>> = Vec::new();
     let mut finished: Vec<Vec<StripSeg>> = Vec::new();
     for (v, segs) in rows {
@@ -1138,10 +1135,12 @@ mod tests {
             Point::from_mm(8.0, 20.0),
             Point::from_mm(0.0, 20.0),
         ]];
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.infill_density = 0.4;
-        settings.infill_direction_deg = 45.0;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            infill_density: 0.4,
+            infill_direction_deg: 45.0,
+            ..SliceSettings::default()
+        };
         let axis = Point::from_mm(10.0, 0.0).x;
         let off = generate(&region, &settings, 1, 1.0);
         let on = with_symmetric_y(&region, Some(axis), |r| generate(r, &settings, 1, 1.0));
@@ -1158,10 +1157,12 @@ mod tests {
     #[test]
     fn gyroid_default_45_matches_unrotated() {
         let region = square_mm(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Gyroid;
-        settings.infill_density = 0.15;
-        settings.infill_direction_deg = 45.0;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Gyroid,
+            infill_density: 0.15,
+            infill_direction_deg: 45.0,
+            ..SliceSettings::default()
+        };
         let via_generate = generate(&region, &settings, 0, 1.0);
         let direct = gyroid::fill(
             &region,
@@ -1179,10 +1180,12 @@ mod tests {
     #[test]
     fn gyroid_follows_infill_direction() {
         let region = square_mm(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Gyroid;
-        settings.infill_density = 0.15;
-        settings.infill_direction_deg = 45.0;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Gyroid,
+            infill_density: 0.15,
+            infill_direction_deg: 45.0,
+            ..SliceSettings::default()
+        };
         let at_45 = generate(&region, &settings, 0, 1.0);
         settings.infill_direction_deg = 0.0;
         let at_0 = generate(&region, &settings, 0, 1.0);
@@ -1215,10 +1218,12 @@ mod tests {
     #[test]
     fn fill_multiline_bundles_rectilinear_without_tripling_plastic() {
         let region = square_mm(40.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.infill_density = 0.15;
-        settings.fill_multiline = 1;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            infill_density: 0.15,
+            fill_multiline: 1,
+            ..SliceSettings::default()
+        };
         let one = generate(&region, &settings, 1, 1.0);
         settings.fill_multiline = 3;
         let three = generate(&region, &settings, 1, 1.0);
@@ -1271,8 +1276,10 @@ mod tests {
     #[test]
     fn remaining_infill_patterns_cover_a_square() {
         let region = square_mm(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_density = 0.2;
+        let mut settings = SliceSettings {
+            infill_density: 0.2,
+            ..SliceSettings::default()
+        };
         for pattern in [
             InfillPattern::Lattice2D,
             InfillPattern::LockedZag,

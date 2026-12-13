@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod clip;
-mod filament_group;
+pub mod elephant_foot;
+pub mod filament_group;
 mod fuzzy;
 mod gap_fill;
 mod infill;
@@ -35,7 +36,7 @@ mod steps;
 mod support;
 mod wipe_tower;
 
-use elysian_config::{FuzzySkinType, SeamPosition, SliceSettings};
+use elysian_config::{FlowRole, FuzzySkinType, SeamPosition, SliceSettings};
 use elysian_geom::{
     difference_polygons, intersect_polygons, offset_polygons, union_polygons, Point, Polygon,
     Polyline, TriangleMesh,
@@ -48,13 +49,22 @@ pub use clip::{
     classify_floating, classify_overhang, classify_polyline, clip_polylines, point_in_polygons,
     ClassifiedPath,
 };
+pub use elephant_foot::{
+    compensate_polygons as elephant_foot_compensate_polygons, elephant_foot_compensation, ExPolygon,
+};
 pub use filament_group::{apply_filament_group, compute_filament_map, GroupSlot, GroupTray};
+pub use infill::rectilinear as fill_rectilinear;
 pub use slice_plane::{loops_from_segments, point_from_xy_mm, slice_at_z};
 pub use slicing::{
     generate_object_layers, generate_object_layers_with_profile, layer_plan,
     layer_plan_with_profile, layer_z_values, LayerHeightKnot, LayerHeightProfile, LayerSpec,
 };
 pub use steps::{PrintObjectStep, PrintStep};
+pub use support::compute_support_layers_z;
+pub use wipe_tower::{
+    support_material_on_wipe_tower, support_material_on_wipe_tower_for_slice,
+    SupportWipeTowerObject,
+};
 
 /// High-level pipeline stage reported during background slicing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,10 +158,13 @@ fn extrusion_piles_conflict(a: &SliceResult, b: &SliceResult) -> bool {
             let Some((bmin, bmax)) = layer_extrusion_aabb(lb) else {
                 continue;
             };
-            if amin.x <= bmax.x && bmin.x <= amax.x && amin.y <= bmax.y && bmin.y <= amax.y {
-                if conflict_layer_segments(la, lb).0 {
-                    return true;
-                }
+            if amin.x <= bmax.x
+                && bmin.x <= amax.x
+                && amin.y <= bmax.y
+                && bmin.y <= amax.y
+                && conflict_layer_segments(la, lb).0
+            {
+                return true;
             }
         }
     }
@@ -612,7 +625,7 @@ pub fn slice_with_progress(
             }
             let contours = union_polygons(&slice_at_z(mesh, spec.slice_z_mm as f32));
             let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if finished % step == 0 || finished == total {
+            if finished.is_multiple_of(step) || finished == total {
                 let frac = 0.02 + 0.23 * (finished as f32 / total.max(1) as f32);
                 progress(SliceProgress {
                     stage: SliceStage::Contours,
@@ -752,7 +765,11 @@ pub fn encode_bambu_paint_color(filament_1based: i32) -> String {
             nibs.push(rem as u8);
             nibs.into_iter()
                 .rev()
-                .map(|d| char::from_digit(u32::from(d), 16).unwrap().to_ascii_uppercase())
+                .map(|d| {
+                    char::from_digit(u32::from(d), 16)
+                        .unwrap()
+                        .to_ascii_uppercase()
+                })
                 .collect()
         }
     }
@@ -1008,7 +1025,11 @@ where
         Vec::new()
     };
     let split_parts = unique_parts.len() > 1;
-    let part_cfgs = if split_parts { unique_parts } else { Vec::new() };
+    let part_cfgs = if split_parts {
+        unique_parts
+    } else {
+        Vec::new()
+    };
     let filament_override_differs = settings.wall_filament != parent_settings.wall_filament
         || settings.sparse_infill_filament != parent_settings.sparse_infill_filament
         || settings.solid_infill_filament != parent_settings.solid_infill_filament;
@@ -1104,7 +1125,7 @@ where
                 region_settings.clear();
             }
             let finished = done_contours.fetch_add(1, Ordering::Relaxed) + 1;
-            if finished % step_contours == 0 || finished == n_layers {
+            if finished.is_multiple_of(step_contours) || finished == n_layers {
                 let frac = 0.05 + 0.20 * (finished as f32 / n_layers.max(1) as f32);
                 on_progress(SliceProgress {
                     stage: SliceStage::Contours,
@@ -1152,14 +1173,8 @@ where
             })
         })
         .collect();
-    let mut res = slice_prepared_cancellable(
-        layers?,
-        settings,
-        Some(&merged),
-        None,
-        cancel,
-        &on_progress,
-    )?;
+    let mut res =
+        slice_prepared_cancellable(layers?, settings, Some(&merged), None, cancel, &on_progress)?;
     if filament_override_differs {
         attach_single_region_filament(&mut res, settings);
     }
@@ -1373,12 +1388,7 @@ fn expand_bambu_paint_triangle(
                 }
             }
             _ => {
-                let children = [
-                    [a, mab, mca],
-                    [mab, b, mbc],
-                    [mbc, c, mca],
-                    [mab, mbc, mca],
-                ];
+                let children = [[a, mab, mca], [mab, b, mbc], [mbc, c, mca], [mab, mbc, mca]];
                 for ch in children.into_iter().rev() {
                     walk(ch, nibbles, pos, base_filament, out, distinct, depth + 1);
                 }
@@ -1521,14 +1531,7 @@ fn split_volume_regions(
         slots.push(Vec::new());
     }
     if let Some(ps) = part_slices {
-        apply_paint_color_segmentation(
-            &mut slots,
-            &cfgs,
-            &ps,
-            part_paint_fils,
-            slice_z,
-            settings,
-        );
+        apply_paint_color_segmentation(&mut slots, &cfgs, &ps, part_paint_fils, slice_z, settings);
     }
     (slots, cfgs)
 }
@@ -1633,8 +1636,8 @@ fn apply_paint_color_segmentation(
             if any_change {
                 reassigned_from_base.extend(island);
                 if !core.is_empty() {
-                    let dom_idx = find_filament_slot(cfgs, settings, dom_fil)
-                        .unwrap_or(*base_slot_idx);
+                    let dom_idx =
+                        find_filament_slot(cfgs, settings, dom_fil).unwrap_or(*base_slot_idx);
                     by_target_slot.entry(dom_idx).or_default().extend(core);
                 }
             }
@@ -1771,6 +1774,12 @@ fn stroke_segment_quad(a: Point, b: Point, half_width_mm: f64) -> Option<Polygon
     ])
 }
 
+type PartRegionSplit = (
+    Vec<Vec<Polygon>>,
+    Vec<SliceSettings>,
+    Vec<(usize, Vec<Polygon>)>,
+);
+
 fn split_model_part_regions(
     part_vols: &[&ModelVolume],
     negatives: &[&TriangleMesh],
@@ -1778,7 +1787,7 @@ fn split_model_part_regions(
     cache: &HashMap<usize, Vec<Vec<Polygon>>>,
     zi: usize,
     settings: &SliceSettings,
-) -> (Vec<Vec<Polygon>>, Vec<SliceSettings>, Vec<(usize, Vec<Polygon>)>) {
+) -> PartRegionSplit {
     let neg = union_cached(cache, negatives, zi);
     let mut part_slices: Vec<(usize, Vec<Polygon>)> = part_vols
         .iter()
@@ -2131,7 +2140,7 @@ where
                 let paths = layer_perimeters_for(&prepared, i, settings, prepared[i].seam_paint);
                 let layer = build_layer_from_paths(i, &prepared[i], paths);
                 let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                if finished % step_peri == 0 || finished == total {
+                if finished.is_multiple_of(step_peri) || finished == total {
                     let frac = 0.25 + 0.30 * (finished as f32 / total.max(1) as f32);
                     on_progress(SliceProgress {
                         stage: SliceStage::Perimeters,
@@ -2218,6 +2227,7 @@ where
         }
     }
     wipe_tower::apply(&mut out, settings);
+    support::interleave_independent_support_layers(&mut out, settings);
 
     on_progress(SliceProgress {
         stage: SliceStage::Complete,
@@ -2339,7 +2349,15 @@ fn prepare_layer_contours(
         contours = compensate_circles(&contours, 0.05 * settings.nozzle_diameter_mm);
     }
     if spec.index == 0 && settings.elephant_foot_mm > 1e-9 {
-        let shrunk = offset_polygons(&contours, -settings.elephant_foot_mm);
+        let w = settings.line_width_for(FlowRole::ExternalPerimeter, true);
+        let h = settings.first_layer_height_mm.max(0.05);
+        let spacing = (w - h * (1.0 - std::f64::consts::FRAC_PI_4)).max(w * 0.5);
+        let min_contour_width_mm = w + spacing;
+        let shrunk = elephant_foot::compensate_polygons(
+            &contours,
+            min_contour_width_mm,
+            settings.elephant_foot_mm,
+        );
         if !shrunk.is_empty() {
             contours = union_polygons(&shrunk);
         }
@@ -2476,10 +2494,12 @@ mod tests {
     #[test]
     fn arachne_thin_wall_keeps_centerline() {
         let mesh = TriangleMesh::aabb_box(glam::Vec3::ZERO, glam::Vec3::new(0.7, 20.0, 10.0));
-        let mut classic = SliceSettings::default();
-        classic.infill_pattern = InfillPattern::Rectilinear;
-        classic.wall_loops = 2;
-        classic.wall_generator = WallGenerator::Classic;
+        let classic = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            wall_loops: 2,
+            wall_generator: WallGenerator::Classic,
+            ..SliceSettings::default()
+        };
         let mut arachne = classic.clone();
         arachne.wall_generator = WallGenerator::Arachne;
         let a = slice_mesh(&mesh, &classic).unwrap();
@@ -2516,10 +2536,12 @@ mod tests {
     #[test]
     fn detect_thin_wall_extracts_narrow_island() {
         let mesh = TriangleMesh::aabb_box(glam::Vec3::ZERO, glam::Vec3::new(0.7, 20.0, 10.0));
-        let mut off = SliceSettings::default();
-        off.infill_pattern = InfillPattern::Rectilinear;
-        off.wall_loops = 2;
-        off.wall_generator = WallGenerator::Classic;
+        let off = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            wall_loops: 2,
+            wall_generator: WallGenerator::Classic,
+            ..SliceSettings::default()
+        };
         let mut on = off.clone();
         on.detect_thin_wall = true;
         let a = slice_mesh(&mesh, &off).unwrap();
@@ -2547,9 +2569,11 @@ mod tests {
     #[test]
     fn two_walls_more_than_one() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut one = SliceSettings::default();
-        one.wall_loops = 1;
-        one.infill_pattern = InfillPattern::Rectilinear;
+        let one = SliceSettings {
+            wall_loops: 1,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let mut two = one.clone();
         two.wall_loops = 2;
         let a = slice_mesh(&mesh, &one).unwrap();
@@ -2563,10 +2587,12 @@ mod tests {
     #[test]
     fn alternate_extra_wall_thickens_odd_layers() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.wall_loops = 2;
-        settings.alternate_extra_wall = true;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            wall_loops: 2,
+            alternate_extra_wall: true,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let even = &result.layers[2];
         let odd = &result.layers[3];
@@ -2578,9 +2604,11 @@ mod tests {
     #[test]
     fn one_wall_topmost_drops_last_layer_inner_walls() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.top_one_wall = TopOneWallType::Topmost;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            top_one_wall: TopOneWallType::Topmost,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let n = result.layers.len();
         let last = &result.layers[n - 1];
@@ -2594,11 +2622,13 @@ mod tests {
     #[test]
     fn only_one_wall_first_layer_drops_first_inner_walls() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.wall_loops = 2;
-        settings.top_one_wall = TopOneWallType::None;
-        settings.only_one_wall_first_layer = true;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            wall_loops: 2,
+            top_one_wall: TopOneWallType::None,
+            only_one_wall_first_layer: true,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let first = &result.layers[0];
         let mid = &result.layers[result.layers.len() / 2];
@@ -2617,9 +2647,11 @@ mod tests {
             glam::Vec3::new(5.0, 5.0, 10.0),
             glam::Vec3::new(15.0, 15.0, 20.0),
         ));
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.wall_loops = 2;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            wall_loops: 2,
+            ..SliceSettings::default()
+        };
         let mut none = settings.clone();
         none.top_one_wall = TopOneWallType::None;
         let mut all_top = settings.clone();
@@ -2649,8 +2681,10 @@ mod tests {
     #[test]
     fn fuzzy_skin_jitters_outer_walls_not_first_layer() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let plain = slice_mesh(&mesh, &settings).unwrap();
         settings.fuzzy_skin = FuzzySkinType::External;
         let fuzzy = slice_mesh(&mesh, &settings).unwrap();
@@ -2683,8 +2717,10 @@ mod tests {
     #[test]
     fn fuzzy_all_walls_jitters_inner_loops() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let plain = slice_mesh(&mesh, &settings).unwrap();
         settings.fuzzy_skin = FuzzySkinType::AllWalls;
         let fuzzy = slice_mesh(&mesh, &settings).unwrap();
@@ -2700,9 +2736,11 @@ mod tests {
     #[test]
     fn rear_seam_on_outer_wall() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.seam = SeamPosition::Rear;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            seam: SeamPosition::Rear,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let mid = &result.layers[result.layers.len() / 2];
         let start_y = mid.outer_walls[0][0].to_mm().1;
@@ -2719,10 +2757,12 @@ mod tests {
     #[test]
     fn seam_away_from_overhangs_keeps_rear_on_supported_cube() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.seam = SeamPosition::Rear;
-        settings.seam_placement_away_from_overhangs = true;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            seam: SeamPosition::Rear,
+            seam_placement_away_from_overhangs: true,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let mid = &result.layers[result.layers.len() / 2];
         let start_y = mid.outer_walls[0][0].to_mm().1;
@@ -2743,9 +2783,11 @@ mod tests {
             glam::Vec3::new(6.0, 20.0, 8.0),
             glam::Vec3::new(14.0, 24.0, 12.0),
         ));
-        let mut settings = SliceSettings::default();
-        settings.seam = SeamPosition::Rear;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut settings = SliceSettings {
+            seam: SeamPosition::Rear,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let on_overhang = slice_mesh(&mesh, &settings).unwrap();
         settings.seam_placement_away_from_overhangs = true;
         let away = slice_mesh(&mesh, &settings).unwrap();
@@ -2791,8 +2833,10 @@ mod tests {
     #[test]
     fn skirt_height_copies_loops_onto_early_layers() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.skirt_height = 3;
+        let settings = SliceSettings {
+            skirt_height: 3,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let n = settings.skirt_loops as usize;
         assert_eq!(result.layers[0].skirt.len(), n);
@@ -2804,9 +2848,11 @@ mod tests {
     #[test]
     fn skirt_height_zero_disables_skirt() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.skirt_loops = 2;
-        settings.skirt_height = 0;
+        let settings = SliceSettings {
+            skirt_loops: 2,
+            skirt_height: 0,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         assert!(result.layers.iter().all(|l| l.skirt.is_empty()));
     }
@@ -2814,8 +2860,10 @@ mod tests {
     #[test]
     fn draft_shield_enabled_copies_skirt_onto_every_layer() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.draft_shield = DraftShield::Enabled;
+        let settings = SliceSettings {
+            draft_shield: DraftShield::Enabled,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let n = settings.skirt_loops as usize;
         assert!(result.layers.len() > 10);
@@ -2825,10 +2873,12 @@ mod tests {
     #[test]
     fn ooze_prevention_copies_skirt_onto_every_layer_with_two_filaments() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.ooze_prevention = true;
-        settings.filament_count = 2;
-        settings.skirt_height = 1;
+        let mut settings = SliceSettings {
+            ooze_prevention: true,
+            filament_count: 2,
+            skirt_height: 1,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let n = settings.skirt_loops as usize;
         assert!(result.layers.len() > 10);
@@ -2842,10 +2892,12 @@ mod tests {
     #[test]
     fn ooze_prevention_without_skirt_loops_emits_nothing() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.ooze_prevention = true;
-        settings.filament_count = 2;
-        settings.skirt_loops = 0;
+        let settings = SliceSettings {
+            ooze_prevention: true,
+            filament_count: 2,
+            skirt_loops: 0,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         assert!(result.layers.iter().all(|l| l.skirt.is_empty()));
     }
@@ -2853,9 +2905,11 @@ mod tests {
     #[test]
     fn draft_shield_limited_height_zero_keeps_first_layer() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.skirt_height = 0;
-        settings.draft_shield = DraftShield::Limited;
+        let settings = SliceSettings {
+            skirt_height: 0,
+            draft_shield: DraftShield::Limited,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         assert_eq!(result.layers[0].skirt.len(), settings.skirt_loops as usize);
         assert!(result.layers[1..].iter().all(|l| l.skirt.is_empty()));
@@ -2864,9 +2918,11 @@ mod tests {
     #[test]
     fn brim_loops_scale_with_width() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.skirt_loops = 0;
-        settings.brim_type = BrimType::OuterOnly;
+        let mut settings = SliceSettings {
+            skirt_loops: 0,
+            brim_type: BrimType::OuterOnly,
+            ..SliceSettings::default()
+        };
         settings.brim_width_mm = settings.line_width_mm * 3.0;
         let result = slice_mesh(&mesh, &settings).unwrap();
         assert_eq!(result.layers[0].brim.len(), 3);
@@ -2884,14 +2940,16 @@ mod tests {
     #[test]
     fn draft_shield_trims_brim_that_would_cross_skirt() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.line_width_mm = 0.5;
-        settings.initial_layer_line_width_mm = 0.0;
-        settings.brim_type = BrimType::OuterOnly;
-        settings.brim_width_mm = 5.0;
-        settings.skirt_loops = 1;
-        settings.skirt_distance_mm = 2.0;
-        settings.draft_shield = DraftShield::Enabled;
+        let mut settings = SliceSettings {
+            line_width_mm: 0.5,
+            initial_layer_line_width_mm: 0.0,
+            brim_type: BrimType::OuterOnly,
+            brim_width_mm: 5.0,
+            skirt_loops: 1,
+            skirt_distance_mm: 2.0,
+            draft_shield: DraftShield::Enabled,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         assert!(!result.layers[0].brim.is_empty());
         assert_eq!(result.layers[0].skirt.len(), 1);
@@ -2920,8 +2978,10 @@ mod tests {
     #[test]
     fn overhang_table_has_lift_overhangs() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = false;
+        let settings = SliceSettings {
+            enable_support: false,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let winged: Vec<&Layer> = result
             .layers
@@ -2949,10 +3009,12 @@ mod tests {
     #[test]
     fn table_overhang_gets_classic_support() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let support_layers = result
             .layers
@@ -2973,10 +3035,12 @@ mod tests {
     #[test]
     fn build_plate_only_skips_overhangs_above_the_model() {
         let mesh = TriangleMesh::pedestal_cap(20.0, 6.0, 16.0, 4.0, 8.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut settings = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let on_model = support_fill_layers(&slice_mesh(&mesh, &settings).unwrap());
         settings.support_on_build_plate_only = true;
         let plate_only = support_fill_layers(&slice_mesh(&mesh, &settings).unwrap());
@@ -3112,11 +3176,13 @@ mod tests {
     #[test]
     fn build_plate_only_still_supports_table_overhang() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.support_on_build_plate_only = true;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            support_on_build_plate_only: true,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let n = support_fill_layers(&slice_mesh(&mesh, &settings).unwrap());
         assert!(
             n >= 10,
@@ -3127,10 +3193,12 @@ mod tests {
     #[test]
     fn table_overhang_gets_tree_support() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut tree = SliceSettings::default();
-        tree.enable_support = true;
-        tree.support_type = SupportType::Tree;
-        tree.infill_pattern = InfillPattern::Rectilinear;
+        let tree = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Tree,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let mut classic = tree.clone();
         classic.support_type = SupportType::Classic;
         let a = slice_mesh(&mesh, &tree).unwrap();
@@ -3165,11 +3233,12 @@ mod tests {
     }
 
     fn support_beam_settings() -> SliceSettings {
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings
+        SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        }
     }
 
     #[test]
@@ -3864,9 +3933,11 @@ mod tests {
     #[test]
     fn internal_solid_infill_pattern_concentric_differs() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.detect_narrow_internal_solid_infill = false;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut settings = SliceSettings {
+            detect_narrow_internal_solid_infill: false,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let rect = slice_mesh(&mesh, &settings).unwrap();
         settings.internal_solid_infill_pattern = SurfacePattern::Concentric;
         let conc = slice_mesh(&mesh, &settings).unwrap();
@@ -3891,9 +3962,11 @@ mod tests {
     #[test]
     fn sub_top_surface_pattern_changes_shell_under_top() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.detect_narrow_internal_solid_infill = false;
-        settings.internal_solid_infill_pattern = SurfacePattern::Rectilinear;
+        let mut settings = SliceSettings {
+            detect_narrow_internal_solid_infill: false,
+            internal_solid_infill_pattern: SurfacePattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let monotonic = slice_mesh(&mesh, &settings).unwrap();
         settings.sub_top_surface_pattern = SurfacePattern::Concentric;
         let concentric = slice_mesh(&mesh, &settings).unwrap();
@@ -3933,11 +4006,13 @@ mod tests {
     #[test]
     fn initial_layer_infill_line_width_spaces_first_bottom() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.initial_layer_line_width_mm = 0.5;
-        settings.initial_layer_infill_line_width_mm = 0.0;
-        settings.detect_narrow_internal_solid_infill = false;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut settings = SliceSettings {
+            initial_layer_line_width_mm: 0.5,
+            initial_layer_infill_line_width_mm: 0.0,
+            detect_narrow_internal_solid_infill: false,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let follow = slice_mesh(&mesh, &settings).unwrap();
         settings.initial_layer_infill_line_width_mm = 0.9;
         let wide = slice_mesh(&mesh, &settings).unwrap();
@@ -3961,15 +4036,17 @@ mod tests {
     #[test]
     fn small_sparse_islands_become_solid() {
         let mesh = TriangleMesh::cube(4.0);
-        let mut settings = SliceSettings::default();
-        settings.wall_loops = 1;
-        settings.top_shell_layers = 1;
-        settings.bottom_shell_layers = 1;
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.infill_density = 0.15;
-        settings.detect_narrow_internal_solid_infill = false;
-        settings.ensure_vertical_shell_thickness = EnsureVerticalShellThickness::Disabled;
-        settings.minimum_sparse_infill_area_mm2 = 15.0;
+        let mut settings = SliceSettings {
+            wall_loops: 1,
+            top_shell_layers: 1,
+            bottom_shell_layers: 1,
+            infill_pattern: InfillPattern::Rectilinear,
+            infill_density: 0.15,
+            detect_narrow_internal_solid_infill: false,
+            ensure_vertical_shell_thickness: EnsureVerticalShellThickness::Disabled,
+            minimum_sparse_infill_area_mm2: 15.0,
+            ..SliceSettings::default()
+        };
         let solid = slice_mesh(&mesh, &settings).unwrap();
         let n = solid.layers.len();
         assert!(n > 6, "layers={n}");
@@ -3990,9 +4067,11 @@ mod tests {
     #[test]
     fn cube_rectilinear_uses_infill_direction() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.infill_direction_deg = 45.0;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            infill_direction_deg: 45.0,
+            ..SliceSettings::default()
+        };
         let diagonal = slice_mesh(&mesh, &settings).unwrap();
         settings.infill_direction_deg = 0.0;
         let along_x = slice_mesh(&mesh, &settings).unwrap();
@@ -4038,12 +4117,14 @@ mod tests {
             glam::Vec3::new(20.0, 0.0, 0.0),
             glam::Vec3::new(28.0, 8.0, 20.0),
         ));
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.infill_density = 0.3;
-        settings.infill_direction_deg = 45.0;
-        settings.top_shell_layers = 1;
-        settings.bottom_shell_layers = 1;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            infill_density: 0.3,
+            infill_direction_deg: 45.0,
+            top_shell_layers: 1,
+            bottom_shell_layers: 1,
+            ..SliceSettings::default()
+        };
         let off = slice_mesh(&mesh, &settings).unwrap();
         settings.symmetric_infill_y_axis = true;
         let on = slice_mesh(&mesh, &settings).unwrap();
@@ -4060,9 +4141,11 @@ mod tests {
     #[test]
     fn cube_gyroid_uses_infill_direction() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Gyroid;
-        settings.infill_direction_deg = 45.0;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Gyroid,
+            infill_direction_deg: 45.0,
+            ..SliceSettings::default()
+        };
         let at_45 = slice_mesh(&mesh, &settings).unwrap();
         settings.infill_direction_deg = 0.0;
         let at_0 = slice_mesh(&mesh, &settings).unwrap();
@@ -4079,10 +4162,12 @@ mod tests {
     #[test]
     fn cube_infill_wall_overlap_lengthens_sparse() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.detect_narrow_internal_solid_infill = false;
-        settings.infill_wall_overlap = 0.0;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            detect_narrow_internal_solid_infill: false,
+            infill_wall_overlap: 0.0,
+            ..SliceSettings::default()
+        };
         let none = slice_mesh(&mesh, &settings).unwrap();
         settings.infill_wall_overlap = 0.15;
         let overlap = slice_mesh(&mesh, &settings).unwrap();
@@ -4123,14 +4208,16 @@ mod tests {
     #[test]
     fn shell_thickness_extends_top_layers() {
         let mesh = TriangleMesh::cube(8.0);
-        let mut settings = SliceSettings::default();
-        settings.top_shell_layers = 1;
-        settings.bottom_shell_layers = 1;
-        settings.top_shell_thickness_mm = 0.6;
-        settings.bottom_shell_thickness_mm = 0.0;
-        settings.ensure_vertical_shell_thickness = EnsureVerticalShellThickness::Disabled;
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.detect_narrow_internal_solid_infill = false;
+        let settings = SliceSettings {
+            top_shell_layers: 1,
+            bottom_shell_layers: 1,
+            top_shell_thickness_mm: 0.6,
+            bottom_shell_thickness_mm: 0.0,
+            ensure_vertical_shell_thickness: EnsureVerticalShellThickness::Disabled,
+            infill_pattern: InfillPattern::Rectilinear,
+            detect_narrow_internal_solid_infill: false,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let n = result.layers.len();
         assert!(n > 8, "layers={}", n);
@@ -4151,16 +4238,18 @@ mod tests {
     #[test]
     fn frustum_vertical_shell_adds_solid() {
         let mesh = TriangleMesh::frustum(20.0, 6.0, 8.0);
-        let mut disabled = SliceSettings::default();
-        disabled.infill_pattern = InfillPattern::Rectilinear;
-        disabled.wall_loops = 1;
-        disabled.infill_density = 0.15;
-        disabled.top_shell_layers = 3;
-        disabled.bottom_shell_layers = 3;
-        disabled.top_shell_thickness_mm = 0.0;
-        disabled.bottom_shell_thickness_mm = 0.0;
-        disabled.detect_narrow_internal_solid_infill = false;
-        disabled.ensure_vertical_shell_thickness = EnsureVerticalShellThickness::Disabled;
+        let disabled = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            wall_loops: 1,
+            infill_density: 0.15,
+            top_shell_layers: 3,
+            bottom_shell_layers: 3,
+            top_shell_thickness_mm: 0.0,
+            bottom_shell_thickness_mm: 0.0,
+            detect_narrow_internal_solid_infill: false,
+            ensure_vertical_shell_thickness: EnsureVerticalShellThickness::Disabled,
+            ..SliceSettings::default()
+        };
         let mut enabled = disabled.clone();
         enabled.ensure_vertical_shell_thickness = EnsureVerticalShellThickness::Enabled;
         let off = slice_mesh(&mesh, &disabled).unwrap();
@@ -4212,9 +4301,11 @@ mod tests {
     #[test]
     fn table_overhang_is_bridged() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = false;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            enable_support: false,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let bridges = result
             .layers
@@ -4230,11 +4321,13 @@ mod tests {
     #[test]
     fn bridge_angle_rotates_table_hatch() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = false;
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.bottom_surface_pattern = SurfacePattern::Rectilinear;
-        settings.infill_direction_deg = 0.0;
+        let mut settings = SliceSettings {
+            enable_support: false,
+            infill_pattern: InfillPattern::Rectilinear,
+            bottom_surface_pattern: SurfacePattern::Rectilinear,
+            infill_direction_deg: 0.0,
+            ..SliceSettings::default()
+        };
         let auto = slice_mesh(&mesh, &settings).unwrap();
         settings.bridge_angle_deg = 45.0;
         let forced = slice_mesh(&mesh, &settings).unwrap();
@@ -4261,10 +4354,12 @@ mod tests {
     #[test]
     fn ironing_direction_rotates_top_hatch() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.ironing_type = elysian_config::IroningType::TopSurfaces;
-        settings.infill_direction_deg = 0.0;
-        settings.ironing_direction_deg = 0.0;
+        let mut settings = SliceSettings {
+            ironing_type: elysian_config::IroningType::TopSurfaces,
+            infill_direction_deg: 0.0,
+            ironing_direction_deg: 0.0,
+            ..SliceSettings::default()
+        };
         let along_zero = slice_mesh(&mesh, &settings).unwrap();
         settings.ironing_direction_deg = 45.0;
         let along_45 = slice_mesh(&mesh, &settings).unwrap();
@@ -4280,8 +4375,10 @@ mod tests {
     #[test]
     fn cube_top_surfaces_get_ironing() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.ironing_type = elysian_config::IroningType::TopSurfaces;
+        let settings = SliceSettings {
+            ironing_type: elysian_config::IroningType::TopSurfaces,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let n = result.layers.len();
         assert!(
@@ -4303,8 +4400,10 @@ mod tests {
     #[test]
     fn all_solid_irons_shells_without_sparse() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.ironing_type = elysian_config::IroningType::AllSolid;
+        let settings = SliceSettings {
+            ironing_type: elysian_config::IroningType::AllSolid,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let ironed = result
             .layers
@@ -4325,8 +4424,10 @@ mod tests {
     #[test]
     fn topmost_only_irons_last_layer() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.ironing_type = elysian_config::IroningType::TopmostOnly;
+        let settings = SliceSettings {
+            ironing_type: elysian_config::IroningType::TopmostOnly,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let n = result.layers.len();
         assert!(!result.layers[n - 1].ironing.is_empty());
@@ -4343,9 +4444,11 @@ mod tests {
     #[test]
     fn first_layer_uses_print_z_and_height() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.first_layer_height_mm = 0.28;
-        settings.layer_height_mm = 0.2;
+        let settings = SliceSettings {
+            first_layer_height_mm: 0.28,
+            layer_height_mm: 0.2,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let first = &result.layers[0];
         assert!((first.height_mm - 0.28).abs() < 1e-6);
@@ -4359,8 +4462,10 @@ mod tests {
     #[test]
     fn elephant_foot_shrinks_first_layer_only() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let plain = slice_mesh(&mesh, &settings).unwrap();
         settings.elephant_foot_mm = 0.15;
         let compensated = slice_mesh(&mesh, &settings).unwrap();
@@ -4394,8 +4499,10 @@ mod tests {
     #[test]
     fn raft_prepends_layers_and_raises_object() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let plain = slice_mesh(&mesh, &settings).unwrap();
         settings.raft_layers = 2;
         let rafted = slice_mesh(&mesh, &settings).unwrap();
@@ -4431,9 +4538,11 @@ mod tests {
     #[test]
     fn honeycomb_fills_sparse_region() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Honeycomb;
-        settings.infill_density = 0.05;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Honeycomb,
+            infill_density: 0.05,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let mid = &result.layers[result.layers.len() / 2];
         assert!(
@@ -4445,9 +4554,11 @@ mod tests {
     #[test]
     fn honeycomb3d_fills_sparse_region() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Honeycomb3D;
-        settings.infill_density = 0.15;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Honeycomb3D,
+            infill_density: 0.15,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let mid = &result.layers[result.layers.len() / 2];
         assert!(!mid.infill.is_empty());
@@ -4463,14 +4574,15 @@ mod tests {
     }
 
     fn thin_rib_settings() -> SliceSettings {
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.wall_loops = 1;
-        settings.infill_density = 0.15;
-        settings.top_shell_layers = 3;
-        settings.bottom_shell_layers = 3;
-        settings.detect_narrow_internal_solid_infill = true;
-        settings
+        SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            wall_loops: 1,
+            infill_density: 0.15,
+            top_shell_layers: 3,
+            bottom_shell_layers: 3,
+            detect_narrow_internal_solid_infill: true,
+            ..SliceSettings::default()
+        }
     }
 
     #[test]
@@ -4526,9 +4638,11 @@ mod tests {
     #[test]
     fn lightning_supports_top_shells() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Lightning;
-        settings.infill_density = 0.15;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Lightning,
+            infill_density: 0.15,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let sparse_layers: Vec<_> = result
             .layers
@@ -4550,9 +4664,11 @@ mod tests {
     #[test]
     fn lightning_uses_less_filament_than_grid() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut lightning = SliceSettings::default();
-        lightning.infill_pattern = InfillPattern::Lightning;
-        lightning.infill_density = 0.15;
+        let lightning = SliceSettings {
+            infill_pattern: InfillPattern::Lightning,
+            infill_density: 0.15,
+            ..SliceSettings::default()
+        };
         let mut grid = lightning.clone();
         grid.infill_pattern = InfillPattern::Grid;
         let a = slice_mesh(&mesh, &lightning).unwrap();
@@ -4573,9 +4689,11 @@ mod tests {
     #[test]
     fn infill_combination_voids_lower_layer_of_pair() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.infill_density = 0.15;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            infill_density: 0.15,
+            ..SliceSettings::default()
+        };
         let open = slice_mesh(&mesh, &settings).unwrap();
         settings.infill_combination = true;
         let combined = slice_mesh(&mesh, &settings).unwrap();
@@ -4623,9 +4741,11 @@ mod tests {
     #[test]
     fn adaptive_cubic_fills_sparse_region() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::AdaptiveCubic;
-        settings.infill_density = 0.15;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::AdaptiveCubic,
+            infill_density: 0.15,
+            ..SliceSettings::default()
+        };
         let result = slice_mesh(&mesh, &settings).unwrap();
         let mid = &result.layers[result.layers.len() / 2];
         assert!(!mid.infill.is_empty());
@@ -4634,9 +4754,11 @@ mod tests {
     #[test]
     fn support_cubic_sparser_than_adaptive() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut adaptive = SliceSettings::default();
-        adaptive.infill_pattern = InfillPattern::AdaptiveCubic;
-        adaptive.infill_density = 0.15;
+        let adaptive = SliceSettings {
+            infill_pattern: InfillPattern::AdaptiveCubic,
+            infill_density: 0.15,
+            ..SliceSettings::default()
+        };
         let mut support = adaptive.clone();
         support.infill_pattern = InfillPattern::SupportCubic;
         let a = slice_mesh(&mesh, &adaptive).unwrap();
@@ -4669,8 +4791,10 @@ mod tests {
     #[test]
     fn monotonic_top_scanlines_share_direction() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut zigzag = SliceSettings::default();
-        zigzag.top_surface_pattern = SurfacePattern::Rectilinear;
+        let zigzag = SliceSettings {
+            top_surface_pattern: SurfacePattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let mut monotonic = zigzag.clone();
         monotonic.top_surface_pattern = SurfacePattern::MonotonicLine;
         let a = slice_mesh(&mesh, &zigzag).unwrap();
@@ -4692,9 +4816,11 @@ mod tests {
     #[test]
     fn monotonic_travel_into_wall_extends_line_ends() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut none = SliceSettings::default();
-        none.top_surface_pattern = SurfacePattern::MonotonicLine;
-        none.monotonic_travel_into_wall = 0.0;
+        let none = SliceSettings {
+            top_surface_pattern: SurfacePattern::MonotonicLine,
+            monotonic_travel_into_wall: 0.0,
+            ..SliceSettings::default()
+        };
         let mut into_wall = none.clone();
         into_wall.monotonic_travel_into_wall = 0.45;
         let a = slice_mesh(&mesh, &none).unwrap();
@@ -4734,9 +4860,11 @@ mod tests {
     #[test]
     fn top_surface_density_spaces_scanlines() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut full = SliceSettings::default();
-        full.top_surface_pattern = SurfacePattern::Rectilinear;
-        full.top_surface_density = 1.0;
+        let full = SliceSettings {
+            top_surface_pattern: SurfacePattern::Rectilinear,
+            top_surface_density: 1.0,
+            ..SliceSettings::default()
+        };
         let mut half = full.clone();
         half.top_surface_density = 0.5;
         let a = slice_mesh(&mesh, &full).unwrap();
@@ -4760,11 +4888,13 @@ mod tests {
     #[test]
     fn bottom_surface_density_skips_first_layer_not_bridges() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = false;
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.bottom_surface_pattern = SurfacePattern::Rectilinear;
-        settings.bottom_surface_density = 0.0;
+        let settings = SliceSettings {
+            enable_support: false,
+            infill_pattern: InfillPattern::Rectilinear,
+            bottom_surface_pattern: SurfacePattern::Rectilinear,
+            bottom_surface_density: 0.0,
+            ..SliceSettings::default()
+        };
         let sliced = slice_mesh(&mesh, &settings).unwrap();
         assert!(
             sliced.layers[0].bottom_surface.is_empty(),
@@ -4835,9 +4965,11 @@ mod tests {
     #[test]
     fn n_threads_match_single_thread() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.ironing_type = elysian_config::IroningType::TopSurfaces;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            ironing_type: elysian_config::IroningType::TopSurfaces,
+            ..SliceSettings::default()
+        };
         let one = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
@@ -4919,10 +5051,12 @@ mod tests {
     #[test]
     fn object_enable_support_off_skips_table() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let mut part = elysian_model::ModelVolume::model_part("table", mesh, 1);
         part.config.insert("enable_support".into(), "0".into());
         let sliced = slice_volumes(&[part], &settings).unwrap();
@@ -4936,9 +5070,11 @@ mod tests {
     #[test]
     fn single_filament_skips_prime_tower() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_prime_tower = true;
-        settings.filament_count = 1;
+        let settings = SliceSettings {
+            enable_prime_tower: true,
+            filament_count: 1,
+            ..SliceSettings::default()
+        };
         let sliced = slice_mesh(&mesh, &settings).unwrap();
         assert!(
             sliced.layers.iter().all(|l| l.prime_tower.is_empty()),
@@ -4949,9 +5085,11 @@ mod tests {
     #[test]
     fn multi_filament_fills_prime_tower() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_prime_tower = true;
-        settings.filament_count = 2;
+        let settings = SliceSettings {
+            enable_prime_tower: true,
+            filament_count: 2,
+            ..SliceSettings::default()
+        };
         let sliced = slice_mesh(&mesh, &settings).unwrap();
         assert!(
             sliced.layers.iter().any(|l| !l.prime_tower.is_empty()),
@@ -4967,10 +5105,12 @@ mod tests {
     #[test]
     fn wipe_tower_no_sparse_skips_layers_without_toolchange() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_prime_tower = true;
-        settings.filament_count = 2;
-        settings.wipe_tower_no_sparse_layers = true;
+        let mut settings = SliceSettings {
+            enable_prime_tower: true,
+            filament_count: 2,
+            wipe_tower_no_sparse_layers: true,
+            ..SliceSettings::default()
+        };
         let sliced = slice_mesh(&mesh, &settings).unwrap();
         assert!(
             !sliced.layers[0].prime_tower.is_empty(),
@@ -4991,10 +5131,12 @@ mod tests {
     #[test]
     fn support_blocker_clears_table_overhang() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let open = slice_mesh(&mesh, &settings).unwrap();
         let open_n = support_fill_layers(&open);
         assert!(open_n >= 10, "expected auto support, got {open_n}");
@@ -5025,11 +5167,13 @@ mod tests {
     #[test]
     fn support_enforcer_forces_steep_overhang() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.support_threshold_angle_deg = 89.0;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            support_threshold_angle_deg: 89.0,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let auto = slice_mesh(&mesh, &settings).unwrap();
         assert_eq!(
             support_fill_layers(&auto),
@@ -5078,11 +5222,13 @@ mod tests {
     #[test]
     fn painted_support_enforcer_forces_steep_overhang() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.support_threshold_angle_deg = 89.0;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            support_threshold_angle_deg: 89.0,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let mut part = elysian_model::ModelVolume::model_part("table", mesh.clone(), 1);
         part.triangle_support = paint_at_z(&mesh, 8.0, elysian_model::TrianglePaint::Enforcer);
         assert!(part.has_support_paint());
@@ -5094,10 +5240,12 @@ mod tests {
     #[test]
     fn painted_support_blocker_clears_table_overhang() {
         let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = SupportType::Classic;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            enable_support: true,
+            support_type: SupportType::Classic,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let open_n = support_fill_layers(&slice_mesh(&mesh, &settings).unwrap());
         let mut part = elysian_model::ModelVolume::model_part("table", mesh.clone(), 1);
         part.triangle_support = paint_at_z(&mesh, 8.0, elysian_model::TrianglePaint::Blocker);
@@ -5114,10 +5262,12 @@ mod tests {
         let body = TriangleMesh::cube(20.0);
         let mut inset = TriangleMesh::cube(10.0);
         inset.translate(glam::Vec3::new(5.0, 5.0, 5.0));
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.infill_density = 0.15;
-        settings.wall_loops = 2;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            infill_density: 0.15,
+            wall_loops: 2,
+            ..SliceSettings::default()
+        };
         let open = slice_mesh(&body, &settings).unwrap();
         let mut modifier = elysian_model::ModelVolume::model_part("dense", inset, 2);
         modifier.volume_type = elysian_model::VolumeType::Modifier;
@@ -5154,9 +5304,11 @@ mod tests {
         let body = TriangleMesh::cube(20.0);
         let mut inset = TriangleMesh::cube(10.0);
         inset.translate(glam::Vec3::new(5.0, 5.0, 5.0));
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.wall_loops = 2;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            wall_loops: 2,
+            ..SliceSettings::default()
+        };
         let open = slice_mesh(&body, &settings).unwrap();
         let mut modifier = elysian_model::ModelVolume::model_part("shells", inset, 2);
         modifier.volume_type = elysian_model::VolumeType::Modifier;
@@ -5183,8 +5335,10 @@ mod tests {
         a.config.insert("extruder".into(), "1".into());
         let mut b = elysian_model::ModelVolume::model_part("right", right, 2);
         b.config.insert("extruder".into(), "2".into());
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let sliced = slice_volumes(&[a, b], &settings).unwrap();
         let mid = &sliced.layers[sliced.layers.len() / 2];
         assert_eq!(mid.region_infill.len(), 2);
@@ -5217,9 +5371,11 @@ mod tests {
         a.config.insert("extruder".into(), "1".into());
         let mut b = elysian_model::ModelVolume::model_part("upper", upper, 2);
         b.config.insert("extruder".into(), "2".into());
-        let mut settings = SliceSettings::default();
-        settings.infill_pattern = InfillPattern::Rectilinear;
-        settings.interface_shells = false;
+        let mut settings = SliceSettings {
+            infill_pattern: InfillPattern::Rectilinear,
+            interface_shells: false,
+            ..SliceSettings::default()
+        };
         let off = slice_volumes(&[a.clone(), b.clone()], &settings).unwrap();
         settings.interface_shells = true;
         let on = slice_volumes(&[a, b], &settings).unwrap();
@@ -5286,9 +5442,11 @@ mod tests {
     #[test]
     fn painted_seam_moves_start_off_rear() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.seam = SeamPosition::Aligned;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            seam: SeamPosition::Aligned,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let open = slice_mesh(&mesh, &settings).unwrap();
         let mut part = elysian_model::ModelVolume::model_part("cube", mesh.clone(), 1);
         part.triangle_seam = paint_on_y(&mesh, 0.0, elysian_model::TrianglePaint::Enforcer);
@@ -5310,9 +5468,11 @@ mod tests {
     #[test]
     fn painted_fuzzy_skin_jitters_without_global_fuzzy() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.fuzzy_skin = FuzzySkinType::None;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            fuzzy_skin: FuzzySkinType::None,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let open = slice_mesh(&mesh, &settings).unwrap();
         let mut part = elysian_model::ModelVolume::model_part("cube", mesh.clone(), 1);
         part.triangle_fuzzy_skin = paint_on_y(&mesh, 0.0, elysian_model::TrianglePaint::Enforcer);
@@ -5592,12 +5752,14 @@ mod tests {
     #[test]
     fn independent_support_coalesces_when_max_height_allows() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.enable_support = true;
-        settings.support_type = elysian_config::SupportType::Classic;
-        settings.independent_support_layer_height = true;
-        settings.max_layer_height_mm = 0.4;
-        settings.enable_prime_tower = false;
+        let mut settings = SliceSettings {
+            enable_support: true,
+            support_type: elysian_config::SupportType::Classic,
+            independent_support_layer_height: true,
+            max_layer_height_mm: 0.4,
+            enable_prime_tower: false,
+            ..SliceSettings::default()
+        };
         let sliced = slice_mesh(&mesh, &settings).unwrap();
         let support_layers = sliced
             .layers
@@ -5620,9 +5782,11 @@ mod tests {
     #[test]
     fn paint_color_adds_region_settings() {
         let mesh = TriangleMesh::cube(20.0);
-        let mut settings = SliceSettings::default();
-        settings.filament_count = 2;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            filament_count: 2,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let mut part = elysian_model::ModelVolume::model_part("cube", mesh.clone(), 1);
         part.triangle_color = mesh.indices.iter().map(|_| String::from("8")).collect();
         let sliced = slice_volumes(&[part], &settings).unwrap();
@@ -5636,10 +5800,12 @@ mod tests {
 
     #[test]
     fn adaptive_layer_height_refines_sloped_geometry() {
-        let mut settings = SliceSettings::default();
-        settings.min_layer_height_mm = 0.08;
-        settings.max_layer_height_mm = 0.28;
-        settings.layer_height_mm = 0.20;
+        let settings = SliceSettings {
+            min_layer_height_mm: 0.08,
+            max_layer_height_mm: 0.28,
+            layer_height_mm: 0.20,
+            ..SliceSettings::default()
+        };
 
         // Build a 20mm tall wedge (vertical walls on bottom, gentle 30-deg slope on top).
         let cube = TriangleMesh::cube(20.0);
@@ -5707,8 +5873,10 @@ mod tests {
 
     #[test]
     fn parallel_rear_seam_perimeters_match_single_thread() {
-        let mut settings = SliceSettings::default();
-        settings.seam = SeamPosition::Rear;
+        let settings = SliceSettings {
+            seam: SeamPosition::Rear,
+            ..SliceSettings::default()
+        };
         let mesh = TriangleMesh::cube(12.0);
         let one = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
@@ -5740,7 +5908,11 @@ mod tests {
         assert_eq!(decode_bambu_paint_color("DC"), Some(16));
         for f in 1..=20 {
             let enc = encode_bambu_paint_color(f);
-            assert_eq!(decode_bambu_paint_color(&enc), Some(f), "roundtrip f={f} enc={enc}");
+            assert_eq!(
+                decode_bambu_paint_color(&enc),
+                Some(f),
+                "roundtrip f={f} enc={enc}"
+            );
         }
         // Subdivided 2-child triangle: root split_sides=1 (0x1), two leaves "8" (fil 2) and "4" (fil 1)
         // -> "481" or "881" (dominant fil 2).
@@ -5748,9 +5920,11 @@ mod tests {
 
         // Painted cube must subtract painted area from base slot 0 (no double extrusion).
         let mesh = TriangleMesh::cube(16.0);
-        let mut settings = SliceSettings::default();
-        settings.filament_count = 4;
-        settings.infill_pattern = InfillPattern::Rectilinear;
+        let settings = SliceSettings {
+            filament_count: 4,
+            infill_pattern: InfillPattern::Rectilinear,
+            ..SliceSettings::default()
+        };
         let mut part = elysian_model::ModelVolume::model_part("cube", mesh.clone(), 1);
         part.triangle_color = mesh.indices.iter().map(|_| String::from("0C")).collect();
         let sliced = slice_volumes(&[part], &settings).unwrap();
@@ -5787,7 +5961,8 @@ mod tests {
 
         assert_eq!(mid_plain.inner_walls.len(), 2, "3 walls -> 2 inner walls");
         assert_eq!(mid_over.inner_walls.len(), 1, "2 walls -> 1 inner wall");
-        let len_plain = polyline_len_mm(&mid_plain.infill) + polyline_len_mm(&mid_plain.solid_infill);
+        let len_plain =
+            polyline_len_mm(&mid_plain.infill) + polyline_len_mm(&mid_plain.solid_infill);
         let len_over = polyline_len_mm(&mid_over.infill) + polyline_len_mm(&mid_over.solid_infill);
         assert!(
             len_over > len_plain * 2.5,
@@ -5828,9 +6003,11 @@ mod tests {
     #[test]
     fn precise_outer_wall_and_prime_volume_affect_toolpaths() {
         let mesh = TriangleMesh::cube(16.0);
-        let mut s_off = SliceSettings::default();
-        s_off.wall_loops = 2;
-        s_off.precise_outer_wall = false;
+        let s_off = SliceSettings {
+            wall_loops: 2,
+            precise_outer_wall: false,
+            ..SliceSettings::default()
+        };
         let mut s_on = s_off.clone();
         s_on.precise_outer_wall = true;
         let r_off = slice_mesh(&mesh, &s_off).unwrap();
@@ -5844,11 +6021,13 @@ mod tests {
             "precise_outer_wall pushes inner wall inward: on={len_on:.3} off={len_off:.3}"
         );
 
-        let mut p_low = SliceSettings::default();
-        p_low.enable_prime_tower = true;
-        p_low.filament_count = 2;
-        p_low.prime_tower_width_mm = 30.0;
-        p_low.filament_prime_volume = 25.0;
+        let p_low = SliceSettings {
+            enable_prime_tower: true,
+            filament_count: 2,
+            prime_tower_width_mm: 30.0,
+            filament_prime_volume: 25.0,
+            ..SliceSettings::default()
+        };
         let mut p_high = p_low.clone();
         p_high.filament_prime_volume = 120.0;
         let mut layers_low = slice_mesh(&mesh, &p_low).unwrap();

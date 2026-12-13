@@ -404,3 +404,68 @@ fn triangle_aabb_intersects(tri: [DVec3; 3], aabb: AabbD) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(size: f64) -> Polygon {
+        vec![
+            Point::from_mm(0.0, 0.0),
+            Point::from_mm(size, 0.0),
+            Point::from_mm(size, size),
+            Point::from_mm(0.0, size),
+        ]
+    }
+
+    #[test]
+    fn line_spacing_scales_inversely_with_density() {
+        let low = SliceSettings {
+            infill_density: 0.10,
+            ..SliceSettings::default()
+        };
+        let high = SliceSettings {
+            infill_density: 0.40,
+            ..SliceSettings::default()
+        };
+        assert!(line_spacing_mm(&low) > line_spacing_mm(&high) * 3.0);
+    }
+
+    #[test]
+    fn octree_build_and_fill_stay_within_region() {
+        let mesh = TriangleMesh::cube(30.0);
+        let settings = SliceSettings {
+            infill_density: 0.25,
+            ..SliceSettings::default()
+        };
+        let spacing = line_spacing_mm(&settings);
+        let adaptive = Octree::build(&mesh, spacing, false).expect("adaptive octree");
+        let support_only = Octree::build(&mesh, spacing, true).expect("support-cubic octree");
+        assert!(
+            adaptive.cubes.len() >= support_only.cubes.len(),
+            "full adaptive octree should refine at least as many cubes as support-only: {} vs {}",
+            adaptive.cubes.len(),
+            support_only.cubes.len()
+        );
+
+        let reg = vec![square(30.0)];
+        assert!(fill(&[], &adaptive, 15.0).is_empty());
+        let paths = fill(&reg, &adaptive, 15.0);
+        assert!(!paths.is_empty(), "expected adaptive cubic lines at mid-Z");
+        for path in &paths {
+            for p in path {
+                let (x, y) = p.to_mm();
+                assert!(
+                    (-0.05..=30.05).contains(&x) && (-0.05..=30.05).contains(&y),
+                    "point ({x}, {y}) escaped 30x30 region"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_mesh_returns_no_octree() {
+        let empty = TriangleMesh::default();
+        assert!(Octree::build(&empty, 4.0, false).is_none());
+    }
+}

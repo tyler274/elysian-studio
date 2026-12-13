@@ -93,14 +93,7 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings, mesh: Option<&Trian
         for (layer, region) in layers.iter_mut().zip(&regions) {
             layer.infill_region = region.clone();
         }
-        emit_shells(
-            layers,
-            &cfg,
-            mesh,
-            &shell,
-            Some(r),
-            Some(&shared_sparse),
-        );
+        emit_shells(layers, &cfg, mesh, &shell, Some(r), Some(&shared_sparse));
     }
     for (layer, region) in layers.iter_mut().zip(union_infill) {
         layer.infill_region = region;

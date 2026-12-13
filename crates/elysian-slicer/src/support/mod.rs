@@ -49,7 +49,6 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings, assist: Option<&Gpu
     apply_enforcer_blocker(&mut overhangs, layers);
     trim_bridged_overhangs(&mut overhangs, layers, settings);
     expand_overhangs(&mut overhangs, layers, settings);
-    coalesce_independent_support(&mut overhangs, settings);
     match settings.support_type {
         SupportType::Classic => apply_classic(layers, settings, &overhangs),
         SupportType::Tree => tree::apply(layers, settings, &overhangs, assist),
@@ -57,28 +56,246 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings, assist: Option<&Gpu
     iron_support_interface(layers, settings);
 }
 
-/// C++ `independent_support_layer_height`: merge every other object layer when
-/// `2 * layer_height` still fits `max_layer_height` and the wipe tower is off.
-fn coalesce_independent_support(overhangs: &mut [Vec<Polygon>], settings: &SliceSettings) {
-    if !settings.independent_support_layer_height || settings.has_wipe_tower() {
-        return;
-    }
-    if 2.0 * settings.layer_height_mm > settings.max_layer_height_mm + 1e-9 {
-        return;
-    }
-    let n = overhangs.len();
-    for i in (1..n).step_by(2) {
-        let extra = if i + 1 < n {
-            overhangs[i + 1].clone()
-        } else {
-            Vec::new()
-        };
-        if !extra.is_empty() {
-            overhangs[i].extend(extra);
-            overhangs[i] = union_polygons(&overhangs[i]);
+/// C++ `SupportMaterial::support_layers_z` / `TreeSupport::plan_layer_heights`.
+///
+/// Plans decoupled support Z stops as `(print_z_mm, height_mm)` pairs starting
+/// at `first_layer_height` and subdividing each span between anchor Z heights
+/// (`contact_z` and `top_z`) into uniform steps that never exceed
+/// `min(nozzle_diameter, max_layer_height)` and never drop below
+/// `min_layer_height`.
+pub fn compute_support_layers_z(
+    contact_z: &[f64],
+    top_z: &[f64],
+    first_layer_height: f64,
+    layer_height: f64,
+    min_layer_height: f64,
+    max_layer_height: f64,
+    nozzle_diameter: f64,
+) -> Vec<(f64, f64)> {
+    const EPS: f64 = 1e-4;
+    let first_h = first_layer_height.max(1e-4);
+    let nozzle = nozzle_diameter.max(layer_height).max(0.05);
+    let raw_max = if max_layer_height > 1e-6 {
+        max_layer_height.min(nozzle)
+    } else {
+        (nozzle * 0.75).min(nozzle)
+    };
+    let eff_max = raw_max.max(layer_height.min(nozzle)).min(nozzle);
+    let eff_min = min_layer_height
+        .max(0.01)
+        .min(layer_height.max(0.01))
+        .min(eff_max);
+
+    let mut anchors: Vec<f64> = Vec::with_capacity(1 + contact_z.len() + top_z.len());
+    anchors.push(first_h);
+    for &z in contact_z.iter().chain(top_z.iter()) {
+        if z.is_finite() && z > first_h + eff_min - EPS {
+            anchors.push(z);
         }
-        if i + 1 < n {
-            overhangs[i + 1].clear();
+    }
+    anchors.sort_by(|a, b| a.total_cmp(b));
+
+    let mut merged: Vec<f64> = Vec::with_capacity(anchors.len());
+    for z in anchors {
+        if let Some(&prev) = merged.last() {
+            if z - prev < eff_min - EPS {
+                continue;
+            }
+        }
+        merged.push(z);
+    }
+
+    let mut out = Vec::new();
+    out.push((first_h, first_h));
+    for pair in merged.windows(2) {
+        let z1 = pair[0];
+        let z2 = pair[1];
+        let dist = z2 - z1;
+        if dist < eff_min - EPS {
+            continue;
+        }
+        let n_extra = (dist / eff_max).ceil().max(1.0) as usize;
+        let step = dist / (n_extra as f64);
+        for i in 0..n_extra {
+            let print_z = if i + 1 == n_extra {
+                z2
+            } else {
+                z1 + (i + 1) as f64 * step
+            };
+            let prev_z = out.last().map(|&(pz, _)| pz).unwrap_or(z1);
+            out.push((print_z, (print_z - prev_z).max(1e-6)));
+        }
+    }
+    out
+}
+
+/// C++ `independent_support_layer_height`: remap support geometry onto
+/// decoupled Z planes computed via [`compute_support_layers_z`], keeping
+/// coinciding stops on existing object layers and interleaving dedicated
+/// support-only [`Layer`] entries for intermediate Z stops.
+pub fn interleave_independent_support_layers(layers: &mut Vec<Layer>, settings: &SliceSettings) {
+    if !settings.enable_support
+        || !settings.independent_support_layer_height
+        || settings.has_wipe_tower()
+        || layers.len() < 2
+    {
+        return;
+    }
+
+    let nozzle = settings.nozzle_diameter_mm.max(0.05);
+    let eff_max = if settings.max_layer_height_mm > 1e-6 {
+        settings.max_layer_height_mm.min(nozzle)
+    } else {
+        nozzle * 0.75
+    };
+    if eff_max <= settings.layer_height_mm + 1e-4 {
+        return;
+    }
+
+    let start_idx = (settings.raft_layers as usize).min(layers.len());
+    if layers.len().saturating_sub(start_idx) < 2 {
+        return;
+    }
+
+    let has_support = |l: &Layer| {
+        !l.support.is_empty() || !l.support_interface.is_empty() || !l.support_region.is_empty()
+    };
+    if !layers[start_idx..].iter().any(has_support) {
+        return;
+    }
+
+    let first_z = layers[start_idx].print_z_mm;
+    let mut contact_z: Vec<f64> = Vec::new();
+    let mut top_z: Vec<f64> = Vec::new();
+    for i in start_idx..layers.len() {
+        let cur = has_support(&layers[i]);
+        if !cur {
+            continue;
+        }
+        let prev_has = i > start_idx && has_support(&layers[i - 1]);
+        let next_has = i + 1 < layers.len() && has_support(&layers[i + 1]);
+        if !layers[i].support_interface.is_empty() || !next_has {
+            contact_z.push(layers[i].print_z_mm);
+        }
+        if !prev_has && i > start_idx {
+            top_z.push(layers[i].print_z_mm);
+        }
+    }
+
+    if contact_z.is_empty() && top_z.is_empty() {
+        return;
+    }
+
+    let planned = compute_support_layers_z(
+        &contact_z,
+        &top_z,
+        first_z,
+        settings.layer_height_mm,
+        settings.min_layer_height_mm,
+        settings.max_layer_height_mm,
+        settings.nozzle_diameter_mm,
+    );
+
+    #[derive(Clone)]
+    struct SupportSnapshot {
+        print_z_mm: f64,
+        support: Vec<elysian_geom::Polyline>,
+        support_interface: Vec<elysian_geom::Polyline>,
+        support_region: Vec<Polygon>,
+        support_ironing: Vec<elysian_geom::Polyline>,
+    }
+
+    let snapshots: Vec<SupportSnapshot> = layers[start_idx..]
+        .iter_mut()
+        .map(|l| SupportSnapshot {
+            print_z_mm: l.print_z_mm,
+            support: std::mem::take(&mut l.support),
+            support_interface: std::mem::take(&mut l.support_interface),
+            support_region: std::mem::take(&mut l.support_region),
+            support_ironing: std::mem::take(&mut l.support_ironing),
+        })
+        .collect();
+
+    const Z_SNAP_MM: f64 = 1e-3;
+    let mut extra_layers: Vec<Layer> = Vec::new();
+    let mut obj_cursor = 0usize;
+
+    for (sz, sh) in planned {
+        while obj_cursor + 1 < snapshots.len()
+            && snapshots[obj_cursor].print_z_mm < sz - sh * 0.5 - 1e-4
+        {
+            obj_cursor += 1;
+        }
+
+        // Check if `sz` coincides with an existing object layer.
+        let lo = obj_cursor.saturating_sub(1);
+        let hi = (obj_cursor + 1).min(snapshots.len() - 1);
+        let matched_obj = (lo..=hi)
+            .zip(&snapshots[lo..=hi])
+            .find(|(_, snap)| (snap.print_z_mm - sz).abs() <= Z_SNAP_MM)
+            .map(|(cand, _)| cand);
+
+        if let Some(rel_idx) = matched_obj {
+            let snap = &snapshots[rel_idx];
+            let target = &mut layers[start_idx + rel_idx];
+            target.support = snap.support.clone();
+            target.support_interface = snap.support_interface.clone();
+            target.support_region = snap.support_region.clone();
+            target.support_ironing = snap.support_ironing.clone();
+        } else {
+            let snap = &snapshots[obj_cursor];
+            if snap.support.is_empty()
+                && snap.support_interface.is_empty()
+                && snap.support_region.is_empty()
+            {
+                continue;
+            }
+            extra_layers.push(Layer {
+                z_mm: (sz - 0.5 * sh).max(0.0),
+                index: 0,
+                height_mm: sh,
+                print_z_mm: sz,
+                contours: Vec::new(),
+                outer_walls: Vec::new(),
+                inner_walls: Vec::new(),
+                gap_infill: Vec::new(),
+                infill_region: Vec::new(),
+                infill: Vec::new(),
+                combined_infill: Vec::new(),
+                combined_infill_height_mm: 0.0,
+                solid_infill: Vec::new(),
+                floating_vertical_shell: Vec::new(),
+                floating_areas: Vec::new(),
+                top_surface: Vec::new(),
+                bottom_surface: Vec::new(),
+                bridge: Vec::new(),
+                support: snap.support.clone(),
+                support_interface: snap.support_interface.clone(),
+                support_region: snap.support_region.clone(),
+                skirt: Vec::new(),
+                brim: Vec::new(),
+                ironing: Vec::new(),
+                support_ironing: snap.support_ironing.clone(),
+                prime_tower: Vec::new(),
+                top_region: Vec::new(),
+                support_enforcer: Vec::new(),
+                support_blocker: Vec::new(),
+                region_infill: Vec::new(),
+                region_settings: Vec::new(),
+                region_outer_walls: Vec::new(),
+                region_inner_walls: Vec::new(),
+                region_gap_infill: Vec::new(),
+                region_fills: Vec::new(),
+                lift_overhangs: Vec::new(),
+            });
+        }
+    }
+
+    if !extra_layers.is_empty() {
+        layers.extend(extra_layers);
+        layers.sort_by(|a, b| a.print_z_mm.total_cmp(&b.print_z_mm));
+        for (idx, layer) in layers.iter_mut().enumerate() {
+            layer.index = idx;
         }
     }
 }
@@ -670,5 +887,21 @@ mod tests {
             ws < w0 - 0.5 && hs < h0 - 0.5,
             "negative expansion should shrink the contact: {w0}x{h0} -> {ws}x{hs}"
         );
+    }
+
+    #[test]
+    fn compute_support_layers_z_honors_first_height_min_and_max_bounds() {
+        let zs = compute_support_layers_z(&[2.0, 15.0], &[5.0], 0.4, 0.2, 0.07, 0.28, 0.4);
+        assert!(!zs.is_empty());
+        assert!((zs[0].0 - 0.4).abs() < 1e-9);
+        for pair in zs.windows(2) {
+            let dz = pair[1].0 - pair[0].0;
+            assert!(dz >= 0.07 - 1e-4, "delta too thin: {dz}");
+            assert!(
+                dz <= 0.28 + 1e-4,
+                "delta thicker than max_layer_height: {dz}"
+            );
+        }
+        assert!((zs.last().unwrap().0 - 15.0).abs() < 1e-6);
     }
 }
