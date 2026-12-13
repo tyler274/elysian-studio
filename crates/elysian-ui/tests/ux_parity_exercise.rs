@@ -2,6 +2,8 @@
 //! real user workflows without touching printer hardware.
 
 use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use elysian_gpu::{ColorScheme, ExtrusionRole, PlaterTool, ViewportEvent};
 use elysian_io::{load_project_3mf, read_3mf_thumbnail};
@@ -10,10 +12,17 @@ use elysian_ui::prefs::{AppearanceTheme, PrefsMsg};
 use elysian_ui::prepare_ext::{PrepareExtMsg, PrepareToolPanel};
 use elysian_ui::preview_pane::PreviewMsg;
 use elysian_ui::print_modal::{NozzleChoice, PrintModalMsg};
+use elysian_ui::theme;
 use elysian_ui::{
     png_delta, App, CalibrationKind, CalibrationMsg, ContextAction, KeyAction, Message, ProcessTab,
     ProjectMsg, Workspace,
 };
+
+fn unique_temp_path(stem: &str) -> PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("elysian_ux_{}_{}_{stem}", std::process::id(), seq))
+}
 
 fn drive(app: &mut App, messages: impl IntoIterator<Item = Message>) {
     for msg in messages {
@@ -24,7 +33,7 @@ fn drive(app: &mut App, messages: impl IntoIterator<Item = Message>) {
 fn mean_luma(rgba: &[u8]) -> f64 {
     let n = (rgba.len() / 4).max(1) as f64;
     let mut sum = 0.0;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         sum += 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
     }
     sum / n
@@ -32,13 +41,51 @@ fn mean_luma(rgba: &[u8]) -> f64 {
 
 #[test]
 fn startup_bootstrap_populates_real_printer_and_process_names() {
-    let app = App::new("test-adapter".into());
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
+    let fixture_dir = unique_temp_path("bootstrap_fixture");
+    fs::create_dir_all(&fixture_dir).expect("create bootstrap fixture dir");
+    fs::write(
+        fixture_dir.join("BambuStudio.conf"),
+        r##"{
+            "presets": {
+                "machine": "Bambu Lab H2C 0.4 nozzle",
+                "process": "0.20mm Standard @BBL H2C",
+                "filaments": ["Bambu PLA Basic @BBL H2C", "Bambu PETG HF @BBL H2C"]
+            },
+            "filament_colors": ["#00AE42FF", "#2979FFFF"]
+        }"##,
+    )
+    .expect("write fixture BambuStudio.conf");
+
+    let app = App::new_with_bootstrap_fixture("test-adapter".into(), &fixture_dir);
     let snap = app.snapshot();
-    assert_ne!(snap.printer, "unset", "App::new must populate a real printer profile");
-    assert_ne!(snap.printer, "machine JSON");
-    assert_ne!(snap.process, "—", "App::new must populate a real process profile");
-    assert_ne!(snap.process, "process JSON");
-    assert!(!snap.filaments.is_empty(), "App::new must populate filament slots");
+    assert_eq!(snap.printer, "Bambu Lab H2C 0.4 nozzle");
+    assert_eq!(snap.process, "0.20mm Standard @BBL H2C");
+    assert_eq!(snap.filaments.len(), 2);
+    assert_eq!(snap.filaments[0].name, "Bambu PLA Basic @BBL H2C");
+    assert_eq!(snap.filaments[1].name, "Bambu PETG HF @BBL H2C");
+    let _ = fs::remove_dir_all(&fixture_dir);
+
+    // Also verify clean empty directory fallback populates real H2C defaults without touching $HOME.
+    let empty_dir = unique_temp_path("bootstrap_empty");
+    fs::create_dir_all(&empty_dir).expect("create empty bootstrap dir");
+    let fallback = App::new_with_bootstrap_fixture("test-adapter".into(), &empty_dir);
+    let fb_snap = fallback.snapshot();
+    assert_ne!(
+        fb_snap.printer, "unset",
+        "bootstrap fallback must populate a real printer profile"
+    );
+    assert_ne!(fb_snap.printer, "machine JSON");
+    assert_ne!(
+        fb_snap.process, "—",
+        "bootstrap fallback must populate a real process profile"
+    );
+    assert_ne!(fb_snap.process, "process JSON");
+    assert!(
+        !fb_snap.filaments.is_empty(),
+        "bootstrap fallback must populate filament slots"
+    );
+    let _ = fs::remove_dir_all(&empty_dir);
 }
 
 #[test]
@@ -63,9 +110,10 @@ fn lossless_3mf_save_and_open_roundtrip_preserves_meta_settings_slots_and_thumbn
         ],
     );
 
-    let path = std::env::temp_dir().join("elysian_ux_roundtrip_test.3mf");
+    let path = unique_temp_path("roundtrip_test.3mf");
     let _ = fs::remove_file(&path);
-    app.write_project_blocking(&path).expect("write lossless project 3mf");
+    app.write_project_blocking(&path)
+        .expect("write lossless project 3mf");
 
     // Verify embedded Metadata/plate_1.png thumbnail exists
     let thumb = read_3mf_thumbnail(&path)
@@ -82,7 +130,10 @@ fn lossless_3mf_save_and_open_roundtrip_preserves_meta_settings_slots_and_thumbn
     assert_eq!(loaded.meta.notes, "Print in PETG");
     assert_eq!(loaded.filament_slots.len(), 2);
     assert!(loaded.filament_slots[1].color.contains("2979FF"));
-    let settings = loaded.model.settings.expect("saved project must carry project_settings.config");
+    let settings = loaded
+        .model
+        .settings
+        .expect("saved project must carry project_settings.config");
     assert_eq!(settings.wall_loops, 4);
     assert!((settings.infill_density - 0.35).abs() < 0.02);
     assert!((settings.layer_height_mm - 0.16).abs() < 0.01);
@@ -122,10 +173,7 @@ fn object_crud_copy_paste_context_menu_cut_undo_redo_and_escape() {
     // Verify PlaterTool transition clears paint mode cleanly
     drive(
         &mut app,
-        [
-            Message::PaintSupport,
-            Message::PlaterTool(PlaterTool::Move),
-        ],
+        [Message::PaintSupport, Message::PlaterTool(PlaterTool::Move)],
     );
     assert!(app.gizmo_visible());
 }
@@ -185,6 +233,7 @@ fn calibration_generators_create_real_multi_geometry_and_guard_active_print() {
 
 #[test]
 fn preferences_theme_switch_changes_rendered_pixels_and_cancel_reverts() {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let mut app = App::new_for_gui_test();
     drive(&mut app, [Message::Workspace(Workspace::Prepare)]);
     let dark_rgba = app.screenshot_rgba_sized(640, 400);
@@ -228,6 +277,7 @@ fn preferences_theme_switch_changes_rendered_pixels_and_cancel_reverts() {
 
 #[test]
 fn preview_visibility_filter_and_color_scheme_change_rendered_pixels() {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let mut app = App::new_for_gui_test();
     app.slice_cpu_blocking();
     drive(
@@ -317,7 +367,9 @@ fn print_modal_dry_run_payload_honors_use_ams_nozzle_mapping_and_full_gcode_3mf(
         "missing plate_1.gcode in {entry_names:?}"
     );
     assert!(
-        entry_names.iter().any(|n| n == "Metadata/plate_1.gcode.md5"),
+        entry_names
+            .iter()
+            .any(|n| n == "Metadata/plate_1.gcode.md5"),
         "missing plate_1.gcode.md5 in {entry_names:?}"
     );
     assert!(
@@ -331,11 +383,13 @@ fn print_modal_dry_run_payload_honors_use_ams_nozzle_mapping_and_full_gcode_3mf(
         "missing project_settings.config in {entry_names:?}"
     );
     assert!(
-        entry_names.iter().any(|n| n == "Metadata/slice_info.config"),
+        entry_names
+            .iter()
+            .any(|n| n == "Metadata/slice_info.config"),
         "missing slice_info.config in {entry_names:?}"
     );
     // Write to temp file and verify embedded plate_1.png is a real PNG via elysian_io
-    let tmp = std::env::temp_dir().join("elysian_ux_dryrun_print.gcode.3mf");
+    let tmp = unique_temp_path("dryrun_print.gcode.3mf");
     fs::write(&tmp, &main_3mf).expect("write dry run 3mf");
     let thumb = read_3mf_thumbnail(&tmp)
         .expect("read thumbnail")

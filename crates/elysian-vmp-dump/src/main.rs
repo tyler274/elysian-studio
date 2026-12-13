@@ -58,7 +58,7 @@ mod linux {
                 fn prctl(option: c_int, arg2: *const c_char) -> c_int;
             }
             const PR_SET_NAME: c_int = 15;
-            let _ = prctl(PR_SET_NAME, b"bambu-studio\0".as_ptr().cast());
+            let _ = prctl(PR_SET_NAME, c"bambu-studio".as_ptr());
         }
         let c_path = CString::new(plugin).map_err(|err| err.to_string())?;
         let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };

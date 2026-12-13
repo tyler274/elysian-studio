@@ -2,6 +2,7 @@
 //! Midnight Slate, and High Contrast themes.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use iced::theme::Palette;
 use iced::widget::overlay::menu;
@@ -35,6 +36,31 @@ pub const BODY_SIZE: u32 = 13;
 pub const TITLE_SIZE: u32 = 14;
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII guard that serializes tests reading/mutating the process-global theme
+/// and restores the previous theme on drop (even across panics).
+pub struct ThemeTestGuard {
+    _lock: MutexGuard<'static, ()>,
+    prev: AppearanceTheme,
+}
+
+impl Drop for ThemeTestGuard {
+    fn drop(&mut self) {
+        set_active(self.prev);
+    }
+}
+
+/// Acquire the global theme test lock, switch to `appearance`, and restore the
+/// previous theme when the returned guard is dropped.
+pub fn lock_theme_for_test(appearance: AppearanceTheme) -> ThemeTestGuard {
+    let lock = THEME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev = active();
+    set_active(appearance);
+    ThemeTestGuard { _lock: lock, prev }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct PaletteTokens {

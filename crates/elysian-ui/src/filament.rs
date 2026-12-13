@@ -405,11 +405,11 @@ impl crate::App {
         ] {
             let active_p = self.filament_page == page;
             page_tabs = page_tabs.push(
-                button(
-                    text(page.label())
-                        .size(11)
-                        .color(if active_p { Color::WHITE } else { tok.text_muted }),
-                )
+                button(text(page.label()).size(11).color(if active_p {
+                    Color::WHITE
+                } else {
+                    tok.text_muted
+                }))
                 .padding([3, 8])
                 .style(move |_, s| theme::notebook_tab(active_p, tok.prepare, s))
                 .on_press(Message::FilamentPage(page)),
@@ -654,9 +654,12 @@ impl crate::App {
                 .label("Enable Pressure Advance (K)")
                 .on_toggle(Message::ParamPaEnable)
                 .style(theme::tick),
-            text(format!("Pressure Advance K {:.3}", self.settings.pressure_advance))
-                .size(11)
-                .color(tok.text_muted),
+            text(format!(
+                "Pressure Advance K {:.3}",
+                self.settings.pressure_advance
+            ))
+            .size(11)
+            .color(tok.text_muted),
             slider(0.0..=0.1, self.settings.pressure_advance, Message::ParamPa)
                 .step(0.001)
                 .style(theme::range),
@@ -799,9 +802,12 @@ impl crate::App {
     fn page_multi(&self) -> Element<'_, Message> {
         let tok = theme::tokens();
         column![
-            text(format!("Flush temp {}°C", self.settings.filament_flush_temp))
-                .size(11)
-                .color(tok.text),
+            text(format!(
+                "Flush temp {}°C",
+                self.settings.filament_flush_temp
+            ))
+            .size(11)
+            .color(tok.text),
             slider(
                 0.0..=280.0,
                 f64::from(self.settings.filament_flush_temp.max(0) as u16),

@@ -61,31 +61,31 @@ impl crate::App {
         let can_undo = self.prepare_ext.history.can_undo();
         let can_redo = self.prepare_ext.history.can_redo();
         let can_del_plate = self.plate_count() > 1;
-        let has_obj = self
-            .model
-            .as_ref()
-            .is_some_and(|m| !m.objects.is_empty());
+        let has_obj = self.model.as_ref().is_some_and(|m| !m.objects.is_empty());
 
-        let tool_btn = |label: &'static str, tip: &'static str, t: PlaterTool| -> Element<'_, Message> {
-            let active = tool == t && active_drawer == PrepareToolPanel::None;
-            let color = if active { Color::WHITE } else { tok.text };
-            let btn = button(text(label).size(10).color(color))
-                .padding([3, 5])
-                .style(move |_, status| theme::process_tab(active, status))
-                .on_press(Message::PlaterTool(t));
-            plater_tip(btn.into(), tip)
-        };
-
-        let drawer_btn =
-            |label: &'static str, tip: &'static str, panel: PrepareToolPanel| -> Element<'_, Message> {
-                let active = active_drawer == panel;
+        let tool_btn =
+            |label: &'static str, tip: &'static str, t: PlaterTool| -> Element<'_, Message> {
+                let active = tool == t && active_drawer == PrepareToolPanel::None;
                 let color = if active { Color::WHITE } else { tok.text };
                 let btn = button(text(label).size(10).color(color))
                     .padding([3, 5])
                     .style(move |_, status| theme::process_tab(active, status))
-                    .on_press(Message::PrepareExt(PrepareExtMsg::ToggleToolPanel(panel)));
+                    .on_press(Message::PlaterTool(t));
                 plater_tip(btn.into(), tip)
             };
+
+        let drawer_btn = |label: &'static str,
+                          tip: &'static str,
+                          panel: PrepareToolPanel|
+         -> Element<'_, Message> {
+            let active = active_drawer == panel;
+            let color = if active { Color::WHITE } else { tok.text };
+            let btn = button(text(label).size(10).color(color))
+                .padding([3, 5])
+                .style(move |_, status| theme::process_tab(active, status))
+                .on_press(Message::PrepareExt(PrepareExtMsg::ToggleToolPanel(panel)));
+            plater_tip(btn.into(), tip)
+        };
 
         let action_btn =
             |label: &'static str, tip: &'static str, message: Message| -> Element<'_, Message> {
@@ -123,11 +123,11 @@ impl crate::App {
 
         let axes_on = self.show_axes;
         let axes_btn = plater_tip(
-            button(
-                text("Axes")
-                    .size(10)
-                    .color(if axes_on { Color::WHITE } else { tok.text_muted }),
-            )
+            button(text("Axes").size(10).color(if axes_on {
+                Color::WHITE
+            } else {
+                tok.text_muted
+            }))
             .padding([3, 5])
             .style(move |_, status| theme::process_tab(axes_on, status))
             .on_press(Message::ShowAxes(!axes_on))
@@ -174,13 +174,25 @@ impl crate::App {
                 tool_btn("Mov", "Move object (M)", PlaterTool::Move),
                 tool_btn("Rot", "Rotate object (R)", PlaterTool::Rotate),
                 tool_btn("Scl", "Scale object (S)", PlaterTool::Scale),
-                tool_btn("Lay", "Lay selected face flat on bed (F)", PlaterTool::LayOnFace),
-                action_btn("Ori", "Auto-orient object for minimal support", Message::AutoOrient),
+                tool_btn(
+                    "Lay",
+                    "Lay selected face flat on bed (F)",
+                    PlaterTool::LayOnFace
+                ),
+                action_btn(
+                    "Ori",
+                    "Auto-orient object for minimal support",
+                    Message::AutoOrient
+                ),
                 action_btn("90°", "Rotate 90° around Z", Message::Rotate90),
                 action_btn("Mir", "Mirror object across X axis", Message::Mirror(0)),
                 sep(),
                 // Advanced Bambu Studio tools
-                drawer_btn("Cut", "Planar cut object at Z height (C)", PrepareToolPanel::Cut),
+                drawer_btn(
+                    "Cut",
+                    "Planar cut object at Z height (C)",
+                    PrepareToolPanel::Cut
+                ),
                 drawer_btn(
                     "Col",
                     "MMU Color Painting (N)",

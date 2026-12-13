@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use elysian_config::SeamPosition;
+use elysian_ui::prefs::AppearanceTheme;
 use elysian_ui::theme;
 use elysian_ui::{
     decode_png, encode_png, header_has_fill, png_delta, sidebar_is_width, write_png, App,
@@ -36,7 +37,7 @@ fn capture(app: &App, name: &str) -> (GuiSnapshot, Option<(u32, u32, Vec<u8>)>) 
         .screenshot_rgba()
         .map(|rgba| (WINDOW_SIZE.width as u32, WINDOW_SIZE.height as u32, rgba));
     if let Some((w, h, ref rgba)) = png {
-        let dir = std::env::temp_dir().join("elysian-ui-gui");
+        let dir = std::env::temp_dir().join(format!("elysian-ui-gui-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let _ = write_png(&dir.join(format!("{name}.png")), rgba, w, h);
         eprintln!("wrote {}/{name}.png", dir.display());
@@ -163,6 +164,7 @@ fn crop_rgba(rgba: &[u8], width: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8>
 
 #[test]
 fn gui_chrome_prepare_preview_goldens() {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let mut app = App::new_for_gui_test();
 
     let (snap, png) = capture(&app, "prepare_default");
@@ -284,6 +286,7 @@ fn gui_snapshot_labels_cover_reference_chrome() {
 
 #[test]
 fn device_page_headless_renders() {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let mut app = App::new_for_gui_test();
     drive(&mut app, [Message::Workspace(Workspace::Device)]);
     let snap = app.snapshot();
@@ -300,6 +303,7 @@ fn device_page_headless_renders() {
 
 #[test]
 fn gui_chrome_device_home_filament_goldens() {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let mut app = App::new_for_gui_test();
     app.seed_device_monitor();
     drive(&mut app, [Message::Workspace(Workspace::Device)]);
@@ -333,6 +337,7 @@ fn gui_chrome_device_home_filament_goldens() {
 
 #[test]
 fn gui_chrome_paint_overlay_and_recents_goldens() {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let mut app = App::new_for_gui_test();
     app.seed_support_paint_cube();
     assert_eq!(app.paint_overlay_count(), 0);
@@ -342,7 +347,8 @@ fn gui_chrome_paint_overlay_and_recents_goldens() {
     assert_json("prepare_paint_support", &snap);
     let _ = maybe_png("prepare_paint_support", &png);
 
-    let dir = std::env::temp_dir().join("elysian-ui-recent-golden");
+    let root = std::env::temp_dir().join(format!("elysian-ui-recent-{}", std::process::id()));
+    let dir = root.join("elysian-ui-recent-golden");
     fs::create_dir_all(&dir).expect("temp recents dir");
     let path = dir.join("preview_cube.3mf");
     App::write_recent_preview_3mf(&path).expect("preview 3mf");
@@ -353,10 +359,12 @@ fn gui_chrome_paint_overlay_and_recents_goldens() {
     assert_json("home_recents", &snap);
     let _ = maybe_png("home_recents", &png);
     assert_eq!(snap.workspace, "home");
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn file_menu_overlays_without_stretching_header() {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let mut app = App::new_for_gui_test();
     let Some(closed) = app.screenshot_rgba() else {
         return;

@@ -9,11 +9,11 @@ use elysian_config::{
     SliceSettings, SupportBasePattern, SupportType, SurfacePattern, TopOneWallType, WallGenerator,
 };
 use elysian_geom::TriangleMesh;
+use elysian_gpu::{MeasureOverlay, PlaterTool};
 use elysian_model::{
     ray_pick_point, Instance, LayerHeightKnot, LayerHeightProfile, Measurement, Model,
     PrimitiveKind, TrianglePaint, UndoStack, VolumeType,
 };
-use elysian_gpu::{MeasureOverlay, PlaterTool};
 use glam::Vec3;
 use iced::widget::{
     button, checkbox, column, container, pick_list, row, slider, text, text_input, Space,
@@ -390,69 +390,423 @@ pub struct SettingMeta {
 /// Complete catalog of every exposed Global Process setting across all 5 tabs.
 pub const SETTING_CATALOG: &[SettingMeta] = &[
     // --- Quality ---
-    SettingMeta { id: SettingId::LayerHeight, tab: ProcessTab::Quality, group: "Layer height", label: "Layer height", key: "layer_height" },
-    SettingMeta { id: SettingId::InitialLayerHeight, tab: ProcessTab::Quality, group: "Layer height", label: "Initial layer height", key: "initial_layer_print_height" },
-    SettingMeta { id: SettingId::LineWidth, tab: ProcessTab::Quality, group: "Line width", label: "Default line width", key: "line_width" },
-    SettingMeta { id: SettingId::OuterWallLineWidth, tab: ProcessTab::Quality, group: "Line width", label: "Outer wall line width", key: "outer_wall_line_width" },
-    SettingMeta { id: SettingId::InnerWallLineWidth, tab: ProcessTab::Quality, group: "Line width", label: "Inner wall line width", key: "inner_wall_line_width" },
-    SettingMeta { id: SettingId::TopSurfaceLineWidth, tab: ProcessTab::Quality, group: "Line width", label: "Top surface line width", key: "top_surface_line_width" },
-    SettingMeta { id: SettingId::SparseInfillLineWidth, tab: ProcessTab::Quality, group: "Line width", label: "Sparse infill line width", key: "sparse_infill_line_width" },
-    SettingMeta { id: SettingId::WallGenerator, tab: ProcessTab::Quality, group: "Wall generator", label: "Wall generator (Classic / Arachne)", key: "wall_generator" },
-    SettingMeta { id: SettingId::SeamPosition, tab: ProcessTab::Quality, group: "Seam", label: "Seam position", key: "seam_position" },
-    SettingMeta { id: SettingId::ScarfSeam, tab: ProcessTab::Quality, group: "Seam", label: "Scarf joint seam", key: "seam_slope_type" },
-    SettingMeta { id: SettingId::IroningType, tab: ProcessTab::Quality, group: "Ironing", label: "Ironing type", key: "ironing_type" },
-    SettingMeta { id: SettingId::IroningFlow, tab: ProcessTab::Quality, group: "Ironing", label: "Ironing flow", key: "ironing_flow" },
-    SettingMeta { id: SettingId::IroningSpeed, tab: ProcessTab::Quality, group: "Ironing", label: "Ironing speed", key: "ironing_speed" },
-    SettingMeta { id: SettingId::ArcFitting, tab: ProcessTab::Quality, group: "Precision", label: "Arc fitting", key: "enable_arc_fitting" },
-    SettingMeta { id: SettingId::AdaptiveLayerHeight, tab: ProcessTab::Quality, group: "Variable layer height", label: "Adaptive / variable layer height", key: "adaptive_layer_height" },
+    SettingMeta {
+        id: SettingId::LayerHeight,
+        tab: ProcessTab::Quality,
+        group: "Layer height",
+        label: "Layer height",
+        key: "layer_height",
+    },
+    SettingMeta {
+        id: SettingId::InitialLayerHeight,
+        tab: ProcessTab::Quality,
+        group: "Layer height",
+        label: "Initial layer height",
+        key: "initial_layer_print_height",
+    },
+    SettingMeta {
+        id: SettingId::LineWidth,
+        tab: ProcessTab::Quality,
+        group: "Line width",
+        label: "Default line width",
+        key: "line_width",
+    },
+    SettingMeta {
+        id: SettingId::OuterWallLineWidth,
+        tab: ProcessTab::Quality,
+        group: "Line width",
+        label: "Outer wall line width",
+        key: "outer_wall_line_width",
+    },
+    SettingMeta {
+        id: SettingId::InnerWallLineWidth,
+        tab: ProcessTab::Quality,
+        group: "Line width",
+        label: "Inner wall line width",
+        key: "inner_wall_line_width",
+    },
+    SettingMeta {
+        id: SettingId::TopSurfaceLineWidth,
+        tab: ProcessTab::Quality,
+        group: "Line width",
+        label: "Top surface line width",
+        key: "top_surface_line_width",
+    },
+    SettingMeta {
+        id: SettingId::SparseInfillLineWidth,
+        tab: ProcessTab::Quality,
+        group: "Line width",
+        label: "Sparse infill line width",
+        key: "sparse_infill_line_width",
+    },
+    SettingMeta {
+        id: SettingId::WallGenerator,
+        tab: ProcessTab::Quality,
+        group: "Wall generator",
+        label: "Wall generator (Classic / Arachne)",
+        key: "wall_generator",
+    },
+    SettingMeta {
+        id: SettingId::SeamPosition,
+        tab: ProcessTab::Quality,
+        group: "Seam",
+        label: "Seam position",
+        key: "seam_position",
+    },
+    SettingMeta {
+        id: SettingId::ScarfSeam,
+        tab: ProcessTab::Quality,
+        group: "Seam",
+        label: "Scarf joint seam",
+        key: "seam_slope_type",
+    },
+    SettingMeta {
+        id: SettingId::IroningType,
+        tab: ProcessTab::Quality,
+        group: "Ironing",
+        label: "Ironing type",
+        key: "ironing_type",
+    },
+    SettingMeta {
+        id: SettingId::IroningFlow,
+        tab: ProcessTab::Quality,
+        group: "Ironing",
+        label: "Ironing flow",
+        key: "ironing_flow",
+    },
+    SettingMeta {
+        id: SettingId::IroningSpeed,
+        tab: ProcessTab::Quality,
+        group: "Ironing",
+        label: "Ironing speed",
+        key: "ironing_speed",
+    },
+    SettingMeta {
+        id: SettingId::ArcFitting,
+        tab: ProcessTab::Quality,
+        group: "Precision",
+        label: "Arc fitting",
+        key: "enable_arc_fitting",
+    },
+    SettingMeta {
+        id: SettingId::AdaptiveLayerHeight,
+        tab: ProcessTab::Quality,
+        group: "Variable layer height",
+        label: "Adaptive / variable layer height",
+        key: "adaptive_layer_height",
+    },
     // --- Strength ---
-    SettingMeta { id: SettingId::WallLoops, tab: ProcessTab::Strength, group: "Walls", label: "Wall loops", key: "wall_loops" },
-    SettingMeta { id: SettingId::DetectThinWalls, tab: ProcessTab::Strength, group: "Walls", label: "Detect thin walls", key: "detect_thin_wall" },
-    SettingMeta { id: SettingId::TopShellLayers, tab: ProcessTab::Strength, group: "Top / Bottom shells", label: "Top shell layers", key: "top_shell_layers" },
-    SettingMeta { id: SettingId::TopSurfacePattern, tab: ProcessTab::Strength, group: "Top / Bottom shells", label: "Top surface pattern", key: "top_surface_pattern" },
-    SettingMeta { id: SettingId::BottomShellLayers, tab: ProcessTab::Strength, group: "Top / Bottom shells", label: "Bottom shell layers", key: "bottom_shell_layers" },
-    SettingMeta { id: SettingId::BottomSurfacePattern, tab: ProcessTab::Strength, group: "Top / Bottom shells", label: "Bottom surface pattern", key: "bottom_surface_pattern" },
-    SettingMeta { id: SettingId::SparseInfillDensity, tab: ProcessTab::Strength, group: "Sparse infill", label: "Sparse infill density", key: "sparse_infill_density" },
-    SettingMeta { id: SettingId::SparseInfillPattern, tab: ProcessTab::Strength, group: "Sparse infill", label: "Sparse infill pattern", key: "sparse_infill_pattern" },
-    SettingMeta { id: SettingId::InfillWallOverlap, tab: ProcessTab::Strength, group: "Sparse infill", label: "Infill/wall overlap", key: "infill_wall_overlap" },
+    SettingMeta {
+        id: SettingId::WallLoops,
+        tab: ProcessTab::Strength,
+        group: "Walls",
+        label: "Wall loops",
+        key: "wall_loops",
+    },
+    SettingMeta {
+        id: SettingId::DetectThinWalls,
+        tab: ProcessTab::Strength,
+        group: "Walls",
+        label: "Detect thin walls",
+        key: "detect_thin_wall",
+    },
+    SettingMeta {
+        id: SettingId::TopShellLayers,
+        tab: ProcessTab::Strength,
+        group: "Top / Bottom shells",
+        label: "Top shell layers",
+        key: "top_shell_layers",
+    },
+    SettingMeta {
+        id: SettingId::TopSurfacePattern,
+        tab: ProcessTab::Strength,
+        group: "Top / Bottom shells",
+        label: "Top surface pattern",
+        key: "top_surface_pattern",
+    },
+    SettingMeta {
+        id: SettingId::BottomShellLayers,
+        tab: ProcessTab::Strength,
+        group: "Top / Bottom shells",
+        label: "Bottom shell layers",
+        key: "bottom_shell_layers",
+    },
+    SettingMeta {
+        id: SettingId::BottomSurfacePattern,
+        tab: ProcessTab::Strength,
+        group: "Top / Bottom shells",
+        label: "Bottom surface pattern",
+        key: "bottom_surface_pattern",
+    },
+    SettingMeta {
+        id: SettingId::SparseInfillDensity,
+        tab: ProcessTab::Strength,
+        group: "Sparse infill",
+        label: "Sparse infill density",
+        key: "sparse_infill_density",
+    },
+    SettingMeta {
+        id: SettingId::SparseInfillPattern,
+        tab: ProcessTab::Strength,
+        group: "Sparse infill",
+        label: "Sparse infill pattern",
+        key: "sparse_infill_pattern",
+    },
+    SettingMeta {
+        id: SettingId::InfillWallOverlap,
+        tab: ProcessTab::Strength,
+        group: "Sparse infill",
+        label: "Infill/wall overlap",
+        key: "infill_wall_overlap",
+    },
     // --- Speed ---
-    SettingMeta { id: SettingId::InitialLayerSpeed, tab: ProcessTab::Speed, group: "Initial layer", label: "Initial layer speed", key: "initial_layer_speed" },
-    SettingMeta { id: SettingId::OuterWallSpeed, tab: ProcessTab::Speed, group: "Layer speed", label: "Outer wall speed", key: "outer_wall_speed" },
-    SettingMeta { id: SettingId::InnerWallSpeed, tab: ProcessTab::Speed, group: "Layer speed", label: "Inner wall speed", key: "inner_wall_speed" },
-    SettingMeta { id: SettingId::SparseInfillSpeed, tab: ProcessTab::Speed, group: "Layer speed", label: "Sparse infill speed", key: "sparse_infill_speed" },
-    SettingMeta { id: SettingId::InternalSolidInfillSpeed, tab: ProcessTab::Speed, group: "Layer speed", label: "Internal solid infill speed", key: "internal_solid_infill_speed" },
-    SettingMeta { id: SettingId::TopSurfaceSpeed, tab: ProcessTab::Speed, group: "Layer speed", label: "Top surface speed", key: "top_surface_speed" },
-    SettingMeta { id: SettingId::OverhangSlowdown, tab: ProcessTab::Speed, group: "Overhang & Bridge", label: "Slow down for overhangs", key: "enable_overhang_speed" },
-    SettingMeta { id: SettingId::BridgeSpeed, tab: ProcessTab::Speed, group: "Overhang & Bridge", label: "Bridge speed", key: "bridge_speed" },
-    SettingMeta { id: SettingId::TravelSpeed, tab: ProcessTab::Speed, group: "Travel", label: "Travel speed", key: "travel_speed" },
-    SettingMeta { id: SettingId::DefaultAcceleration, tab: ProcessTab::Speed, group: "Acceleration", label: "Normal printing acceleration", key: "default_acceleration" },
-    SettingMeta { id: SettingId::OuterWallAcceleration, tab: ProcessTab::Speed, group: "Acceleration", label: "Outer wall acceleration", key: "outer_wall_acceleration" },
-    SettingMeta { id: SettingId::InnerWallAcceleration, tab: ProcessTab::Speed, group: "Acceleration", label: "Inner wall acceleration", key: "inner_wall_acceleration" },
-    SettingMeta { id: SettingId::NozzleTemp, tab: ProcessTab::Speed, group: "Temperature", label: "Nozzle temperature", key: "nozzle_temperature" },
+    SettingMeta {
+        id: SettingId::InitialLayerSpeed,
+        tab: ProcessTab::Speed,
+        group: "Initial layer",
+        label: "Initial layer speed",
+        key: "initial_layer_speed",
+    },
+    SettingMeta {
+        id: SettingId::OuterWallSpeed,
+        tab: ProcessTab::Speed,
+        group: "Layer speed",
+        label: "Outer wall speed",
+        key: "outer_wall_speed",
+    },
+    SettingMeta {
+        id: SettingId::InnerWallSpeed,
+        tab: ProcessTab::Speed,
+        group: "Layer speed",
+        label: "Inner wall speed",
+        key: "inner_wall_speed",
+    },
+    SettingMeta {
+        id: SettingId::SparseInfillSpeed,
+        tab: ProcessTab::Speed,
+        group: "Layer speed",
+        label: "Sparse infill speed",
+        key: "sparse_infill_speed",
+    },
+    SettingMeta {
+        id: SettingId::InternalSolidInfillSpeed,
+        tab: ProcessTab::Speed,
+        group: "Layer speed",
+        label: "Internal solid infill speed",
+        key: "internal_solid_infill_speed",
+    },
+    SettingMeta {
+        id: SettingId::TopSurfaceSpeed,
+        tab: ProcessTab::Speed,
+        group: "Layer speed",
+        label: "Top surface speed",
+        key: "top_surface_speed",
+    },
+    SettingMeta {
+        id: SettingId::OverhangSlowdown,
+        tab: ProcessTab::Speed,
+        group: "Overhang & Bridge",
+        label: "Slow down for overhangs",
+        key: "enable_overhang_speed",
+    },
+    SettingMeta {
+        id: SettingId::BridgeSpeed,
+        tab: ProcessTab::Speed,
+        group: "Overhang & Bridge",
+        label: "Bridge speed",
+        key: "bridge_speed",
+    },
+    SettingMeta {
+        id: SettingId::TravelSpeed,
+        tab: ProcessTab::Speed,
+        group: "Travel",
+        label: "Travel speed",
+        key: "travel_speed",
+    },
+    SettingMeta {
+        id: SettingId::DefaultAcceleration,
+        tab: ProcessTab::Speed,
+        group: "Acceleration",
+        label: "Normal printing acceleration",
+        key: "default_acceleration",
+    },
+    SettingMeta {
+        id: SettingId::OuterWallAcceleration,
+        tab: ProcessTab::Speed,
+        group: "Acceleration",
+        label: "Outer wall acceleration",
+        key: "outer_wall_acceleration",
+    },
+    SettingMeta {
+        id: SettingId::InnerWallAcceleration,
+        tab: ProcessTab::Speed,
+        group: "Acceleration",
+        label: "Inner wall acceleration",
+        key: "inner_wall_acceleration",
+    },
+    SettingMeta {
+        id: SettingId::NozzleTemp,
+        tab: ProcessTab::Speed,
+        group: "Temperature",
+        label: "Nozzle temperature",
+        key: "nozzle_temperature",
+    },
     // --- Support ---
-    SettingMeta { id: SettingId::EnableSupport, tab: ProcessTab::Support, group: "Support", label: "Enable support", key: "enable_support" },
-    SettingMeta { id: SettingId::SupportType, tab: ProcessTab::Support, group: "Support", label: "Support type", key: "support_type" },
-    SettingMeta { id: SettingId::SupportThresholdAngle, tab: ProcessTab::Support, group: "Support", label: "Threshold angle", key: "support_threshold_angle" },
-    SettingMeta { id: SettingId::SupportOnBuildPlateOnly, tab: ProcessTab::Support, group: "Support", label: "On build plate only", key: "support_on_build_plate_only" },
-    SettingMeta { id: SettingId::SupportStyle, tab: ProcessTab::Support, group: "Support", label: "Support style / pattern", key: "support_base_pattern" },
-    SettingMeta { id: SettingId::SupportTopZDistance, tab: ProcessTab::Support, group: "Advanced", label: "Top Z distance", key: "support_top_z_distance" },
-    SettingMeta { id: SettingId::SupportBottomZDistance, tab: ProcessTab::Support, group: "Advanced", label: "Bottom Z distance", key: "support_bottom_z_distance" },
-    SettingMeta { id: SettingId::SupportInterfaceLayers, tab: ProcessTab::Support, group: "Advanced", label: "Top interface layers", key: "support_interface_layers" },
-    SettingMeta { id: SettingId::RaftLayers, tab: ProcessTab::Support, group: "Raft", label: "Raft layers", key: "raft_layers" },
+    SettingMeta {
+        id: SettingId::EnableSupport,
+        tab: ProcessTab::Support,
+        group: "Support",
+        label: "Enable support",
+        key: "enable_support",
+    },
+    SettingMeta {
+        id: SettingId::SupportType,
+        tab: ProcessTab::Support,
+        group: "Support",
+        label: "Support type",
+        key: "support_type",
+    },
+    SettingMeta {
+        id: SettingId::SupportThresholdAngle,
+        tab: ProcessTab::Support,
+        group: "Support",
+        label: "Threshold angle",
+        key: "support_threshold_angle",
+    },
+    SettingMeta {
+        id: SettingId::SupportOnBuildPlateOnly,
+        tab: ProcessTab::Support,
+        group: "Support",
+        label: "On build plate only",
+        key: "support_on_build_plate_only",
+    },
+    SettingMeta {
+        id: SettingId::SupportStyle,
+        tab: ProcessTab::Support,
+        group: "Support",
+        label: "Support style / pattern",
+        key: "support_base_pattern",
+    },
+    SettingMeta {
+        id: SettingId::SupportTopZDistance,
+        tab: ProcessTab::Support,
+        group: "Advanced",
+        label: "Top Z distance",
+        key: "support_top_z_distance",
+    },
+    SettingMeta {
+        id: SettingId::SupportBottomZDistance,
+        tab: ProcessTab::Support,
+        group: "Advanced",
+        label: "Bottom Z distance",
+        key: "support_bottom_z_distance",
+    },
+    SettingMeta {
+        id: SettingId::SupportInterfaceLayers,
+        tab: ProcessTab::Support,
+        group: "Advanced",
+        label: "Top interface layers",
+        key: "support_interface_layers",
+    },
+    SettingMeta {
+        id: SettingId::RaftLayers,
+        tab: ProcessTab::Support,
+        group: "Raft",
+        label: "Raft layers",
+        key: "raft_layers",
+    },
     // --- Others ---
-    SettingMeta { id: SettingId::BrimType, tab: ProcessTab::Others, group: "Bed adhesion", label: "Brim type", key: "brim_type" },
-    SettingMeta { id: SettingId::BrimWidth, tab: ProcessTab::Others, group: "Bed adhesion", label: "Brim width", key: "brim_width" },
-    SettingMeta { id: SettingId::SkirtLoops, tab: ProcessTab::Others, group: "Bed adhesion", label: "Skirt loops", key: "skirt_loops" },
-    SettingMeta { id: SettingId::DraftShield, tab: ProcessTab::Others, group: "Bed adhesion", label: "Draft shield", key: "draft_shield" },
-    SettingMeta { id: SettingId::FuzzySkin, tab: ProcessTab::Others, group: "Special mode", label: "Fuzzy skin", key: "fuzzy_skin" },
-    SettingMeta { id: SettingId::FuzzySkinThickness, tab: ProcessTab::Others, group: "Special mode", label: "Fuzzy skin thickness", key: "fuzzy_skin_thickness" },
-    SettingMeta { id: SettingId::FuzzySkinPointDistance, tab: ProcessTab::Others, group: "Special mode", label: "Fuzzy skin point distance", key: "fuzzy_skin_point_distance" },
-    SettingMeta { id: SettingId::PrimeTowerEnable, tab: ProcessTab::Others, group: "Prime tower", label: "Enable prime tower", key: "enable_prime_tower" },
-    SettingMeta { id: SettingId::PrimeTowerWidth, tab: ProcessTab::Others, group: "Prime tower", label: "Prime tower width", key: "prime_tower_width" },
-    SettingMeta { id: SettingId::PrimeTowerVolume, tab: ProcessTab::Others, group: "Prime tower", label: "Prime volume", key: "filament_prime_volume" },
-    SettingMeta { id: SettingId::PrintSequence, tab: ProcessTab::Others, group: "Print sequence", label: "Print sequence (By layer / By object)", key: "print_sequence" },
-    SettingMeta { id: SettingId::FlushIntoInfill, tab: ProcessTab::Others, group: "Flush options", label: "Flush into objects' infill", key: "flush_into_infill" },
-    SettingMeta { id: SettingId::FlushIntoObjects, tab: ProcessTab::Others, group: "Flush options", label: "Flush into objects", key: "flush_into_objects" },
+    SettingMeta {
+        id: SettingId::BrimType,
+        tab: ProcessTab::Others,
+        group: "Bed adhesion",
+        label: "Brim type",
+        key: "brim_type",
+    },
+    SettingMeta {
+        id: SettingId::BrimWidth,
+        tab: ProcessTab::Others,
+        group: "Bed adhesion",
+        label: "Brim width",
+        key: "brim_width",
+    },
+    SettingMeta {
+        id: SettingId::SkirtLoops,
+        tab: ProcessTab::Others,
+        group: "Bed adhesion",
+        label: "Skirt loops",
+        key: "skirt_loops",
+    },
+    SettingMeta {
+        id: SettingId::DraftShield,
+        tab: ProcessTab::Others,
+        group: "Bed adhesion",
+        label: "Draft shield",
+        key: "draft_shield",
+    },
+    SettingMeta {
+        id: SettingId::FuzzySkin,
+        tab: ProcessTab::Others,
+        group: "Special mode",
+        label: "Fuzzy skin",
+        key: "fuzzy_skin",
+    },
+    SettingMeta {
+        id: SettingId::FuzzySkinThickness,
+        tab: ProcessTab::Others,
+        group: "Special mode",
+        label: "Fuzzy skin thickness",
+        key: "fuzzy_skin_thickness",
+    },
+    SettingMeta {
+        id: SettingId::FuzzySkinPointDistance,
+        tab: ProcessTab::Others,
+        group: "Special mode",
+        label: "Fuzzy skin point distance",
+        key: "fuzzy_skin_point_distance",
+    },
+    SettingMeta {
+        id: SettingId::PrimeTowerEnable,
+        tab: ProcessTab::Others,
+        group: "Prime tower",
+        label: "Enable prime tower",
+        key: "enable_prime_tower",
+    },
+    SettingMeta {
+        id: SettingId::PrimeTowerWidth,
+        tab: ProcessTab::Others,
+        group: "Prime tower",
+        label: "Prime tower width",
+        key: "prime_tower_width",
+    },
+    SettingMeta {
+        id: SettingId::PrimeTowerVolume,
+        tab: ProcessTab::Others,
+        group: "Prime tower",
+        label: "Prime volume",
+        key: "filament_prime_volume",
+    },
+    SettingMeta {
+        id: SettingId::PrintSequence,
+        tab: ProcessTab::Others,
+        group: "Print sequence",
+        label: "Print sequence (By layer / By object)",
+        key: "print_sequence",
+    },
+    SettingMeta {
+        id: SettingId::FlushIntoInfill,
+        tab: ProcessTab::Others,
+        group: "Flush options",
+        label: "Flush into objects' infill",
+        key: "flush_into_infill",
+    },
+    SettingMeta {
+        id: SettingId::FlushIntoObjects,
+        tab: ProcessTab::Others,
+        group: "Flush options",
+        label: "Flush into objects",
+        key: "flush_into_objects",
+    },
 ];
 
 /// Filter [`SETTING_CATALOG`] across all 5 tabs by label, key, group, or tab name.
@@ -846,27 +1200,45 @@ pub fn apply_float_setting(s: &mut SliceSettings, field: FloatSetting, value: f6
         FloatSetting::OuterWallLineWidth => s.outer_wall_line_width_mm = value.clamp(0.0, 1.20),
         FloatSetting::InnerWallLineWidth => s.inner_wall_line_width_mm = value.clamp(0.0, 1.20),
         FloatSetting::TopSurfaceLineWidth => s.top_surface_line_width_mm = value.clamp(0.0, 1.20),
-        FloatSetting::SparseInfillLineWidth => s.sparse_infill_line_width_mm = value.clamp(0.0, 1.20),
+        FloatSetting::SparseInfillLineWidth => {
+            s.sparse_infill_line_width_mm = value.clamp(0.0, 1.20)
+        }
         FloatSetting::IroningFlowPct => s.ironing_flow = (value / 100.0).clamp(0.01, 0.60),
         FloatSetting::IroningSpeed => s.ironing_speed_mm_s = value.clamp(5.0, 200.0),
-        FloatSetting::InfillWallOverlapPct => s.infill_wall_overlap = (value / 100.0).clamp(0.0, 0.50),
+        FloatSetting::InfillWallOverlapPct => {
+            s.infill_wall_overlap = (value / 100.0).clamp(0.0, 0.50)
+        }
         FloatSetting::InitialLayerSpeed => s.first_layer_speed_mm_s = value.clamp(5.0, 250.0),
         FloatSetting::OuterWallSpeed => s.print_speed_mm_s = value.clamp(10.0, 500.0),
         FloatSetting::InnerWallSpeed => s.inner_wall_speed_mm_s = value.clamp(10.0, 600.0),
         FloatSetting::SparseInfillSpeed => s.infill_speed_mm_s = value.clamp(10.0, 600.0),
-        FloatSetting::InternalSolidInfillSpeed => s.solid_infill_speed_mm_s = value.clamp(10.0, 500.0),
+        FloatSetting::InternalSolidInfillSpeed => {
+            s.solid_infill_speed_mm_s = value.clamp(10.0, 500.0)
+        }
         FloatSetting::TopSurfaceSpeed => s.top_surface_speed_mm_s = value.clamp(10.0, 400.0),
         FloatSetting::BridgeSpeed => s.bridge_speed_mm_s = value.clamp(5.0, 200.0),
         FloatSetting::TravelSpeed => s.travel_speed_mm_s = value.clamp(50.0, 1000.0),
-        FloatSetting::DefaultAcceleration => s.default_acceleration_mm_s2 = value.clamp(200.0, 25000.0),
-        FloatSetting::OuterWallAcceleration => s.outer_wall_acceleration_mm_s2 = value.clamp(0.0, 20000.0),
-        FloatSetting::InnerWallAcceleration => s.inner_wall_acceleration_mm_s2 = value.clamp(0.0, 20000.0),
-        FloatSetting::SupportThresholdAngle => s.support_threshold_angle_deg = value.clamp(0.0, 85.0),
+        FloatSetting::DefaultAcceleration => {
+            s.default_acceleration_mm_s2 = value.clamp(200.0, 25000.0)
+        }
+        FloatSetting::OuterWallAcceleration => {
+            s.outer_wall_acceleration_mm_s2 = value.clamp(0.0, 20000.0)
+        }
+        FloatSetting::InnerWallAcceleration => {
+            s.inner_wall_acceleration_mm_s2 = value.clamp(0.0, 20000.0)
+        }
+        FloatSetting::SupportThresholdAngle => {
+            s.support_threshold_angle_deg = value.clamp(0.0, 85.0)
+        }
         FloatSetting::SupportTopZDistance => s.support_top_z_distance_mm = value.clamp(0.0, 0.80),
-        FloatSetting::SupportBottomZDistance => s.support_bottom_z_distance_mm = value.clamp(0.0, 0.80),
+        FloatSetting::SupportBottomZDistance => {
+            s.support_bottom_z_distance_mm = value.clamp(0.0, 0.80)
+        }
         FloatSetting::BrimWidth => s.brim_width_mm = value.clamp(0.0, 25.0),
         FloatSetting::FuzzySkinThickness => s.fuzzy_skin_thickness_mm = value.clamp(0.05, 1.50),
-        FloatSetting::FuzzySkinPointDistance => s.fuzzy_skin_point_distance_mm = value.clamp(0.10, 2.50),
+        FloatSetting::FuzzySkinPointDistance => {
+            s.fuzzy_skin_point_distance_mm = value.clamp(0.10, 2.50)
+        }
         FloatSetting::PrimeTowerWidth => s.prime_tower_width_mm = value.clamp(10.0, 100.0),
         FloatSetting::PrimeTowerVolume => s.filament_prime_volume = value.clamp(5.0, 150.0),
     }
@@ -978,7 +1350,8 @@ pub fn smart_fill_triangles(mesh: &TriangleMesh, seed: usize, max_angle_deg: f32
             (v.z * 1000.0).round() as i64,
         )
     };
-    let mut edge_tris: HashMap<((i64, i64, i64), (i64, i64, i64)), Vec<usize>> = HashMap::new();
+    type QuantizedVertex = (i64, i64, i64);
+    let mut edge_tris: HashMap<(QuantizedVertex, QuantizedVertex), Vec<usize>> = HashMap::new();
     for (ti, tri) in mesh.indices.iter().enumerate() {
         let [a, b, c] = mesh.triangle(*tri);
         let ks = [q(a), q(b), q(c)];
@@ -1041,7 +1414,11 @@ impl crate::App {
             } else {
                 self.selected_object = self.selected_object.min(model.objects.len() - 1);
                 let vc = model.objects[self.selected_object].volumes.len();
-                self.selected_volume = if vc == 0 { 0 } else { self.selected_volume.min(vc - 1) };
+                self.selected_volume = if vc == 0 {
+                    0
+                } else {
+                    self.selected_volume.min(vc - 1)
+                };
             }
             if !model.plates.is_empty() {
                 self.plate = self.plate.min(model.plates.len() - 1);
@@ -1227,9 +1604,9 @@ impl crate::App {
             }
             PrepareExtMsg::DeletePlate(plate_idx) => {
                 self.push_undo_snapshot("Delete plate");
-                let deleted_len = self.model_mut().and_then(|model| {
-                    model.delete_plate(plate_idx).then_some(model.plates.len())
-                });
+                let deleted_len = self
+                    .model_mut()
+                    .and_then(|model| model.delete_plate(plate_idx).then_some(model.plates.len()));
                 if let Some(new_len) = deleted_len {
                     self.plate = self.plate.min(new_len.saturating_sub(1));
                     self.status = format!("Deleted Plate {}", plate_idx + 1);
@@ -1601,11 +1978,15 @@ impl crate::App {
             return;
         }
         match id {
-            SettingId::LayerHeight => apply_float_setting(&mut self.settings, FloatSetting::LayerHeight, val),
+            SettingId::LayerHeight => {
+                apply_float_setting(&mut self.settings, FloatSetting::LayerHeight, val)
+            }
             SettingId::InitialLayerHeight => {
                 apply_float_setting(&mut self.settings, FloatSetting::InitialLayerHeight, val)
             }
-            SettingId::LineWidth => apply_float_setting(&mut self.settings, FloatSetting::LineWidth, val),
+            SettingId::LineWidth => {
+                apply_float_setting(&mut self.settings, FloatSetting::LineWidth, val)
+            }
             SettingId::OuterWallLineWidth => {
                 apply_float_setting(&mut self.settings, FloatSetting::OuterWallLineWidth, val)
             }
@@ -1618,8 +1999,12 @@ impl crate::App {
             SettingId::SparseInfillLineWidth => {
                 apply_float_setting(&mut self.settings, FloatSetting::SparseInfillLineWidth, val)
             }
-            SettingId::IroningFlow => apply_float_setting(&mut self.settings, FloatSetting::IroningFlowPct, val),
-            SettingId::IroningSpeed => apply_float_setting(&mut self.settings, FloatSetting::IroningSpeed, val),
+            SettingId::IroningFlow => {
+                apply_float_setting(&mut self.settings, FloatSetting::IroningFlowPct, val)
+            }
+            SettingId::IroningSpeed => {
+                apply_float_setting(&mut self.settings, FloatSetting::IroningSpeed, val)
+            }
             SettingId::SparseInfillDensity => {
                 let frac = if val > 1.0 { val / 100.0 } else { val };
                 self.settings.infill_density = frac.clamp(0.0, 1.0);
@@ -1639,14 +2024,20 @@ impl crate::App {
             SettingId::SparseInfillSpeed => {
                 apply_float_setting(&mut self.settings, FloatSetting::SparseInfillSpeed, val)
             }
-            SettingId::InternalSolidInfillSpeed => {
-                apply_float_setting(&mut self.settings, FloatSetting::InternalSolidInfillSpeed, val)
-            }
+            SettingId::InternalSolidInfillSpeed => apply_float_setting(
+                &mut self.settings,
+                FloatSetting::InternalSolidInfillSpeed,
+                val,
+            ),
             SettingId::TopSurfaceSpeed => {
                 apply_float_setting(&mut self.settings, FloatSetting::TopSurfaceSpeed, val)
             }
-            SettingId::BridgeSpeed => apply_float_setting(&mut self.settings, FloatSetting::BridgeSpeed, val),
-            SettingId::TravelSpeed => apply_float_setting(&mut self.settings, FloatSetting::TravelSpeed, val),
+            SettingId::BridgeSpeed => {
+                apply_float_setting(&mut self.settings, FloatSetting::BridgeSpeed, val)
+            }
+            SettingId::TravelSpeed => {
+                apply_float_setting(&mut self.settings, FloatSetting::TravelSpeed, val)
+            }
             SettingId::DefaultAcceleration => {
                 apply_float_setting(&mut self.settings, FloatSetting::DefaultAcceleration, val)
             }
@@ -1665,16 +2056,22 @@ impl crate::App {
             SettingId::SupportTopZDistance => {
                 apply_float_setting(&mut self.settings, FloatSetting::SupportTopZDistance, val)
             }
-            SettingId::SupportBottomZDistance => {
-                apply_float_setting(&mut self.settings, FloatSetting::SupportBottomZDistance, val)
+            SettingId::SupportBottomZDistance => apply_float_setting(
+                &mut self.settings,
+                FloatSetting::SupportBottomZDistance,
+                val,
+            ),
+            SettingId::BrimWidth => {
+                apply_float_setting(&mut self.settings, FloatSetting::BrimWidth, val)
             }
-            SettingId::BrimWidth => apply_float_setting(&mut self.settings, FloatSetting::BrimWidth, val),
             SettingId::FuzzySkinThickness => {
                 apply_float_setting(&mut self.settings, FloatSetting::FuzzySkinThickness, val)
             }
-            SettingId::FuzzySkinPointDistance => {
-                apply_float_setting(&mut self.settings, FloatSetting::FuzzySkinPointDistance, val)
-            }
+            SettingId::FuzzySkinPointDistance => apply_float_setting(
+                &mut self.settings,
+                FloatSetting::FuzzySkinPointDistance,
+                val,
+            ),
             SettingId::PrimeTowerWidth => {
                 apply_float_setting(&mut self.settings, FloatSetting::PrimeTowerWidth, val)
             }
@@ -1716,14 +2113,19 @@ impl crate::App {
         } else {
             0.0
         };
-        let picked = ray_pick_point(&self.scene.mesh, origin, dir, snap)
-            .or_else(|| self.scene.camera.hit_z0(ndc_x, ndc_y, aspect).map(|p| (p, false)));
+        let picked = ray_pick_point(&self.scene.mesh, origin, dir, snap).or_else(|| {
+            self.scene
+                .camera
+                .hit_z0(ndc_x, ndc_y, aspect)
+                .map(|p| (p, false))
+        });
         let Some((pt, snapped)) = picked else {
             self.status = "Measure: no surface under cursor".into();
             return;
         };
         self.prepare_ext.measure_last_snapped = snapped;
-        if self.prepare_ext.measure_point_a.is_none() || self.prepare_ext.measure_point_b.is_some() {
+        if self.prepare_ext.measure_point_a.is_none() || self.prepare_ext.measure_point_b.is_some()
+        {
             self.prepare_ext.measure_point_a = Some(pt);
             self.prepare_ext.measure_point_b = None;
             self.prepare_ext.last_measurement = None;
@@ -2094,19 +2496,18 @@ impl crate::App {
         let tok = theme::tokens();
         let hits = search_settings(&self.process_search);
         if hits.is_empty() {
-            return column![
-                text(format!("No settings matching \"{}\"", self.process_search.trim()))
-                    .size(12)
-                    .color(tok.text_muted),
-            ]
+            return column![text(format!(
+                "No settings matching \"{}\"",
+                self.process_search.trim()
+            ))
+            .size(12)
+            .color(tok.text_muted),]
             .spacing(4)
             .into();
         }
-        let mut col = column![
-            text(format!("{} setting(s) found", hits.len()))
-                .size(11)
-                .color(tok.accent),
-        ]
+        let mut col = column![text(format!("{} setting(s) found", hits.len()))
+            .size(11)
+            .color(tok.accent),]
         .spacing(6);
 
         let mut last_header: Option<(ProcessTab, &str)> = None;
@@ -2195,7 +2596,12 @@ impl crate::App {
                 0.0..=1.00,
                 0.02,
                 s.outer_wall_line_width_mm,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::OuterWallLineWidth, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::OuterWallLineWidth,
+                        v,
+                    ))
+                },
             ),
             SettingId::InnerWallLineWidth => float_slider_with_input(
                 "Inner wall width",
@@ -2212,7 +2618,12 @@ impl crate::App {
                 0.0..=1.00,
                 0.02,
                 s.inner_wall_line_width_mm,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::InnerWallLineWidth, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::InnerWallLineWidth,
+                        v,
+                    ))
+                },
             ),
             SettingId::TopSurfaceLineWidth => float_slider_with_input(
                 "Top surface width",
@@ -2229,7 +2640,12 @@ impl crate::App {
                 0.0..=1.00,
                 0.02,
                 s.top_surface_line_width_mm,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::TopSurfaceLineWidth, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::TopSurfaceLineWidth,
+                        v,
+                    ))
+                },
             ),
             SettingId::SparseInfillLineWidth => float_slider_with_input(
                 "Sparse infill width",
@@ -2246,12 +2662,23 @@ impl crate::App {
                 0.0..=1.00,
                 0.02,
                 s.sparse_infill_line_width_mm,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::SparseInfillLineWidth, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::SparseInfillLineWidth,
+                        v,
+                    ))
+                },
             ),
             SettingId::WallGenerator => {
                 let opts = vec![
-                    Choice(WallGenerator::Classic, wall_generator_label(WallGenerator::Classic)),
-                    Choice(WallGenerator::Arachne, wall_generator_label(WallGenerator::Arachne)),
+                    Choice(
+                        WallGenerator::Classic,
+                        wall_generator_label(WallGenerator::Classic),
+                    ),
+                    Choice(
+                        WallGenerator::Arachne,
+                        wall_generator_label(WallGenerator::Arachne),
+                    ),
                 ];
                 labeled_pick(
                     "Wall generator",
@@ -2277,7 +2704,10 @@ impl crate::App {
             SettingId::ScarfSeam => {
                 let opts = vec![
                     Choice(SeamScarfType::None, scarf_type_label(SeamScarfType::None)),
-                    Choice(SeamScarfType::External, scarf_type_label(SeamScarfType::External)),
+                    Choice(
+                        SeamScarfType::External,
+                        scarf_type_label(SeamScarfType::External),
+                    ),
                     Choice(SeamScarfType::All, scarf_type_label(SeamScarfType::All)),
                 ];
                 column![
@@ -2303,10 +2733,22 @@ impl crate::App {
             }
             SettingId::IroningType => {
                 let opts = vec![
-                    Choice(IroningType::NoIroning, ironing_type_label(IroningType::NoIroning)),
-                    Choice(IroningType::TopSurfaces, ironing_type_label(IroningType::TopSurfaces)),
-                    Choice(IroningType::TopmostOnly, ironing_type_label(IroningType::TopmostOnly)),
-                    Choice(IroningType::AllSolid, ironing_type_label(IroningType::AllSolid)),
+                    Choice(
+                        IroningType::NoIroning,
+                        ironing_type_label(IroningType::NoIroning),
+                    ),
+                    Choice(
+                        IroningType::TopSurfaces,
+                        ironing_type_label(IroningType::TopSurfaces),
+                    ),
+                    Choice(
+                        IroningType::TopmostOnly,
+                        ironing_type_label(IroningType::TopmostOnly),
+                    ),
+                    Choice(
+                        IroningType::AllSolid,
+                        ironing_type_label(IroningType::AllSolid),
+                    ),
                 ];
                 labeled_pick(
                     "Ironing type",
@@ -2333,46 +2775,46 @@ impl crate::App {
             ),
             SettingId::ArcFitting => checkbox(s.enable_arc_fitting)
                 .label("Arc fitting (G2/G3)")
-                .on_toggle(|v| Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::EnableArcFitting, v)))
+                .on_toggle(|v| {
+                    Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::EnableArcFitting, v))
+                })
                 .style(theme::tick)
                 .into(),
             SettingId::AdaptiveLayerHeight => self.adaptive_lh_controls(),
-            SettingId::WallLoops => uint_stepper(
-                "Wall loops",
-                s.wall_loops,
-                1,
-                12,
-                Message::WallLoops,
-            ),
-            SettingId::TopShellLayers => uint_stepper(
-                "Top shell layers",
-                s.top_shell_layers,
-                0,
-                20,
-                |v| Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::TopShellLayers, v)),
-            ),
+            SettingId::WallLoops => {
+                uint_stepper("Wall loops", s.wall_loops, 1, 12, Message::WallLoops)
+            }
+            SettingId::TopShellLayers => {
+                uint_stepper("Top shell layers", s.top_shell_layers, 0, 20, |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::TopShellLayers, v))
+                })
+            }
             SettingId::TopSurfacePattern => {
                 let opts = surface_pattern_choices();
                 labeled_pick(
                     "Top surface pattern",
                     opts,
-                    Choice(s.top_surface_pattern, surface_pattern_label(s.top_surface_pattern)),
+                    Choice(
+                        s.top_surface_pattern,
+                        surface_pattern_label(s.top_surface_pattern),
+                    ),
                     |c| Message::PrepareExt(PrepareExtMsg::SetTopSurfacePattern(c.0)),
                 )
             }
-            SettingId::BottomShellLayers => uint_stepper(
-                "Bottom shell layers",
-                s.bottom_shell_layers,
-                0,
-                20,
-                |v| Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::BottomShellLayers, v)),
-            ),
+            SettingId::BottomShellLayers => {
+                uint_stepper("Bottom shell layers", s.bottom_shell_layers, 0, 20, |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::BottomShellLayers, v))
+                })
+            }
             SettingId::BottomSurfacePattern => {
                 let opts = surface_pattern_choices();
                 labeled_pick(
                     "Bottom surface pattern",
                     opts,
-                    Choice(s.bottom_surface_pattern, surface_pattern_label(s.bottom_surface_pattern)),
+                    Choice(
+                        s.bottom_surface_pattern,
+                        surface_pattern_label(s.bottom_surface_pattern),
+                    ),
                     |c| Message::PrepareExt(PrepareExtMsg::SetBottomSurfacePattern(c.0)),
                 )
             }
@@ -2405,11 +2847,18 @@ impl crate::App {
                 0.0..=50.0,
                 1.0,
                 s.infill_wall_overlap * 100.0,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::InfillWallOverlapPct, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::InfillWallOverlapPct,
+                        v,
+                    ))
+                },
             ),
             SettingId::DetectThinWalls => checkbox(s.detect_thin_wall)
                 .label("Detect thin walls")
-                .on_toggle(|v| Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::DetectThinWalls, v)))
+                .on_toggle(|v| {
+                    Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::DetectThinWalls, v))
+                })
                 .style(theme::tick)
                 .into(),
             SettingId::InitialLayerSpeed => float_slider(
@@ -2418,7 +2867,9 @@ impl crate::App {
                 10.0..=200.0,
                 5.0,
                 s.first_layer_speed_mm_s,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::InitialLayerSpeed, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::InitialLayerSpeed, v))
+                },
             ),
             SettingId::OuterWallSpeed => float_slider_with_input(
                 "Outer wall speed",
@@ -2448,7 +2899,9 @@ impl crate::App {
                 10.0..=600.0,
                 10.0,
                 s.infill_speed_mm_s,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::SparseInfillSpeed, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::SparseInfillSpeed, v))
+                },
             ),
             SettingId::InternalSolidInfillSpeed => float_slider(
                 "Internal solid infill",
@@ -2456,7 +2909,12 @@ impl crate::App {
                 10.0..=500.0,
                 10.0,
                 s.solid_infill_speed_mm_s,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::InternalSolidInfillSpeed, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::InternalSolidInfillSpeed,
+                        v,
+                    ))
+                },
             ),
             SettingId::TopSurfaceSpeed => float_slider(
                 "Top surface speed",
@@ -2468,7 +2926,9 @@ impl crate::App {
             ),
             SettingId::OverhangSlowdown => checkbox(s.enable_overhang_speed)
                 .label("Slow down for overhangs")
-                .on_toggle(|v| Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::EnableOverhangSpeed, v)))
+                .on_toggle(|v| {
+                    Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::EnableOverhangSpeed, v))
+                })
                 .style(theme::tick)
                 .into(),
             SettingId::BridgeSpeed => float_slider(
@@ -2497,23 +2957,44 @@ impl crate::App {
                 500.0..=20000.0,
                 250.0,
                 s.default_acceleration_mm_s2,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::DefaultAcceleration, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::DefaultAcceleration,
+                        v,
+                    ))
+                },
             ),
             SettingId::OuterWallAcceleration => float_slider(
                 "Outer wall accel",
-                fmt_auto_accel(s.outer_wall_acceleration_mm_s2, s.default_acceleration_mm_s2),
+                fmt_auto_accel(
+                    s.outer_wall_acceleration_mm_s2,
+                    s.default_acceleration_mm_s2,
+                ),
                 0.0..=20000.0,
                 250.0,
                 s.outer_wall_acceleration_mm_s2,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::OuterWallAcceleration, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::OuterWallAcceleration,
+                        v,
+                    ))
+                },
             ),
             SettingId::InnerWallAcceleration => float_slider(
                 "Inner wall accel",
-                fmt_auto_accel(s.inner_wall_acceleration_mm_s2, s.default_acceleration_mm_s2),
+                fmt_auto_accel(
+                    s.inner_wall_acceleration_mm_s2,
+                    s.default_acceleration_mm_s2,
+                ),
                 0.0..=20000.0,
                 250.0,
                 s.inner_wall_acceleration_mm_s2,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::InnerWallAcceleration, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::InnerWallAcceleration,
+                        v,
+                    ))
+                },
             ),
             SettingId::NozzleTemp => float_slider_with_input(
                 "Nozzle temp",
@@ -2532,12 +3013,9 @@ impl crate::App {
                 .into(),
             SettingId::SupportType => {
                 let current = SupportStyleChoice::from_settings(s);
-                labeled_pick(
-                    "Type",
-                    SupportStyleChoice::ALL.to_vec(),
-                    current,
-                    |v| Message::PrepareExt(PrepareExtMsg::SetSupportStyle(v)),
-                )
+                labeled_pick("Type", SupportStyleChoice::ALL.to_vec(), current, |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetSupportStyle(v))
+                })
             }
             SettingId::SupportThresholdAngle => float_slider_with_input(
                 "Threshold angle",
@@ -2547,26 +3025,57 @@ impl crate::App {
                 0.0..=85.0,
                 1.0,
                 s.support_threshold_angle_deg,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::SupportThresholdAngle, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::SupportThresholdAngle,
+                        v,
+                    ))
+                },
             ),
             SettingId::SupportOnBuildPlateOnly => checkbox(s.support_on_build_plate_only)
                 .label("On build plate only")
-                .on_toggle(|v| Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::SupportOnBuildPlateOnly, v)))
+                .on_toggle(|v| {
+                    Message::PrepareExt(PrepareExtMsg::SetBool(
+                        BoolSetting::SupportOnBuildPlateOnly,
+                        v,
+                    ))
+                })
                 .style(theme::tick)
                 .into(),
             SettingId::SupportStyle => {
                 let opts = vec![
-                    Choice(SupportBasePattern::Default, support_base_label(SupportBasePattern::Default)),
-                    Choice(SupportBasePattern::Rectilinear, support_base_label(SupportBasePattern::Rectilinear)),
-                    Choice(SupportBasePattern::RectilinearGrid, support_base_label(SupportBasePattern::RectilinearGrid)),
-                    Choice(SupportBasePattern::Honeycomb, support_base_label(SupportBasePattern::Honeycomb)),
-                    Choice(SupportBasePattern::Lightning, support_base_label(SupportBasePattern::Lightning)),
-                    Choice(SupportBasePattern::None, support_base_label(SupportBasePattern::None)),
+                    Choice(
+                        SupportBasePattern::Default,
+                        support_base_label(SupportBasePattern::Default),
+                    ),
+                    Choice(
+                        SupportBasePattern::Rectilinear,
+                        support_base_label(SupportBasePattern::Rectilinear),
+                    ),
+                    Choice(
+                        SupportBasePattern::RectilinearGrid,
+                        support_base_label(SupportBasePattern::RectilinearGrid),
+                    ),
+                    Choice(
+                        SupportBasePattern::Honeycomb,
+                        support_base_label(SupportBasePattern::Honeycomb),
+                    ),
+                    Choice(
+                        SupportBasePattern::Lightning,
+                        support_base_label(SupportBasePattern::Lightning),
+                    ),
+                    Choice(
+                        SupportBasePattern::None,
+                        support_base_label(SupportBasePattern::None),
+                    ),
                 ];
                 labeled_pick(
                     "Support style",
                     opts,
-                    Choice(s.support_base_pattern, support_base_label(s.support_base_pattern)),
+                    Choice(
+                        s.support_base_pattern,
+                        support_base_label(s.support_base_pattern),
+                    ),
                     |c| Message::PrepareExt(PrepareExtMsg::SetSupportBasePattern(c.0)),
                 )
             }
@@ -2576,7 +3085,12 @@ impl crate::App {
                 0.0..=0.60,
                 0.02,
                 s.support_top_z_distance_mm,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::SupportTopZDistance, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::SupportTopZDistance,
+                        v,
+                    ))
+                },
             ),
             SettingId::SupportBottomZDistance => float_slider(
                 "Bottom Z distance",
@@ -2584,28 +3098,37 @@ impl crate::App {
                 0.0..=0.60,
                 0.02,
                 s.support_bottom_z_distance_mm,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::SupportBottomZDistance, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::SupportBottomZDistance,
+                        v,
+                    ))
+                },
             ),
             SettingId::SupportInterfaceLayers => uint_stepper(
                 "Top interface layers",
                 s.support_interface_layers,
                 0,
                 6,
-                |v| Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::SupportInterfaceLayers, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetUint(
+                        UintSetting::SupportInterfaceLayers,
+                        v,
+                    ))
+                },
             ),
-            SettingId::RaftLayers => uint_stepper(
-                "Raft layers",
-                s.raft_layers,
-                0,
-                6,
-                |v| Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::RaftLayers, v)),
-            ),
+            SettingId::RaftLayers => uint_stepper("Raft layers", s.raft_layers, 0, 6, |v| {
+                Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::RaftLayers, v))
+            }),
             SettingId::BrimType => {
                 let opts = vec![
                     Choice(BrimType::AutoBrim, brim_type_label(BrimType::AutoBrim)),
                     Choice(BrimType::OuterOnly, brim_type_label(BrimType::OuterOnly)),
                     Choice(BrimType::InnerOnly, brim_type_label(BrimType::InnerOnly)),
-                    Choice(BrimType::OuterAndInner, brim_type_label(BrimType::OuterAndInner)),
+                    Choice(
+                        BrimType::OuterAndInner,
+                        brim_type_label(BrimType::OuterAndInner),
+                    ),
                     Choice(BrimType::NoBrim, brim_type_label(BrimType::NoBrim)),
                     Choice(BrimType::BrimEars, brim_type_label(BrimType::BrimEars)),
                 ];
@@ -2626,18 +3149,23 @@ impl crate::App {
                 s.brim_width_mm,
                 |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::BrimWidth, v)),
             ),
-            SettingId::SkirtLoops => uint_stepper(
-                "Skirt loops",
-                s.skirt_loops,
-                0,
-                10,
-                |v| Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::SkirtLoops, v)),
-            ),
+            SettingId::SkirtLoops => uint_stepper("Skirt loops", s.skirt_loops, 0, 10, |v| {
+                Message::PrepareExt(PrepareExtMsg::SetUint(UintSetting::SkirtLoops, v))
+            }),
             SettingId::DraftShield => {
                 let opts = vec![
-                    Choice(DraftShield::Disabled, draft_shield_label(DraftShield::Disabled)),
-                    Choice(DraftShield::Limited, draft_shield_label(DraftShield::Limited)),
-                    Choice(DraftShield::Enabled, draft_shield_label(DraftShield::Enabled)),
+                    Choice(
+                        DraftShield::Disabled,
+                        draft_shield_label(DraftShield::Disabled),
+                    ),
+                    Choice(
+                        DraftShield::Limited,
+                        draft_shield_label(DraftShield::Limited),
+                    ),
+                    Choice(
+                        DraftShield::Enabled,
+                        draft_shield_label(DraftShield::Enabled),
+                    ),
                 ];
                 labeled_pick(
                     "Draft shield",
@@ -2649,9 +3177,15 @@ impl crate::App {
             SettingId::FuzzySkin => {
                 let opts = vec![
                     Choice(FuzzySkinType::None, fuzzy_skin_label(FuzzySkinType::None)),
-                    Choice(FuzzySkinType::External, fuzzy_skin_label(FuzzySkinType::External)),
+                    Choice(
+                        FuzzySkinType::External,
+                        fuzzy_skin_label(FuzzySkinType::External),
+                    ),
                     Choice(FuzzySkinType::All, fuzzy_skin_label(FuzzySkinType::All)),
-                    Choice(FuzzySkinType::AllWalls, fuzzy_skin_label(FuzzySkinType::AllWalls)),
+                    Choice(
+                        FuzzySkinType::AllWalls,
+                        fuzzy_skin_label(FuzzySkinType::AllWalls),
+                    ),
                 ];
                 labeled_pick(
                     "Fuzzy skin",
@@ -2666,7 +3200,12 @@ impl crate::App {
                 0.05..=1.50,
                 0.05,
                 s.fuzzy_skin_thickness_mm,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::FuzzySkinThickness, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::FuzzySkinThickness,
+                        v,
+                    ))
+                },
             ),
             SettingId::FuzzySkinPointDistance => float_slider(
                 "Fuzzy point dist",
@@ -2674,11 +3213,18 @@ impl crate::App {
                 0.10..=2.00,
                 0.05,
                 s.fuzzy_skin_point_distance_mm,
-                |v| Message::PrepareExt(PrepareExtMsg::SetFloat(FloatSetting::FuzzySkinPointDistance, v)),
+                |v| {
+                    Message::PrepareExt(PrepareExtMsg::SetFloat(
+                        FloatSetting::FuzzySkinPointDistance,
+                        v,
+                    ))
+                },
             ),
             SettingId::PrimeTowerEnable => checkbox(s.enable_prime_tower)
                 .label("Enable prime tower")
-                .on_toggle(|v| Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::EnablePrimeTower, v)))
+                .on_toggle(|v| {
+                    Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::EnablePrimeTower, v))
+                })
                 .style(theme::tick)
                 .into(),
             SettingId::PrimeTowerWidth => float_slider(
@@ -2706,12 +3252,16 @@ impl crate::App {
             }
             SettingId::FlushIntoInfill => checkbox(s.flush_into_infill)
                 .label("Flush into objects' infill")
-                .on_toggle(|v| Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::FlushIntoInfill, v)))
+                .on_toggle(|v| {
+                    Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::FlushIntoInfill, v))
+                })
                 .style(theme::tick)
                 .into(),
             SettingId::FlushIntoObjects => checkbox(s.flush_into_objects)
                 .label("Flush into objects")
-                .on_toggle(|v| Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::FlushIntoObjects, v)))
+                .on_toggle(|v| {
+                    Message::PrepareExt(PrepareExtMsg::SetBool(BoolSetting::FlushIntoObjects, v))
+                })
                 .style(theme::tick)
                 .into(),
         }
@@ -2750,7 +3300,9 @@ impl crate::App {
                 button(text("Adaptive").size(11))
                     .padding([3, 8])
                     .style(|_, st| theme::quiet(st))
-                    .on_press(Message::PrepareExt(PrepareExtMsg::ComputeAdaptiveLayerHeight)),
+                    .on_press(Message::PrepareExt(
+                        PrepareExtMsg::ComputeAdaptiveLayerHeight
+                    )),
                 button(text("Reset").size(11))
                     .padding([3, 8])
                     .style(|_, st| theme::quiet(st))
@@ -2947,19 +3499,17 @@ impl crate::App {
             .into();
         };
 
-        let mut col = column![
-            row![
-                text("Plates & Objects")
-                    .size(theme::BODY_SIZE)
-                    .color(tok.text),
-                Space::new().width(Fill),
-                button(text("+ Plate").size(11))
-                    .padding([2, 6])
-                    .style(|_, st| theme::quiet(st))
-                    .on_press(Message::PrepareExt(PrepareExtMsg::AddPlate)),
-            ]
-            .align_y(Alignment::Center),
+        let mut col = column![row![
+            text("Plates & Objects")
+                .size(theme::BODY_SIZE)
+                .color(tok.text),
+            Space::new().width(Fill),
+            button(text("+ Plate").size(11))
+                .padding([2, 6])
+                .style(|_, st| theme::quiet(st))
+                .on_press(Message::PrepareExt(PrepareExtMsg::AddPlate)),
         ]
+        .align_y(Alignment::Center),]
         .spacing(5);
 
         let plate_count = model.plates.len().max(1);
@@ -2977,11 +3527,7 @@ impl crate::App {
                 button(
                     text(format!("{pname} ({})", obj_indices.len()))
                         .size(11)
-                        .color(if is_cur_plate {
-                            tok.warn
-                        } else {
-                            tok.text
-                        })
+                        .color(if is_cur_plate { tok.warn } else { tok.text })
                 )
                 .padding([2, 6])
                 .style(|_, st| theme::quiet(st))
@@ -3036,8 +3582,14 @@ impl crate::App {
                 col = col.push(
                     row![
                         mini_btn("Clone", Message::PrepareExt(PrepareExtMsg::CloneObject(oi))),
-                        mini_btn("Delete", Message::PrepareExt(PrepareExtMsg::DeleteObject(oi))),
-                        mini_btn("Split", Message::PrepareExt(PrepareExtMsg::SplitToObjects(oi))),
+                        mini_btn(
+                            "Delete",
+                            Message::PrepareExt(PrepareExtMsg::DeleteObject(oi))
+                        ),
+                        mini_btn(
+                            "Split",
+                            Message::PrepareExt(PrepareExtMsg::SplitToObjects(oi))
+                        ),
                     ]
                     .spacing(4),
                 );
@@ -3045,11 +3597,17 @@ impl crate::App {
                     row![
                         mini_btn(
                             "+Mod",
-                            Message::PrepareExt(PrepareExtMsg::AddModifier(oi, PrimitiveKind::Cube))
+                            Message::PrepareExt(PrepareExtMsg::AddModifier(
+                                oi,
+                                PrimitiveKind::Cube
+                            ))
                         ),
                         mini_btn(
                             "+Neg",
-                            Message::PrepareExt(PrepareExtMsg::AddNegative(oi, PrimitiveKind::Cube))
+                            Message::PrepareExt(PrepareExtMsg::AddNegative(
+                                oi,
+                                PrimitiveKind::Cube
+                            ))
                         ),
                         mini_btn(
                             "Cut",
@@ -3079,17 +3637,15 @@ impl crate::App {
                     } else {
                         vol.name.clone()
                     };
-                    let mut v_row = row![
-                        button(
-                            text(format!("    [{kind_tag}] {v_label}{dot}{hidden}"))
-                                .size(11)
-                                .color(if v_sel { Color::WHITE } else { tok.text_muted }),
-                        )
-                        .width(Fill)
-                        .padding([2, 6])
-                        .style(move |_, st| theme::process_tab(v_sel, st))
-                        .on_press(Message::SelectVolume(vi)),
-                    ]
+                    let mut v_row = row![button(
+                        text(format!("    [{kind_tag}] {v_label}{dot}{hidden}"))
+                            .size(11)
+                            .color(if v_sel { Color::WHITE } else { tok.text_muted }),
+                    )
+                    .width(Fill)
+                    .padding([2, 6])
+                    .style(move |_, st| theme::process_tab(v_sel, st))
+                    .on_press(Message::SelectVolume(vi)),]
                     .spacing(3)
                     .align_y(Alignment::Center);
                     if !vol.volume_type.is_model_part()
@@ -3144,7 +3700,11 @@ impl crate::App {
                     .get(i)
                     .copied()
                     .unwrap_or(0);
-                if phys == 1 { " [R]" } else { " [L]" }
+                if phys == 1 {
+                    " [R]"
+                } else {
+                    " [L]"
+                }
             } else {
                 ""
             };
@@ -3201,11 +3761,7 @@ impl crate::App {
                 "Overrides (global)".into()
             })
             .size(12)
-            .color(if ov_count > 0 {
-                tok.warn
-            } else {
-                tok.text
-            }),
+            .color(if ov_count > 0 { tok.warn } else { tok.text }),
             Space::new().width(Fill),
         ]
         .align_y(Alignment::Center);
@@ -3214,10 +3770,9 @@ impl crate::App {
                 button(text("Reset all").size(10))
                     .padding([2, 6])
                     .style(|_, st| theme::quiet(st))
-                    .on_press(Message::PrepareExt(PrepareExtMsg::ResetAllVolumeOverrides {
-                        object,
-                        volume,
-                    })),
+                    .on_press(Message::PrepareExt(
+                        PrepareExtMsg::ResetAllVolumeOverrides { object, volume },
+                    )),
             );
         }
 
@@ -3388,10 +3943,22 @@ impl crate::App {
             "ironing_type",
         ));
         let iron_opts = vec![
-            Choice(IroningType::NoIroning, ironing_type_label(IroningType::NoIroning)),
-            Choice(IroningType::TopSurfaces, ironing_type_label(IroningType::TopSurfaces)),
-            Choice(IroningType::TopmostOnly, ironing_type_label(IroningType::TopmostOnly)),
-            Choice(IroningType::AllSolid, ironing_type_label(IroningType::AllSolid)),
+            Choice(
+                IroningType::NoIroning,
+                ironing_type_label(IroningType::NoIroning),
+            ),
+            Choice(
+                IroningType::TopSurfaces,
+                ironing_type_label(IroningType::TopSurfaces),
+            ),
+            Choice(
+                IroningType::TopmostOnly,
+                ironing_type_label(IroningType::TopmostOnly),
+            ),
+            Choice(
+                IroningType::AllSolid,
+                ironing_type_label(IroningType::AllSolid),
+            ),
         ];
         col = col.push(
             pick_list(
@@ -3427,9 +3994,15 @@ impl crate::App {
         ));
         let fuzzy_opts = vec![
             Choice(FuzzySkinType::None, fuzzy_skin_label(FuzzySkinType::None)),
-            Choice(FuzzySkinType::External, fuzzy_skin_label(FuzzySkinType::External)),
+            Choice(
+                FuzzySkinType::External,
+                fuzzy_skin_label(FuzzySkinType::External),
+            ),
             Choice(FuzzySkinType::All, fuzzy_skin_label(FuzzySkinType::All)),
-            Choice(FuzzySkinType::AllWalls, fuzzy_skin_label(FuzzySkinType::AllWalls)),
+            Choice(
+                FuzzySkinType::AllWalls,
+                fuzzy_skin_label(FuzzySkinType::AllWalls),
+            ),
         ];
         col = col.push(
             pick_list(
@@ -3519,11 +4092,15 @@ impl crate::App {
                 f64::from(self.prepare_ext.primitive_size_mm),
                 |v| Message::PrepareExt(PrepareExtMsg::SetPrimitiveSize(v as f32)),
             ),
-            button(text(format!("Add {}", kind.label())).size(12).color(Color::WHITE))
-                .width(Fill)
-                .padding([4, 8])
-                .style(|_, st| theme::print_plate(st))
-                .on_press(Message::PrepareExt(PrepareExtMsg::AddPrimitive(kind))),
+            button(
+                text(format!("Add {}", kind.label()))
+                    .size(12)
+                    .color(Color::WHITE)
+            )
+            .width(Fill)
+            .padding([4, 8])
+            .style(|_, st| theme::print_plate(st))
+            .on_press(Message::PrepareExt(PrepareExtMsg::AddPrimitive(kind))),
         ]
         .spacing(6)
         .into()
@@ -3582,7 +4159,11 @@ impl crate::App {
                 .unwrap_or("#00AE42FF");
             let rgb = parse_hex_rgb_f32(colour_hex);
             let bg = Color::from_rgb(rgb[0], rgb[1], rgb[2]);
-            let border_col = if active { Color::WHITE } else { tok.card_border };
+            let border_col = if active {
+                Color::WHITE
+            } else {
+                tok.card_border
+            };
             swatches = swatches.push(
                 button(text(format!("{}", i + 1)).size(11).color(Color::WHITE))
                     .padding([4, 8])
@@ -3970,11 +4551,9 @@ fn override_row_header(
         text(if modified { "● " } else { "" })
             .size(11)
             .color(tok.warn),
-        text(label).size(11).color(if modified {
-            tok.text
-        } else {
-            tok.text_muted
-        }),
+        text(label)
+            .size(11)
+            .color(if modified { tok.text } else { tok.text_muted }),
         Space::new().width(Fill),
         text(val).size(11).color(tok.text),
     ]
@@ -3995,6 +4574,7 @@ fn override_row_header(
     r.into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn override_stepper(
     label: &'static str,
     modified: bool,
@@ -4012,11 +4592,9 @@ fn override_stepper(
         text(if modified { "● " } else { "" })
             .size(11)
             .color(tok.warn),
-        text(label).size(11).color(if modified {
-            tok.text
-        } else {
-            tok.text_muted
-        }),
+        text(label)
+            .size(11)
+            .color(if modified { tok.text } else { tok.text_muted }),
         Space::new().width(Fill),
         button(text("-").size(10))
             .padding([1, 6])
@@ -4070,12 +4648,14 @@ fn override_bool_row(
             .color(tok.warn),
         checkbox(value)
             .label(label)
-            .on_toggle(move |v| Message::PrepareExt(PrepareExtMsg::SetVolumeOverride {
-                object,
-                volume,
-                key: key.into(),
-                value: if v { "1".into() } else { "0".into() },
-            }))
+            .on_toggle(
+                move |v| Message::PrepareExt(PrepareExtMsg::SetVolumeOverride {
+                    object,
+                    volume,
+                    key: key.into(),
+                    value: if v { "1".into() } else { "0".into() },
+                })
+            )
             .style(theme::tick),
         Space::new().width(Fill),
     ]
@@ -4098,10 +4678,22 @@ fn override_bool_row(
 
 fn surface_pattern_choices() -> Vec<Choice<SurfacePattern>> {
     vec![
-        Choice(SurfacePattern::Rectilinear, surface_pattern_label(SurfacePattern::Rectilinear)),
-        Choice(SurfacePattern::Monotonic, surface_pattern_label(SurfacePattern::Monotonic)),
-        Choice(SurfacePattern::MonotonicLine, surface_pattern_label(SurfacePattern::MonotonicLine)),
-        Choice(SurfacePattern::Concentric, surface_pattern_label(SurfacePattern::Concentric)),
+        Choice(
+            SurfacePattern::Rectilinear,
+            surface_pattern_label(SurfacePattern::Rectilinear),
+        ),
+        Choice(
+            SurfacePattern::Monotonic,
+            surface_pattern_label(SurfacePattern::Monotonic),
+        ),
+        Choice(
+            SurfacePattern::MonotonicLine,
+            surface_pattern_label(SurfacePattern::MonotonicLine),
+        ),
+        Choice(
+            SurfacePattern::Concentric,
+            surface_pattern_label(SurfacePattern::Concentric),
+        ),
     ]
 }
 
@@ -4263,7 +4855,7 @@ mod tests {
 
     #[test]
     fn app_prepare_ext_crud_cut_overrides_and_undo_redo() {
-        let mut app = crate::App::new("test".into());
+        let mut app = crate::App::new_for_gui_test();
         let initial_objs = app.model.as_ref().map(|m| m.objects.len()).unwrap_or(0);
         assert_eq!(initial_objs, 1);
 
@@ -4322,7 +4914,7 @@ mod tests {
 
     #[test]
     fn bed_type_and_typed_setting_draft_update_settings() {
-        let mut app = crate::App::new("test".into());
+        let mut app = crate::App::new_for_gui_test();
         let _ = app.update(Message::PrepareExt(PrepareExtMsg::SetBedType(
             "Textured PEI Plate".into(),
         )));

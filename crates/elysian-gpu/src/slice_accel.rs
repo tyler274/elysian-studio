@@ -114,7 +114,9 @@ pub fn slice_volumes_with_gpu_or_cpu(
             Err(err) => {
                 tracing::warn!("Vulkan volume plane failed ({err}); CPU plane for one mesh");
                 zs.iter()
-                    .map(|&z| elysian_geom::union_polygons(&elysian_slicer::slice_at_z(mesh, z as f32)))
+                    .map(|&z| {
+                        elysian_geom::union_polygons(&elysian_slicer::slice_at_z(mesh, z as f32))
+                    })
                     .collect()
             }
         }

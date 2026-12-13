@@ -212,6 +212,7 @@ pub enum PrintModalMsg {
     AutoMapNozzles,
     AutoMapNozzlesResult(Result<Vec<i32>, String>),
     Export3mf,
+    ExportAllPlates3mf,
     ConfirmSend,
 }
 
@@ -300,7 +301,11 @@ impl PrintModalState {
                 name: "Bambu PLA Basic".into(),
                 material: "PLA".into(),
                 color_hex: "#00AE42".into(),
-                ams_tray_index: if self.use_ams { 0 } else { EXTERNAL_SPOOL_INDEX },
+                ams_tray_index: if self.use_ams {
+                    0
+                } else {
+                    EXTERNAL_SPOOL_INDEX
+                },
                 nozzle: NozzleChoice::Right,
             });
         }
@@ -382,12 +387,7 @@ impl PrintModalState {
                     format!("AMS HT {} ({mat})", t.ams_id - 127)
                 } else {
                     let unit_letter = char::from(b'A' + (t.ams_id % 26));
-                    format!(
-                        "AMS {} · {}{} ({mat})",
-                        t.ams_id + 1,
-                        unit_letter,
-                        t.id + 1
-                    )
+                    format!("AMS {} · {}{} ({mat})", t.ams_id + 1, unit_letter, t.id + 1)
                 };
                 out.push(AmsTrayChoice {
                     index: linear,
@@ -574,11 +574,8 @@ impl PrintModalState {
                     .color(tok.text_muted),
             );
             if !self.auto_nozzle_status.is_empty() {
-                mapping_col = mapping_col.push(
-                    text(&self.auto_nozzle_status)
-                        .size(10)
-                        .color(tok.preview),
-                );
+                mapping_col =
+                    mapping_col.push(text(&self.auto_nozzle_status).size(10).color(tok.preview));
             }
         }
 
@@ -769,10 +766,22 @@ impl PrintModalState {
         }
 
         let footer = row![
-            button(text("Export .gcode.3mf").size(12).color(tok.text))
-                .padding([7, 12])
-                .style(|_, s| theme::quiet(s))
-                .on_press(PrintModalMsg::Export3mf),
+            button(
+                text("Export Current Plate (.gcode.3mf)")
+                    .size(11)
+                    .color(tok.text)
+            )
+            .padding([7, 10])
+            .style(|_, s| theme::quiet(s))
+            .on_press(PrintModalMsg::Export3mf),
+            button(
+                text("Export All Sliced Plates (.gcode.3mf)")
+                    .size(11)
+                    .color(tok.text)
+            )
+            .padding([7, 10])
+            .style(|_, s| theme::quiet(s))
+            .on_press(PrintModalMsg::ExportAllPlates3mf),
             Space::new().width(Fill),
             button(text("Cancel").size(12).color(tok.text))
                 .padding([7, 14])
@@ -844,11 +853,11 @@ fn transport_btn<'a>(
 ) -> Element<'a, PrintModalMsg> {
     let tok = theme::tokens();
     let selected = policy == active;
-    button(
-        text(label)
-            .size(12)
-            .color(if selected { Color::WHITE } else { tok.text_muted }),
-    )
+    button(text(label).size(12).color(if selected {
+        Color::WHITE
+    } else {
+        tok.text_muted
+    }))
     .padding([5, 12])
     .width(Fill)
     .style(move |_, s| theme::notebook_tab(selected, tok.accent, s))
@@ -880,7 +889,12 @@ mod tests {
             PrintTransportPolicy::TryLanFirst,
             &[
                 ("Bambu PLA Basic".into(), "PLA".into(), "#00AE42".into(), 0),
-                ("Bambu Support W".into(), "PLA-S".into(), "#FFFFFF".into(), 1),
+                (
+                    "Bambu Support W".into(),
+                    "PLA-S".into(),
+                    "#FFFFFF".into(),
+                    1,
+                ),
             ],
             &[0, 512],
             &ams,
@@ -891,8 +905,14 @@ mod tests {
         assert_eq!(
             modal.ams_mapping2(),
             vec![
-                AmsSlotPair { ams_id: 0, slot_id: 0 },
-                AmsSlotPair { ams_id: 128, slot_id: 0 },
+                AmsSlotPair {
+                    ams_id: 0,
+                    slot_id: 0
+                },
+                AmsSlotPair {
+                    ams_id: 128,
+                    slot_id: 0
+                },
             ]
         );
         // Logical extruder 0 -> Physical Left (1), Logical extruder 1 -> Physical Right (0)

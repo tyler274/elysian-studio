@@ -25,12 +25,12 @@ use elysian_io::{load_3mf_timed, load_model, read_3mf_thumbnail};
 use elysian_protocol::{
     bind, camera_serial_from_bind, capture_chamber, cloud_print, default_config_dir, hms,
     import_studio, install_app_cert, jpeg_to_frame, load_cloud_session, load_from_dir,
-    load_lan_codes, load_spools, mqtt, pack_gcode_3mf, pack_sliced_3mf, peek_peer_cn,
-    presets_sync, refresh_catalog, save_cloud_session, send_gcode_line,
-    stream_ttcode_frames_with_opts, tunnel6000, CameraFrameStats, ChamberCapture, CloudApi,
-    CloudBackend, CloudSession, LanBackend, LoginResult, MqttSession, PlatePackInput,
-    ProjectFileOpts, SessionConfig, SessionEvent, SessionSnapshot, SliceFilamentInfo,
-    SliceObjectInfo, Sliced3mfInput, TransportMode, TutkPathMode, LAN_MQTT_PORT,
+    load_lan_codes, load_spools, mqtt, pack_gcode_3mf, pack_sliced_3mf, peek_peer_cn, presets_sync,
+    refresh_catalog, save_cloud_session, send_gcode_line, stream_ttcode_frames_with_opts,
+    tunnel6000, CameraFrameStats, ChamberCapture, CloudApi, CloudBackend, CloudSession, LanBackend,
+    LoginResult, MqttSession, PlatePackInput, ProjectFileOpts, SessionConfig, SessionEvent,
+    SessionSnapshot, SliceFilamentInfo, SliceObjectInfo, Sliced3mfInput, TransportMode,
+    TutkPathMode, LAN_MQTT_PORT,
 };
 use elysian_slicer::{
     check_print_path_conflicts, slice_mesh, slice_mesh_with_profile, slice_objects_parallel,
@@ -1047,14 +1047,8 @@ fn run() -> Result<(), CliError> {
                     .as_ref()
                     .cloned()
                     .unwrap_or_else(|| process_gcode_moves(&gcode, &slice_settings));
-                let sliced_input = build_cli_sliced_3mf_input(
-                    &input,
-                    &model,
-                    &slice_settings,
-                    plate,
-                    &gcode,
-                    &tp,
-                );
+                let sliced_input =
+                    build_cli_sliced_3mf_input(&input, &model, &slice_settings, plate, &gcode, &tp);
                 let archive = pack_sliced_3mf(&sliced_input)
                     .map_err(|err| CliError::Message(err.to_string()))?;
                 std::fs::write(&pkg_path, &archive)?;
@@ -1065,8 +1059,7 @@ fn run() -> Result<(), CliError> {
                 );
             }
             if stats {
-                let tp = toolpath
-                    .unwrap_or_else(|| process_gcode_moves(&gcode, &slice_settings));
+                let tp = toolpath.unwrap_or_else(|| process_gcode_moves(&gcode, &slice_settings));
                 print_toolpath_stats(&tp);
             }
         }
@@ -1474,7 +1467,8 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
             let target = resolve_target(&host, &code, &serial, true, true)?;
             if target.host.is_empty() || target.code.is_empty() {
                 return Err(CliError::Message(
-                    "device sdcard-print needs LAN --host and --code (or reachable LAN printer)".into(),
+                    "device sdcard-print needs LAN --host and --code (or reachable LAN printer)"
+                        .into(),
                 ));
             }
             params.dev_id = target.serial.clone();
@@ -1613,8 +1607,8 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
             }
 
             let main_3mf = load_or_pack_print_3mf(&file)?;
-            let need_lan = transport_policy != cloud_print::PrintTransportPolicy::CloudOnly
-                || use_lan_channel;
+            let need_lan =
+                transport_policy != cloud_print::PrintTransportPolicy::CloudOnly || use_lan_channel;
             let target = if need_lan {
                 resolve_target(&host, &code, &effective_serial, true, false)?
             } else {
@@ -1827,8 +1821,7 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
         } => {
             let dir = default_config_dir();
             if refresh {
-                refresh_catalog(&dir, &lang)
-                    .map_err(|err| CliError::Message(err.to_string()))?;
+                refresh_catalog(&dir, &lang).map_err(|err| CliError::Message(err.to_string()))?;
                 println!("HMS catalog cached under {}/hms/", dir.display());
             }
             if let Some(raw_code) = decode {
@@ -1919,7 +1912,11 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
             println!(
                 "device={}  transport={transport}  ota_version={}",
                 target.serial,
-                if ota_ver.is_empty() { "unknown" } else { &ota_ver }
+                if ota_ver.is_empty() {
+                    "unknown"
+                } else {
+                    &ota_ver
+                }
             );
             if modules.is_empty() {
                 println!("no module versions returned by info.get_version");
@@ -1957,8 +1954,7 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
         DeviceCommand::Filaments { id, config, local } => {
             let dir = default_config_dir();
             if local {
-                let spools =
-                    load_spools(&dir).map_err(|err| CliError::Message(err.to_string()))?;
+                let spools = load_spools(&dir).map_err(|err| CliError::Message(err.to_string()))?;
                 print_filament_spools(&spools, id.as_deref());
                 return Ok(());
             }
@@ -2002,7 +1998,11 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
                         p.setting_id,
                         p.name,
                         p.version,
-                        if p.base_id.is_empty() { "-" } else { &p.base_id },
+                        if p.base_id.is_empty() {
+                            "-"
+                        } else {
+                            &p.base_id
+                        },
                         if p.filament_id.is_empty() {
                             "-"
                         } else {
@@ -2030,9 +2030,7 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
                 println!("{detail:#}");
             } else {
                 let resp = api
-                    .with_retry(|api| {
-                        api.get_user_tasks(serial.as_deref(), status, offset, limit)
-                    })
+                    .with_retry(|api| api.get_user_tasks(serial.as_deref(), status, offset, limit))
                     .map_err(|err| CliError::Message(err.to_string()))?;
                 persist_api_tokens(&dir, &session, &api)?;
                 println!(
@@ -2122,7 +2120,12 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
                 .map_err(|err| CliError::Message(err.to_string()))?;
             println!(
                 "dev_id={}  model={}  name={}  version={}  bind={}  connect={}",
-                det.dev_id, det.model_id, det.dev_name, det.version, det.bind_state, det.connect_type
+                det.dev_id,
+                det.model_id,
+                det.dev_name,
+                det.version,
+                det.bind_state,
+                det.connect_type
             );
         }
         DeviceCommand::Logout { local_only } => {
@@ -2169,12 +2172,8 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
                     "Waiting on {} (Studio ticket callback)…",
                     elysian_protocol::oauth_callback_url()
                 );
-                elysian_protocol::oauth_login(
-                    &region,
-                    !no_open,
-                    Duration::from_secs(1200),
-                )
-                .map_err(|err| CliError::Message(err.to_string()))?
+                elysian_protocol::oauth_login(&region, !no_open, Duration::from_secs(1200))
+                    .map_err(|err| CliError::Message(err.to_string()))?
             } else {
                 let account = account
                     .ok_or_else(|| CliError::Message("login needs --account or --oauth".into()))?;
@@ -2351,9 +2350,8 @@ fn slice_file_with_options(
         let results = if opts.adaptive_layer_height {
             let mut out = Vec::with_capacity(per_object.len());
             for vols in &per_object {
-                let mesh = merged_part_mesh(vols).ok_or_else(|| {
-                    CliError::Message("object has no printable triangles".into())
-                })?;
+                let mesh = merged_part_mesh(vols)
+                    .ok_or_else(|| CliError::Message("object has no printable triangles".into()))?;
                 let profile = LayerHeightProfile::adaptive_for_mesh(
                     &mesh,
                     settings,
@@ -2565,8 +2563,10 @@ fn render_cli_plate_thumbnail(
         if let Some(aabb) = vol.mesh.aabb() {
             let x0 = (((aabb.min.x - bed_min_x) / bw).clamp(0.0, 1.0) * (w - 1) as f32) as u32;
             let x1 = (((aabb.max.x - bed_min_x) / bw).clamp(0.0, 1.0) * (w - 1) as f32) as u32;
-            let y0 = ((1.0 - ((aabb.max.y - bed_min_y) / bh).clamp(0.0, 1.0)) * (h - 1) as f32) as u32;
-            let y1 = ((1.0 - ((aabb.min.y - bed_min_y) / bh).clamp(0.0, 1.0)) * (h - 1) as f32) as u32;
+            let y0 =
+                ((1.0 - ((aabb.max.y - bed_min_y) / bh).clamp(0.0, 1.0)) * (h - 1) as f32) as u32;
+            let y1 =
+                ((1.0 - ((aabb.min.y - bed_min_y) / bh).clamp(0.0, 1.0)) * (h - 1) as f32) as u32;
             for py in y0.min(y1)..=y0.max(y1).min(h - 1) {
                 for px in x0.min(x1)..=x0.max(x1).min(w - 1) {
                     let idx = ((py * w + px) * 4) as usize;
@@ -2678,8 +2678,8 @@ fn build_cli_sliced_3mf_input(
     if filaments.is_empty() {
         let len_m = tp.summary.filament_mm / 1000.0;
         let radius_mm = settings.filament_diameter_mm.max(1.0) * 0.5;
-        let vol_cm3 = (std::f64::consts::PI * radius_mm * radius_mm * tp.summary.filament_mm)
-            / 1000.0;
+        let vol_cm3 =
+            (std::f64::consts::PI * radius_mm * radius_mm * tp.summary.filament_mm) / 1000.0;
         let density = if settings.filament_density_g_cm3 > 0.0 {
             settings.filament_density_g_cm3
         } else {
@@ -2934,16 +2934,13 @@ fn resolve_target(
         }
     }
 
-    let need_bind_lookup =
-        (code.is_empty() || serial.is_empty() || (!explicit_serial && serial == cloud.serial && !lan_codes.contains_key(&serial)))
-            && cloud.has_bearer();
+    let need_bind_lookup = (code.is_empty()
+        || serial.is_empty()
+        || (!explicit_serial && serial == cloud.serial && !lan_codes.contains_key(&serial)))
+        && cloud.has_bearer();
     if need_bind_lookup {
-        let mut api = CloudApi::new(
-            &cloud.region,
-            &cloud.access_token,
-            &cloud.refresh_token,
-        )
-        .with_user_id(&cloud.user_id);
+        let mut api = CloudApi::new(&cloud.region, &cloud.access_token, &cloud.refresh_token)
+            .with_user_id(&cloud.user_id);
         if let Ok(devs) = api.with_retry(|api| api.list_devices()) {
             let _ = persist_api_tokens(&dir, &cloud, &api);
             if !explicit_serial {
@@ -2960,9 +2957,7 @@ fn resolve_target(
             if code.is_empty() {
                 if let Some(c) = lan_codes.get(&serial) {
                     code = c.clone();
-                } else if let Some(d) = devs
-                    .iter()
-                    .find(|d| d.dev_id.eq_ignore_ascii_case(&serial))
+                } else if let Some(d) = devs.iter().find(|d| d.dev_id.eq_ignore_ascii_case(&serial))
                 {
                     if !d.access_code.is_empty() {
                         code = d.access_code.clone();
@@ -3018,7 +3013,9 @@ fn build_session_config(
         cfg.lan_host = Some(target.host.clone());
         cfg.lan_access_code = Some(target.code.clone());
     }
-    if mode != SessionLegMode::LanOnly && target.cloud.has_bearer() && !target.cloud.user_id.is_empty()
+    if mode != SessionLegMode::LanOnly
+        && target.cloud.has_bearer()
+        && !target.cloud.user_id.is_empty()
     {
         let mut c = target.cloud.clone();
         c.serial = target.serial.clone();
@@ -3329,7 +3326,9 @@ fn print_full_telemetry(st: &MachineState, ams: &AmsState, transport: &str) {
         };
         println!(
             "extruders: count={}  active={} ({})  target={}  switch_state={}  busy_loading={}",
-            st.extruders.total_count.max(st.extruders.extruders.len() as u8),
+            st.extruders
+                .total_count
+                .max(st.extruders.extruders.len() as u8),
             st.extruders.current_extruder,
             active_name,
             st.extruders.target_extruder,
@@ -3384,11 +3383,23 @@ fn print_full_telemetry(st: &MachineState, ams: &AmsState, transport: &str) {
                 "  toolhead[{}]: {:.1}mm {}  empty={}  color={}  wear={:.1}  fila={}",
                 slot.id,
                 slot.diameter,
-                if slot.nozzle_type.is_empty() { "-" } else { &slot.nozzle_type },
+                if slot.nozzle_type.is_empty() {
+                    "-"
+                } else {
+                    &slot.nozzle_type
+                },
                 slot.empty,
-                if slot.color.is_empty() { "-" } else { &slot.color },
+                if slot.color.is_empty() {
+                    "-"
+                } else {
+                    &slot.color
+                },
                 slot.wear,
-                if slot.fila_id.is_empty() { "-" } else { &slot.fila_id }
+                if slot.fila_id.is_empty() {
+                    "-"
+                } else {
+                    &slot.fila_id
+                }
             );
         }
         for slot in &st.nozzle_rack.rack {
@@ -3396,11 +3407,23 @@ fn print_full_telemetry(st: &MachineState, ams: &AmsState, transport: &str) {
                 "  rack[{}]:     {:.1}mm {}  empty={}  color={}  wear={:.1}  fila={}",
                 slot.id,
                 slot.diameter,
-                if slot.nozzle_type.is_empty() { "-" } else { &slot.nozzle_type },
+                if slot.nozzle_type.is_empty() {
+                    "-"
+                } else {
+                    &slot.nozzle_type
+                },
                 slot.empty,
-                if slot.color.is_empty() { "-" } else { &slot.color },
+                if slot.color.is_empty() {
+                    "-"
+                } else {
+                    &slot.color
+                },
                 slot.wear,
-                if slot.fila_id.is_empty() { "-" } else { &slot.fila_id }
+                if slot.fila_id.is_empty() {
+                    "-"
+                } else {
+                    &slot.fila_id
+                }
             );
         }
     }
@@ -3606,11 +3629,7 @@ fn print_hms_catalog_header(cat: &hms::HmsCatalog) {
     );
 }
 
-fn decode_offline_hms_code(
-    cat: &hms::HmsCatalog,
-    raw: &str,
-    serial: &str,
-) -> Result<(), CliError> {
+fn decode_offline_hms_code(cat: &hms::HmsCatalog, raw: &str, serial: &str) -> Result<(), CliError> {
     let hex: String = raw
         .trim()
         .trim_start_matches("0x")
@@ -3741,6 +3760,7 @@ fn force_lan_flag(lan: bool) -> bool {
     lan
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_camera_capture(
     host: &str,
     code: &str,
@@ -3819,9 +3839,7 @@ fn run_camera_capture(
         let first_s = first_at
             .map(|t| t.duration_since(started).as_secs_f64())
             .unwrap_or(0.0);
-        let stream_s = first_at
-            .map(|t| t.elapsed().as_secs_f64())
-            .unwrap_or(0.0);
+        let stream_s = first_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
         let fps = if count > 1 && stream_s > 0.01 {
             (count - 1) as f64 / stream_s
         } else {
@@ -3833,28 +3851,32 @@ fn run_camera_capture(
         Ok((frame, last_stats, count, first_s, fps))
     };
 
-    let capture_lan = |h: &str, c: &str, s: &str| -> Result<(ChamberCapture, &'static str), CliError> {
-        let target = resolve_target(h, c, s, true, true)?;
-        if target.host.is_empty() || target.code.is_empty() {
-            return Err(CliError::Message(
-                "LAN camera requires --host and --code (or reachable LAN printer)".into(),
-            ));
-        }
-        let cap = capture_chamber(&target.host, &target.code)
-            .map_err(|err| CliError::Message(err.to_string()))?;
-        let transport = match &cap {
-            ChamberCapture::Frame(_) => "rtsps",
-            ChamberCapture::Jpeg(_) => "mjpeg",
-            ChamberCapture::Rtsps { .. } => "rtsps-sdp",
+    let capture_lan =
+        |h: &str, c: &str, s: &str| -> Result<(ChamberCapture, &'static str), CliError> {
+            let target = resolve_target(h, c, s, true, true)?;
+            if target.host.is_empty() || target.code.is_empty() {
+                return Err(CliError::Message(
+                    "LAN camera requires --host and --code (or reachable LAN printer)".into(),
+                ));
+            }
+            let cap = capture_chamber(&target.host, &target.code)
+                .map_err(|err| CliError::Message(err.to_string()))?;
+            let transport = match &cap {
+                ChamberCapture::Frame(_) => "rtsps",
+                ChamberCapture::Jpeg(_) => "mjpeg",
+                ChamberCapture::Rtsps { .. } => "rtsps-sdp",
+            };
+            Ok((cap, transport))
         };
-        Ok((cap, transport))
-    };
 
-    let write_cloud_frame =
-        |frame: &Frame, stats: CameraFrameStats, count: usize, first_s: f64, fps: f64| {
-            let transport = stats.transport.map(|t| t.label()).unwrap_or("Cloud TUTK");
-            if count > 1 {
-                println!(
+    let write_cloud_frame = |frame: &Frame,
+                             stats: CameraFrameStats,
+                             count: usize,
+                             first_s: f64,
+                             fps: f64| {
+        let transport = stats.transport.map(|t| t.label()).unwrap_or("Cloud TUTK");
+        if count > 1 {
+            println!(
                     "streamed {count} frames ({}x{}) via {transport} · first_frame={first_s:.2}s · {fps:.1} fps · fec_rec={} fec_lost={} dropped={}",
                     frame.width,
                     frame.height,
@@ -3862,9 +3884,9 @@ fn run_camera_capture(
                     stats.fec_lost,
                     stats.frames_dropped,
                 );
-            }
-            write_frame_output(output, frame, transport)
-        };
+        }
+        write_frame_output(output, frame, transport)
+    };
 
     if force_cloud {
         let (frame, stats, count, first_s, fps) = capture_tutk(serial, code, host)?;
@@ -4149,11 +4171,7 @@ fn parse_object_ids(raw: &str) -> Result<Vec<u32>, CliError> {
         .collect()
 }
 
-fn persist_api_tokens(
-    dir: &Path,
-    previous: &CloudSession,
-    api: &CloudApi,
-) -> Result<(), CliError> {
+fn persist_api_tokens(dir: &Path, previous: &CloudSession, api: &CloudApi) -> Result<(), CliError> {
     if api.access_token == previous.access_token && api.refresh_token == previous.refresh_token {
         return Ok(());
     }
@@ -4397,15 +4415,9 @@ mod tests {
             }
         ));
 
-        let prev = Cli::try_parse_from([
-            "elysian-cli",
-            "device",
-            "files",
-            "preview",
-            "-o",
-            "bed.jpg",
-        ])
-        .expect("files preview");
+        let prev =
+            Cli::try_parse_from(["elysian-cli", "device", "files", "preview", "-o", "bed.jpg"])
+                .expect("files preview");
         assert!(matches!(
             prev.command,
             Commands::Device {

@@ -4,7 +4,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use elysian_preview::{ColorScheme, ExtrusionRole, PreviewVisibility, ToolpathBuffer, ToolpathMove};
+use elysian_preview::{
+    ColorScheme, ExtrusionRole, PreviewVisibility, ToolpathBuffer, ToolpathMove,
+};
 use glam::Vec3;
 use rayon::prelude::*;
 
@@ -49,11 +51,7 @@ impl Default for ToolpathGpuMesh {
 impl ToolpathGpuMesh {
     /// Build volumetric 3D tubes, distinct markers (`Retract`/`Unretract`/`Wipe`/`Seam`),
     /// and thin travel lines for all moves matching `visibility`, colored by `scheme`.
-    pub fn build(
-        buf: &ToolpathBuffer,
-        visibility: PreviewVisibility,
-        scheme: ColorScheme,
-    ) -> Self {
+    pub fn build(buf: &ToolpathBuffer, visibility: PreviewVisibility, scheme: ColorScheme) -> Self {
         Self::build_with_mode(buf, visibility, scheme, true)
     }
 
@@ -529,6 +527,7 @@ mod tests {
     use super::*;
     use elysian_preview::{FilamentMeta, SliceRange};
 
+    #[allow(clippy::too_many_arguments)]
     fn test_move(
         layer: u32,
         from: [f32; 3],
@@ -560,14 +559,86 @@ mod tests {
 
     fn sample_multi_layer_buffer() -> ToolpathBuffer {
         let moves = vec![
-            test_move(0, [0.0, 0.0, 0.2], [20.0, 0.0, 0.2], ExtrusionRole::OuterWall, 80.0, 6.0, 0, 0),
-            test_move(0, [20.0, 0.0, 0.2], [20.0, 20.0, 0.2], ExtrusionRole::InnerWall, 140.0, 11.0, 0, 0),
-            test_move(0, [20.0, 20.0, 0.2], [20.0, 20.0, 0.2], ExtrusionRole::Retract, 40.0, 0.0, 0, 0),
-            test_move(0, [20.0, 20.0, 0.2], [0.0, 20.0, 0.2], ExtrusionRole::Travel, 400.0, 0.0, 0, 0),
-            test_move(1, [0.0, 0.0, 0.4], [20.0, 0.0, 0.4], ExtrusionRole::SparseInfill, 240.0, 20.0, 1, 1),
-            test_move(1, [20.0, 0.0, 0.4], [18.0, 0.0, 0.4], ExtrusionRole::Wipe, 80.0, 0.0, 1, 1),
-            test_move(1, [18.0, 0.0, 0.4], [18.0, 0.0, 0.4], ExtrusionRole::Seam, 0.0, 0.0, 1, 1),
-            test_move(1, [18.0, 0.0, 0.4], [18.0, 0.0, 0.4], ExtrusionRole::Unretract, 40.0, 0.0, 1, 1),
+            test_move(
+                0,
+                [0.0, 0.0, 0.2],
+                [20.0, 0.0, 0.2],
+                ExtrusionRole::OuterWall,
+                80.0,
+                6.0,
+                0,
+                0,
+            ),
+            test_move(
+                0,
+                [20.0, 0.0, 0.2],
+                [20.0, 20.0, 0.2],
+                ExtrusionRole::InnerWall,
+                140.0,
+                11.0,
+                0,
+                0,
+            ),
+            test_move(
+                0,
+                [20.0, 20.0, 0.2],
+                [20.0, 20.0, 0.2],
+                ExtrusionRole::Retract,
+                40.0,
+                0.0,
+                0,
+                0,
+            ),
+            test_move(
+                0,
+                [20.0, 20.0, 0.2],
+                [0.0, 20.0, 0.2],
+                ExtrusionRole::Travel,
+                400.0,
+                0.0,
+                0,
+                0,
+            ),
+            test_move(
+                1,
+                [0.0, 0.0, 0.4],
+                [20.0, 0.0, 0.4],
+                ExtrusionRole::SparseInfill,
+                240.0,
+                20.0,
+                1,
+                1,
+            ),
+            test_move(
+                1,
+                [20.0, 0.0, 0.4],
+                [18.0, 0.0, 0.4],
+                ExtrusionRole::Wipe,
+                80.0,
+                0.0,
+                1,
+                1,
+            ),
+            test_move(
+                1,
+                [18.0, 0.0, 0.4],
+                [18.0, 0.0, 0.4],
+                ExtrusionRole::Seam,
+                0.0,
+                0.0,
+                1,
+                1,
+            ),
+            test_move(
+                1,
+                [18.0, 0.0, 0.4],
+                [18.0, 0.0, 0.4],
+                ExtrusionRole::Unretract,
+                40.0,
+                0.0,
+                1,
+                1,
+            ),
         ];
         let filaments = vec![
             FilamentMeta {
@@ -597,12 +668,16 @@ mod tests {
 
         assert!(mesh.tube_vertex_count() > 0);
         assert_eq!(mesh.tube_vertex_count() % 3, 0);
-        assert_eq!(mesh.line_vertex_count(), 2, "single travel move -> 2 line verts");
+        assert_eq!(
+            mesh.line_vertex_count(),
+            2,
+            "single travel move -> 2 line verts"
+        );
 
         let mut total_tris = 0usize;
         for chunk in mesh.tube_chunks.iter() {
             assert_eq!(chunk.len() % 3, 0);
-            for tri in chunk.chunks_exact(3) {
+            for tri in chunk.as_chunks::<3>().0 {
                 total_tris += 1;
                 let a = Vec3::from(tri[0].position);
                 let b = Vec3::from(tri[1].position);
@@ -631,7 +706,16 @@ mod tests {
     fn extrusion_tube_dimensions_scale_with_width_and_height() {
         let mut narrow = Vec::new();
         let mut wide = Vec::new();
-        let mut mv = test_move(0, [0.0, 0.0, 0.4], [10.0, 0.0, 0.4], ExtrusionRole::OuterWall, 100.0, 8.0, 0, 0);
+        let mut mv = test_move(
+            0,
+            [0.0, 0.0, 0.4],
+            [10.0, 0.0, 0.4],
+            ExtrusionRole::OuterWall,
+            100.0,
+            8.0,
+            0,
+            0,
+        );
         mv.line_width_mm = 0.4;
         mv.layer_height_mm = 0.2;
         emit_extrusion_tube(&mut narrow, &mv, [1.0, 0.5, 0.2]);
@@ -641,13 +725,25 @@ mod tests {
         emit_extrusion_tube(&mut wide, &mv, [1.0, 0.5, 0.2]);
 
         let y_span = |vs: &[Vertex]| {
-            let min = vs.iter().map(|v| v.position[1]).fold(f32::INFINITY, f32::min);
-            let max = vs.iter().map(|v| v.position[1]).fold(f32::NEG_INFINITY, f32::max);
+            let min = vs
+                .iter()
+                .map(|v| v.position[1])
+                .fold(f32::INFINITY, f32::min);
+            let max = vs
+                .iter()
+                .map(|v| v.position[1])
+                .fold(f32::NEG_INFINITY, f32::max);
             max - min
         };
         let z_span = |vs: &[Vertex]| {
-            let min = vs.iter().map(|v| v.position[2]).fold(f32::INFINITY, f32::min);
-            let max = vs.iter().map(|v| v.position[2]).fold(f32::NEG_INFINITY, f32::max);
+            let min = vs
+                .iter()
+                .map(|v| v.position[2])
+                .fold(f32::INFINITY, f32::min);
+            let max = vs
+                .iter()
+                .map(|v| v.position[2])
+                .fold(f32::NEG_INFINITY, f32::max);
             max - min
         };
 
@@ -688,7 +784,8 @@ mod tests {
         let buf = sample_multi_layer_buffer();
         let mesh = ToolpathGpuMesh::build(&buf, PreviewVisibility::all(), ColorScheme::LineType);
 
-        let full = mesh.draw_ranges_for_moves(buf.moves_in_range(SliceRange::full(buf.layer_count())));
+        let full =
+            mesh.draw_ranges_for_moves(buf.moves_in_range(SliceRange::full(buf.layer_count())));
         assert_eq!(full.tube_start, 0);
         assert_eq!(full.tube_count, mesh.tube_vertex_count());
         assert_eq!(full.line_start, 0);
@@ -708,7 +805,8 @@ mod tests {
         assert_eq!(l1.line_count, 0);
 
         // Single-layer move cutoff: first move of layer 1 only (SparseInfill -> 60 verts)
-        let l1_m1 = mesh.draw_ranges_for_moves(buf.moves_in_range(SliceRange::single_layer(1, Some(1))));
+        let l1_m1 =
+            mesh.draw_ranges_for_moves(buf.moves_in_range(SliceRange::single_layer(1, Some(1))));
         assert_eq!(l1_m1.tube_start, 150);
         assert_eq!(l1_m1.tube_count, 60);
     }

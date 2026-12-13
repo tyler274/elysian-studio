@@ -529,8 +529,24 @@ impl ToolpathBuffer {
             layer_zs.push(z);
             let idx = layer_idx as u32;
 
-            emit_slice_paths(&mut moves, &layer.skirt, idx, z, h, ExtrusionRole::Skirt, true);
-            emit_slice_paths(&mut moves, &layer.brim, idx, z, h, ExtrusionRole::Brim, true);
+            emit_slice_paths(
+                &mut moves,
+                &layer.skirt,
+                idx,
+                z,
+                h,
+                ExtrusionRole::Skirt,
+                true,
+            );
+            emit_slice_paths(
+                &mut moves,
+                &layer.brim,
+                idx,
+                z,
+                h,
+                ExtrusionRole::Brim,
+                true,
+            );
             emit_slice_paths(
                 &mut moves,
                 &layer.prime_tower,
@@ -705,12 +721,18 @@ impl ToolpathBuffer {
         }
 
         // Ensure layer ordering is monotonic for O(1) layer-range slicing.
-        let sorted = moves.windows(2).all(|w| w[0].layer_index <= w[1].layer_index);
+        let sorted = moves
+            .windows(2)
+            .all(|w| w[0].layer_index <= w[1].layer_index);
         if !sorted {
             moves.sort_by_key(|m| m.layer_index);
         }
 
-        let max_layer = moves.iter().map(|m| m.layer_index as usize).max().unwrap_or(0);
+        let max_layer = moves
+            .iter()
+            .map(|m| m.layer_index as usize)
+            .max()
+            .unwrap_or(0);
         let layer_count = max_layer + 1;
         let mut layer_zs = vec![0.0f32; layer_count];
         let mut layer_seen = vec![false; layer_count];
@@ -924,11 +946,11 @@ impl ToolpathBuffer {
     }
 
     /// Iterate visible `(move_index, &ToolpathMove)` inside `range` matching `visibility`.
-    pub fn visible_moves<'a>(
-        &'a self,
+    pub fn visible_moves(
+        &self,
         range: SliceRange,
         visibility: PreviewVisibility,
-    ) -> impl Iterator<Item = (usize, &'a ToolpathMove)> {
+    ) -> impl Iterator<Item = (usize, &ToolpathMove)> {
         let span = self.moves_in_range(range);
         let start = span.start;
         self.moves[span]
@@ -1123,6 +1145,7 @@ fn point_to_vec3(p: elysian_geom::Point, z: f32) -> Vec3 {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn sample_move(
         layer: u32,
         start: [f32; 3],
@@ -1136,21 +1159,8 @@ mod tests {
         layer_time: f32,
     ) -> ToolpathMove {
         ToolpathMove::from_processed(
-            start,
-            end,
-            role,
-            speed,
-            flow,
-            layer,
-            end[2],
-            layer_time,
-            fan,
-            extruder,
-            filament,
-            0.42,
-            0.20,
-            0.0,
-            0.0,
+            start, end, role, speed, flow, layer, end[2], layer_time, fan, extruder, filament,
+            0.42, 0.20, 0.0, 0.0,
         )
     }
 
@@ -1546,7 +1556,9 @@ mod tests {
 
     #[test]
     fn from_slice_preserves_backward_compat_and_populates_rich_moves() {
-        let p = |x: f64, y: f64| elysian_geom::Point::new(elysian_geom::scale(x), elysian_geom::scale(y));
+        let p = |x: f64, y: f64| {
+            elysian_geom::Point::new(elysian_geom::scale(x), elysian_geom::scale(y))
+        };
         let square = vec![p(0.0, 0.0), p(10.0, 0.0), p(10.0, 10.0), p(0.0, 10.0)];
         let layer = elysian_slicer::Layer {
             z_mm: 0.1,

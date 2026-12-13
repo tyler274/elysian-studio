@@ -128,11 +128,7 @@ impl crate::App {
                 tok.text_muted
             }))
             .padding([2, 7])
-            .style(move |_, status| theme::notebook_tab(
-                !self.process_objects,
-                tok.prepare,
-                status
-            ))
+            .style(move |_, status| theme::notebook_tab(!self.process_objects, tok.prepare, status))
             .on_press(Message::ProcessObjects(false)),
             button(text("Objects").size(10).color(if self.process_objects {
                 Color::WHITE
@@ -140,11 +136,7 @@ impl crate::App {
                 tok.text_muted
             }))
             .padding([2, 7])
-            .style(move |_, status| theme::notebook_tab(
-                self.process_objects,
-                tok.prepare,
-                status
-            ))
+            .style(move |_, status| theme::notebook_tab(self.process_objects, tok.prepare, status))
             .on_press(Message::ProcessObjects(true)),
         ]
         .spacing(2)
@@ -508,26 +500,19 @@ impl crate::App {
                     crate::monitor::parse_tray_color(&tray.color)
                 };
                 let border_c = tok.card_border;
-                dots = dots.push(
-                    container(Space::new())
-                        .width(9)
-                        .height(9)
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(color)),
-                            border: Border {
-                                color: border_c,
-                                width: 1.0,
-                                radius: 2.0.into(),
-                            },
-                            ..container::Style::default()
-                        }),
-                );
+                dots = dots.push(container(Space::new()).width(9).height(9).style(move |_| {
+                    container::Style {
+                        background: Some(Background::Color(color)),
+                        border: Border {
+                            color: border_c,
+                            width: 1.0,
+                            radius: 2.0.into(),
+                        },
+                        ..container::Style::default()
+                    }
+                }));
             }
-            units_row = units_row.push(
-                container(dots)
-                    .padding([3, 5])
-                    .style(|_| theme::chip()),
-            );
+            units_row = units_row.push(container(dots).padding([3, 5]).style(|_| theme::chip()));
         }
 
         if let Some(vt) = &self.ams.vt_tray {
@@ -538,10 +523,8 @@ impl crate::App {
                     container(
                         row![
                             text("Ext").size(9).color(tok.text_muted),
-                            container(Space::new())
-                                .width(9)
-                                .height(9)
-                                .style(move |_| container::Style {
+                            container(Space::new()).width(9).height(9).style(move |_| {
+                                container::Style {
                                     background: Some(Background::Color(color)),
                                     border: Border {
                                         color: border_c,
@@ -549,7 +532,8 @@ impl crate::App {
                                         radius: 2.0.into(),
                                     },
                                     ..container::Style::default()
-                                }),
+                                }
+                            }),
                         ]
                         .spacing(3)
                         .align_y(Alignment::Center),

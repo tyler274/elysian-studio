@@ -7,6 +7,7 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        .opt_level(2)
         .file("src/agent.cpp")
         .compile("vmp_agent");
     println!("cargo:rustc-link-lib=stdc++");

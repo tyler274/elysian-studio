@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
-use elysian_config::BedRect;
 use bytemuck::{Pod, Zeroable};
+use elysian_config::BedRect;
 
 const TTF: &[u8] = include_bytes!("../fonts/NotoSans-Regular.ttf");
 const PX: f32 = 48.0;

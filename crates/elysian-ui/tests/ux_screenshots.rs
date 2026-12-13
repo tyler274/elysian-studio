@@ -11,9 +11,8 @@ use elysian_ui::device_ext::DeviceSubTab;
 use elysian_ui::prefs::{AppearanceTheme, PrefsMsg};
 use elysian_ui::prepare_ext::{PrepareExtMsg, PrepareToolPanel};
 use elysian_ui::preview_pane::PreviewMsg;
-use elysian_ui::{
-    write_png, App, CalibrationKind, CalibrationMsg, Message, ProcessTab, Workspace,
-};
+use elysian_ui::theme;
+use elysian_ui::{write_png, App, CalibrationKind, CalibrationMsg, Message, ProcessTab, Workspace};
 
 const UX_W: u32 = 1280;
 const UX_H: u32 = 800;
@@ -21,7 +20,9 @@ const UX_H: u32 = 800;
 fn out_dir() -> PathBuf {
     std::env::var_os("ELYSIAN_UX_SCREENSHOT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("elysian-ui-ux"))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("elysian-ui-ux-{}", std::process::id()))
+        })
 }
 
 fn drive(app: &mut App, messages: impl IntoIterator<Item = Message>) {
@@ -37,7 +38,7 @@ fn render_screen(dir: &Path, name: &str, app: &App) -> bool {
     };
     assert_eq!(rgba.len(), (UX_W * UX_H * 4) as usize, "{name} RGBA size");
     let first = &rgba[0..4];
-    let varied = rgba.chunks_exact(4).any(|px| px != first);
+    let varied = rgba.as_chunks::<4>().0.iter().any(|px| px != first);
     assert!(varied, "{name} rendered as a single solid color");
     let path = dir.join(format!("{name}.png"));
     write_png(&path, &rgba, UX_W, UX_H).expect("write ux screenshot png");
@@ -68,6 +69,7 @@ fn seed_prepare_demo(app: &mut App) {
 
 #[test]
 fn render_all_ux_screens_1280x800() {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let dir = out_dir();
     fs::create_dir_all(&dir).expect("create screenshot output dir");
 
