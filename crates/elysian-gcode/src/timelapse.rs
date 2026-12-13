@@ -282,15 +282,16 @@ mod tests {
     use elysian_config::SliceSettings;
 
     fn h2c_like() -> SliceSettings {
-        let mut s = SliceSettings::default();
-        s.printable_area = vec![(0.0, 0.0), (330.0, 0.0), (330.0, 320.0), (0.0, 320.0)];
-        s.extruder_printable_areas = vec![
-            vec![(0.0, 0.0), (325.0, 0.0), (325.0, 320.0), (0.0, 320.0)],
-            vec![(25.0, 0.0), (330.0, 0.0), (330.0, 320.0), (25.0, 320.0)],
-        ];
-        s.extruder_clearance_max_radius_mm = 96.0;
-        s.filament_map = vec![1];
-        s
+        SliceSettings {
+            printable_area: vec![(0.0, 0.0), (330.0, 0.0), (330.0, 320.0), (0.0, 320.0)],
+            extruder_printable_areas: vec![
+                vec![(0.0, 0.0), (325.0, 0.0), (325.0, 320.0), (0.0, 320.0)],
+                vec![(25.0, 0.0), (330.0, 0.0), (330.0, 320.0), (25.0, 320.0)],
+            ],
+            extruder_clearance_max_radius_mm: 96.0,
+            filament_map: vec![1],
+            ..SliceSettings::default()
+        }
     }
 
     #[test]

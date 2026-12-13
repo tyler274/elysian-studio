@@ -26,7 +26,7 @@ fn cube_gcode_has_layers() {
     assert!(!gcode.contains("; FEATURE: Ironing"));
     assert!(gcode.contains("; CHANGE_LAYER"));
     assert!(
-        !executable_block(&gcode).lines().any(|l| is_rapid_g0(l)),
+        !executable_block(&gcode).lines().any(is_rapid_g0),
         "C++ GCodeWriter travel is G1, not G0"
     );
     let report = parse_gcode(&gcode);
@@ -37,8 +37,10 @@ fn cube_gcode_has_layers() {
 #[test]
 fn skirt_height_emits_on_early_layers() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.skirt_height = 3;
+    let settings = SliceSettings {
+        skirt_height: 3,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     for i in 0..3 {
@@ -52,8 +54,10 @@ fn skirt_height_emits_on_early_layers() {
 #[test]
 fn draft_shield_emits_skirt_on_top_layer() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.draft_shield = elysian_config::DraftShield::Enabled;
+    let settings = SliceSettings {
+        draft_shield: elysian_config::DraftShield::Enabled,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let last = sliced.layers.len() - 1;
@@ -64,10 +68,12 @@ fn draft_shield_emits_skirt_on_top_layer() {
 #[test]
 fn ooze_prevention_emits_skirt_on_top_layer() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.ooze_prevention = true;
-    settings.filament_count = 2;
-    settings.skirt_height = 1;
+    let settings = SliceSettings {
+        ooze_prevention: true,
+        filament_count: 2,
+        skirt_height: 1,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let last = sliced.layers.len() - 1;
@@ -89,8 +95,10 @@ fn inner_outer_emits_inner_walls_first() {
 #[test]
 fn outer_inner_emits_outer_walls_first() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.wall_sequence = WallSequence::OuterInner;
+    let settings = SliceSettings {
+        wall_sequence: WallSequence::OuterInner,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let layer1 = layer_block(&gcode, 1).expect("layer 1");
@@ -100,8 +108,10 @@ fn outer_inner_emits_outer_walls_first() {
 #[test]
 fn inner_outer_inner_two_walls_prints_outer_then_inner() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.wall_sequence = WallSequence::InnerOuterInner;
+    let settings = SliceSettings {
+        wall_sequence: WallSequence::InnerOuterInner,
+        ..SliceSettings::default()
+    };
     assert!(settings.weaves_inner_outer_inner());
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
@@ -116,9 +126,11 @@ fn inner_outer_inner_two_walls_prints_outer_then_inner() {
 #[test]
 fn inner_outer_inner_weaves_remaining_outer_then_first_inner() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.wall_loops = 3;
-    settings.wall_sequence = WallSequence::InnerOuterInner;
+    let settings = SliceSettings {
+        wall_loops: 3,
+        wall_sequence: WallSequence::InnerOuterInner,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let layer1 = layer_block(&gcode, 1).expect("layer 1");
@@ -148,8 +160,10 @@ fn bbl_inner_outer_keeps_inner_first_with_auto_brim() {
 #[test]
 fn infill_first_prints_fill_before_walls_after_layer_zero() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.is_infill_first = true;
+    let settings = SliceSettings {
+        is_infill_first: true,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let layer0 = layer_block(&gcode, 0).expect("layer 0");
@@ -162,11 +176,13 @@ fn infill_first_prints_fill_before_walls_after_layer_zero() {
 #[test]
 fn infill_combination_thickens_sparse_extrusion() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.infill_pattern = InfillPattern::Rectilinear;
-    settings.infill_density = 0.15;
-    settings.slow_down_for_layer_cooling = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
+    let mut settings = SliceSettings {
+        infill_pattern: InfillPattern::Rectilinear,
+        infill_density: 0.15,
+        slow_down_for_layer_cooling: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        ..SliceSettings::default()
+    };
     let open_sliced = slice_mesh(&mesh, &settings).unwrap();
     let open = write_gcode(&settings, &open_sliced).unwrap();
     settings.infill_combination = true;
@@ -204,13 +220,15 @@ fn infill_combination_thickens_sparse_extrusion() {
 #[test]
 fn seam_gap_shortens_closed_outer_walls() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
-    settings.seam_gap = 0.0;
+    let mut settings = SliceSettings {
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        seam_gap: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let closed = feature_extrusion(&write_gcode(&settings, &sliced).unwrap(), "Outer wall");
     settings.seam_gap = 0.15;
@@ -225,12 +243,14 @@ fn seam_gap_shortens_closed_outer_walls() {
 #[test]
 fn cube_default_walls_omit_scarf_z() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
+    let settings = SliceSettings {
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let layer1 = layer_block(&gcode, 1).expect("layer 1");
@@ -243,17 +263,19 @@ fn cube_default_walls_omit_scarf_z() {
 #[test]
 fn scarf_external_ramps_z_on_later_outer_walls() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
-    settings.enable_arc_fitting = false;
-    settings.override_filament_scarf_seam_setting = true;
-    settings.seam_slope_type = SeamScarfType::External;
-    settings.seam_slope_inner_walls = false;
-    settings.seam_slope_conditional = false;
+    let settings = SliceSettings {
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        enable_arc_fitting: false,
+        override_filament_scarf_seam_setting: true,
+        seam_slope_type: SeamScarfType::External,
+        seam_slope_inner_walls: false,
+        seam_slope_conditional: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let layer0 = layer_block(&gcode, 0).expect("layer 0");
@@ -286,14 +308,16 @@ fn process_scarf_type_needs_filament_override() {
     let sliced = elysian_slicer::SliceResult {
         layers: vec![layer0, layer1],
     };
-    let mut settings = SliceSettings::default();
-    settings.enable_arc_fitting = false;
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retract_when_changing_layer = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
-    settings.seam_slope_type = SeamScarfType::External;
-    settings.seam_slope_conditional = false;
+    let mut settings = SliceSettings {
+        enable_arc_fitting: false,
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        seam_slope_type: SeamScarfType::External,
+        seam_slope_conditional: false,
+        ..SliceSettings::default()
+    };
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let layer1 = layer_block(&gcode, 1).expect("layer 1");
     assert!(
@@ -310,14 +334,15 @@ fn process_scarf_type_needs_filament_override() {
 }
 
 fn scarf_test_settings() -> SliceSettings {
-    let mut settings = SliceSettings::default();
-    settings.enable_arc_fitting = false;
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retract_when_changing_layer = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
-    settings.seam_slope_conditional = false;
-    settings
+    SliceSettings {
+        enable_arc_fitting: false,
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        seam_slope_conditional: false,
+        ..SliceSettings::default()
+    }
 }
 
 fn scarf_square(clockwise: bool) -> Vec<elysian_geom::Point> {
@@ -432,9 +457,11 @@ fn scarf_overlap_ends_retrace_at_layer_z() {
 #[test]
 fn only_one_wall_first_layer_skips_inner_feature_on_layer_zero() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.only_one_wall_first_layer = true;
-    settings.top_one_wall = elysian_config::TopOneWallType::None;
+    let settings = SliceSettings {
+        only_one_wall_first_layer: true,
+        top_one_wall: elysian_config::TopOneWallType::None,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let layer0 = layer_block(&gcode, 0).expect("layer 0");
@@ -460,14 +487,16 @@ fn spiral_mode_skips_seam_gap() {
     let sliced = elysian_slicer::SliceResult {
         layers: vec![layer],
     };
-    let mut settings = SliceSettings::default();
-    settings.spiral_mode = true;
-    settings.enable_arc_fitting = false;
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retract_when_changing_layer = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
-    settings.seam_gap = 0.15;
+    let settings = SliceSettings {
+        spiral_mode: true,
+        enable_arc_fitting: false,
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        seam_gap: 0.15,
+        ..SliceSettings::default()
+    };
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let last = last_extrude_xy(&gcode).expect("last extrusion");
     assert!(
@@ -491,15 +520,17 @@ fn spiral_mode_ramps_z_along_perimeter() {
     let sliced = elysian_slicer::SliceResult {
         layers: vec![layer0, layer1],
     };
-    let mut settings = SliceSettings::default();
-    settings.spiral_mode = true;
-    settings.enable_arc_fitting = false;
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retract_when_changing_layer = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
+    let settings = SliceSettings {
+        spiral_mode: true,
+        enable_arc_fitting: false,
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        ..SliceSettings::default()
+    };
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(
         gcode.lines().any(|line| {
@@ -515,11 +546,13 @@ fn spiral_mode_ramps_z_along_perimeter() {
 #[test]
 fn write_gcode_for_objects_concatenates_by_object() {
     let mesh = TriangleMesh::cube(8.0);
-    let mut settings = SliceSettings::default();
-    settings.print_sequence = String::from("by object");
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
-    settings.slow_down_for_layer_cooling = false;
+    let settings = SliceSettings {
+        print_sequence: String::from("by object"),
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        slow_down_for_layer_cooling: false,
+        ..SliceSettings::default()
+    };
     let a = slice_mesh(&mesh, &settings).unwrap();
     let one = write_gcode(&settings, &a).unwrap();
     let two = write_gcode_for_objects(&settings, &[a.clone(), a]).unwrap();
@@ -579,8 +612,10 @@ fn cube_gcode_z_is_print_z() {
 #[test]
 fn cube_gcode_raft_lifts_object() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.raft_layers = 2;
+    let settings = SliceSettings {
+        raft_layers: 2,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Support"));
@@ -641,11 +676,13 @@ fn bbl_gcode_emits_role_line_widths() {
 #[test]
 fn inner_wall_line_width_scales_inner_extrusion() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
-    settings.outer_wall_line_width_mm = 0.42;
-    settings.inner_wall_line_width_mm = 0.42;
+    let mut settings = SliceSettings {
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        outer_wall_line_width_mm: 0.42,
+        inner_wall_line_width_mm: 0.42,
+        ..SliceSettings::default()
+    };
     let sliced_n = slice_mesh(&mesh, &settings).unwrap();
     let e_n = feature_extrusion(&write_gcode(&settings, &sliced_n).unwrap(), "Inner wall");
     settings.inner_wall_line_width_mm = 0.84;
@@ -661,8 +698,10 @@ fn inner_wall_line_width_scales_inner_extrusion() {
 #[test]
 fn table_gcode_has_support() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = true;
+    let settings = SliceSettings {
+        enable_support: true,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Support") || gcode.contains("; FEATURE: Support interface"));
@@ -671,9 +710,11 @@ fn table_gcode_has_support() {
 #[test]
 fn cube_gcode_skips_prime_tower_with_one_filament() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_prime_tower = true;
-    settings.filament_count = 1;
+    let settings = SliceSettings {
+        enable_prime_tower: true,
+        filament_count: 1,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(!gcode.contains("; FEATURE: Prime tower"));
@@ -682,9 +723,11 @@ fn cube_gcode_skips_prime_tower_with_one_filament() {
 #[test]
 fn cube_gcode_emits_prime_tower_with_two_filaments() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_prime_tower = true;
-    settings.filament_count = 2;
+    let settings = SliceSettings {
+        enable_prime_tower: true,
+        filament_count: 2,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Prime tower"));
@@ -693,11 +736,13 @@ fn cube_gcode_emits_prime_tower_with_two_filaments() {
 #[test]
 fn table_gcode_switches_to_support_filament() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = true;
-    settings.support_filament = 2;
-    settings.filament_count = 2;
-    settings.filament_map = vec![1, 2];
+    let settings = SliceSettings {
+        enable_support: true,
+        support_filament: 2,
+        filament_count: 2,
+        filament_map: vec![1, 2],
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Support") || gcode.contains("; FEATURE: Support interface"));
@@ -723,10 +768,12 @@ fn two_extruders_emit_wall_toolchange() {
     a.config.insert("extruder".into(), "1".into());
     let mut b = elysian_model::ModelVolume::model_part("right", right, 2);
     b.config.insert("extruder".into(), "2".into());
-    let mut settings = SliceSettings::default();
-    settings.filament_count = 2;
-    settings.filament_map = vec![1, 2];
-    settings.infill_pattern = InfillPattern::Rectilinear;
+    let settings = SliceSettings {
+        filament_count: 2,
+        filament_map: vec![1, 2],
+        infill_pattern: InfillPattern::Rectilinear,
+        ..SliceSettings::default()
+    };
     let sliced = slice_volumes(&[a, b], &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Outer wall"));
@@ -739,12 +786,14 @@ fn two_extruders_emit_wall_toolchange() {
 #[test]
 fn sparse_infill_filament_emits_toolchange() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.infill_pattern = InfillPattern::Rectilinear;
-    settings.infill_density = 0.15;
-    settings.sparse_infill_filament = 2;
-    settings.filament_count = 2;
-    settings.filament_map = vec![1, 2];
+    let settings = SliceSettings {
+        infill_pattern: InfillPattern::Rectilinear,
+        infill_density: 0.15,
+        sparse_infill_filament: 2,
+        filament_count: 2,
+        filament_map: vec![1, 2],
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let infill_at = gcode
@@ -773,10 +822,12 @@ fn cube_gcode_skips_wall_toolchange() {
 #[test]
 fn reduce_crossing_wall_cube_stays_single_tool() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.reduce_crossing_wall = true;
-    settings.avoid_crossing_wall_includes_support = true;
-    settings.max_travel_detour_distance = 0.0;
+    let settings = SliceSettings {
+        reduce_crossing_wall: true,
+        avoid_crossing_wall_includes_support: true,
+        max_travel_detour_distance: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Outer wall"));
@@ -790,12 +841,14 @@ fn reduce_crossing_wall_cube_stays_single_tool() {
 #[test]
 fn support_island_travel_skips_some_retracts() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = true;
-    settings.wipe = false;
-    settings.retract_when_changing_layer = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retraction_minimum_travel_mm = 1.0;
+    let settings = SliceSettings {
+        enable_support: true,
+        wipe: false,
+        retract_when_changing_layer: false,
+        slow_down_for_layer_cooling: false,
+        retraction_minimum_travel_mm: 1.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let hops: usize = sliced
         .layers
@@ -814,15 +867,17 @@ fn support_island_travel_skips_some_retracts() {
 #[test]
 fn support_interface_uses_interface_speed() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = true;
-    settings.support_speed_mm_s = 40.0;
-    settings.support_interface_speed_mm_s = 80.0;
-    settings.first_layer_speed_mm_s = 20.0;
-    settings.first_layer_infill_speed_mm_s = 20.0;
-    settings.infill_speed_mm_s = 90.0;
-    settings.solid_infill_speed_mm_s = 90.0;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
+    let settings = SliceSettings {
+        enable_support: true,
+        support_speed_mm_s: 40.0,
+        support_interface_speed_mm_s: 80.0,
+        first_layer_speed_mm_s: 20.0,
+        first_layer_infill_speed_mm_s: 20.0,
+        infill_speed_mm_s: 90.0,
+        solid_infill_speed_mm_s: 90.0,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     assert!(sliced.layers.iter().any(|l| !l.support.is_empty()));
     assert!(sliced
@@ -839,8 +894,10 @@ fn support_interface_uses_interface_speed() {
 #[test]
 fn cube_ironing_gcode_feature() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.ironing_type = elysian_config::IroningType::TopSurfaces;
+    let settings = SliceSettings {
+        ironing_type: elysian_config::IroningType::TopSurfaces,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Ironing"));
@@ -851,16 +908,18 @@ fn cube_ironing_gcode_feature() {
 #[test]
 fn support_ironing_flow_and_speed_scale_gcode() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = true;
-    settings.support_type = SupportType::Classic;
-    settings.enable_support_ironing = true;
-    settings.support_interface_spacing_mm = 0.0;
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
-    settings.slow_down_for_layer_cooling = false;
-    settings.ironing_speed_mm_s = 80.0;
-    settings.ironing_flow = 0.50;
+    let mut settings = SliceSettings {
+        enable_support: true,
+        support_type: SupportType::Classic,
+        enable_support_ironing: true,
+        support_interface_spacing_mm: 0.0,
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        slow_down_for_layer_cooling: false,
+        ironing_speed_mm_s: 80.0,
+        ironing_flow: 0.50,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let base = write_gcode(&settings, &sliced).unwrap();
     assert!(base.contains("; FEATURE: Support ironing"));
@@ -901,8 +960,10 @@ fn cube_has_no_overhang_wall_feature() {
 #[test]
 fn overhang_table_slows_unsupported_walls() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.overhang_speed_mm_s = 25.0;
+    let settings = SliceSettings {
+        overhang_speed_mm_s: 25.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Overhang wall"));
@@ -947,8 +1008,10 @@ fn volumetric_cap_slows_bbl_walls() {
 #[test]
 fn first_layer_uses_initial_speed() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.first_layer_speed_mm_s = 20.0;
+    let settings = SliceSettings {
+        first_layer_speed_mm_s: 20.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains(" F1200"), "first layer 20 mm/s");
@@ -958,10 +1021,12 @@ fn first_layer_uses_initial_speed() {
 #[test]
 fn bridge_uses_bridge_speed() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = false;
-    settings.infill_pattern = elysian_config::InfillPattern::Rectilinear;
-    settings.bridge_speed_mm_s = 35.0;
+    let settings = SliceSettings {
+        enable_support: false,
+        infill_pattern: elysian_config::InfillPattern::Rectilinear,
+        bridge_speed_mm_s: 35.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     assert!(sliced.layers.iter().any(|l| !l.bridge.is_empty()));
     let gcode = write_gcode(&settings, &sliced).unwrap();
@@ -972,10 +1037,12 @@ fn bridge_uses_bridge_speed() {
 #[test]
 fn bridge_flow_scales_bridge_extrusion() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = false;
-    settings.infill_pattern = elysian_config::InfillPattern::Rectilinear;
-    settings.bridge_flow = 1.0;
+    let mut settings = SliceSettings {
+        enable_support: false,
+        infill_pattern: elysian_config::InfillPattern::Rectilinear,
+        bridge_flow: 1.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let e_full = feature_extrusion(&write_gcode(&settings, &sliced).unwrap(), "Bridge");
     settings.bridge_flow = 0.5;
@@ -990,10 +1057,12 @@ fn bridge_flow_scales_bridge_extrusion() {
 #[test]
 fn thick_bridges_uses_circular_nozzle_width() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = false;
-    settings.infill_pattern = elysian_config::InfillPattern::Rectilinear;
-    settings.bridge_flow = 1.0;
+    let mut settings = SliceSettings {
+        enable_support: false,
+        infill_pattern: elysian_config::InfillPattern::Rectilinear,
+        bridge_flow: 1.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     assert!(sliced.layers.iter().any(|l| !l.bridge.is_empty()));
     let thin_gcode = write_gcode(&settings, &sliced).unwrap();
@@ -1047,12 +1116,14 @@ fn arc_fitting_emits_g2_or_g3() {
     let sliced = elysian_slicer::SliceResult {
         layers: vec![layer],
     };
-    let mut settings = SliceSettings::default();
-    settings.enable_arc_fitting = true;
-    settings.resolution_mm = 0.012;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retract_when_changing_layer = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
+    let mut settings = SliceSettings {
+        enable_arc_fitting: true,
+        resolution_mm: 0.012,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        ..SliceSettings::default()
+    };
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(
         gcode
@@ -1080,12 +1151,14 @@ fn douglas_peucker_when_arc_fitting_off() {
     let sliced = elysian_slicer::SliceResult {
         layers: vec![layer],
     };
-    let mut settings = SliceSettings::default();
-    settings.enable_arc_fitting = false;
-    settings.resolution_mm = 0.01;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retract_when_changing_layer = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
+    let settings = SliceSettings {
+        enable_arc_fitting: false,
+        resolution_mm: 0.01,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        ..SliceSettings::default()
+    };
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let g1 = gcode
         .lines()
@@ -1109,12 +1182,14 @@ fn sparse_infill_arc_fit_uses_coarse_tolerance() {
     wall_layer.outer_walls = vec![path.clone()];
     let mut infill_layer = empty_gcode_layer(0, 0.2);
     infill_layer.infill = vec![path];
-    let mut settings = SliceSettings::default();
-    settings.enable_arc_fitting = true;
-    settings.resolution_mm = 0.012;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retract_when_changing_layer = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
+    let settings = SliceSettings {
+        enable_arc_fitting: true,
+        resolution_mm: 0.012,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        ..SliceSettings::default()
+    };
     let wall = write_gcode(
         &settings,
         &elysian_slicer::SliceResult {
@@ -1156,12 +1231,14 @@ fn spiral_mode_skips_arc_fitting() {
     let sliced = elysian_slicer::SliceResult {
         layers: vec![layer],
     };
-    let mut settings = SliceSettings::default();
-    settings.enable_arc_fitting = true;
-    settings.spiral_mode = true;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retract_when_changing_layer = false;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
+    let settings = SliceSettings {
+        enable_arc_fitting: true,
+        spiral_mode: true,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        ..SliceSettings::default()
+    };
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(
         !gcode
@@ -1174,8 +1251,10 @@ fn spiral_mode_skips_arc_fitting() {
 #[test]
 fn top_surface_uses_top_speed() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.top_surface_speed_mm_s = 40.0;
+    let settings = SliceSettings {
+        top_surface_speed_mm_s: 40.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Top surface"));
@@ -1185,12 +1264,14 @@ fn top_surface_uses_top_speed() {
 #[test]
 fn small_perimeter_slows_tiny_walls() {
     let mesh = TriangleMesh::cube(4.0);
-    let mut settings = SliceSettings::default();
-    settings.small_perimeter_threshold_mm = 6.0;
-    settings.small_perimeter_speed = 50.0;
-    settings.small_perimeter_speed_is_percent = true;
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
+    let settings = SliceSettings {
+        small_perimeter_threshold_mm: 6.0,
+        small_perimeter_speed: 50.0,
+        small_perimeter_speed_is_percent: true,
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(
@@ -1206,11 +1287,13 @@ fn small_perimeter_slows_tiny_walls() {
 #[test]
 fn small_perimeter_skips_when_threshold_zero() {
     let mesh = TriangleMesh::cube(4.0);
-    let mut settings = SliceSettings::default();
-    settings.small_perimeter_threshold_mm = 0.0;
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
-    settings.detect_narrow_internal_solid_infill = false;
+    let settings = SliceSettings {
+        small_perimeter_threshold_mm: 0.0,
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        detect_narrow_internal_solid_infill: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains(" F3000"), "walls stay at 50 mm/s");
@@ -1223,12 +1306,14 @@ fn small_perimeter_skips_when_threshold_zero() {
 #[test]
 fn small_perimeter_skips_large_loops() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.small_perimeter_threshold_mm = 6.5;
-    settings.small_perimeter_speed = 50.0;
-    settings.small_perimeter_speed_is_percent = true;
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
+    let settings = SliceSettings {
+        small_perimeter_threshold_mm: 6.5,
+        small_perimeter_speed: 50.0,
+        small_perimeter_speed_is_percent: true,
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(
@@ -1240,8 +1325,10 @@ fn small_perimeter_skips_large_loops() {
 #[test]
 fn flow_ratio_scales_extrusion() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut full = SliceSettings::default();
-    full.flow_ratio = 1.0;
+    let full = SliceSettings {
+        flow_ratio: 1.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &full).unwrap();
     let e_full = parse_gcode(&write_gcode(&full, &sliced).unwrap()).max_e;
     let mut scaled = full.clone();
@@ -1254,9 +1341,11 @@ fn flow_ratio_scales_extrusion() {
 #[test]
 fn top_solid_infill_flow_ratio_scales_top_extrusion() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
+    let mut settings = SliceSettings {
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let base = write_gcode(&settings, &sliced).unwrap();
     settings.top_solid_infill_flow_ratio = 2.0;
@@ -1281,9 +1370,11 @@ fn top_solid_infill_flow_ratio_scales_top_extrusion() {
 #[test]
 fn initial_layer_flow_ratio_scales_first_layer_not_top() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
+    let mut settings = SliceSettings {
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let base = write_gcode(&settings, &sliced).unwrap();
     settings.initial_layer_flow_ratio = 2.0;
@@ -1315,9 +1406,11 @@ fn initial_layer_flow_ratio_scales_first_layer_not_top() {
 #[test]
 fn print_flow_ratio_scales_all_extrusion() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
+    let mut settings = SliceSettings {
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let base = write_gcode(&settings, &sliced).unwrap();
     settings.print_flow_ratio = 2.0;
@@ -1387,12 +1480,14 @@ fn pla_emits_part_fan_after_first_layer() {
 #[test]
 fn thin_wall_emits_gap_infill() {
     let mesh = TriangleMesh::box_mm(0.7, 20.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.wall_loops = 2;
-    settings.gap_infill_speed_mm_s = 45.0;
-    settings.first_layer_speed_mm_s = 20.0;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
-    settings.slow_down_for_layer_cooling = false;
+    let settings = SliceSettings {
+        wall_loops: 2,
+        gap_infill_speed_mm_s: 45.0,
+        first_layer_speed_mm_s: 20.0,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        slow_down_for_layer_cooling: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     assert!(sliced.layers.iter().any(|l| !l.gap_infill.is_empty()));
     let gcode = write_gcode(&settings, &sliced).unwrap();
@@ -1409,17 +1504,19 @@ fn floating_vertical_shell_feature() {
         v.z += 8.0;
     }
     mesh.append(&rib);
-    let mut settings = SliceSettings::default();
-    settings.wall_loops = 1;
-    settings.infill_density = 0.15;
-    settings.infill_pattern = elysian_config::InfillPattern::Rectilinear;
-    settings.top_shell_layers = 3;
-    settings.solid_infill_speed_mm_s = 80.0;
-    settings.vertical_shell_speed = 80.0;
-    settings.vertical_shell_speed_is_percent = true;
-    settings.first_layer_speed_mm_s = 20.0;
-    settings.filament_max_volumetric_speed_mm3_s = 0.0;
-    settings.slow_down_for_layer_cooling = false;
+    let settings = SliceSettings {
+        wall_loops: 1,
+        infill_density: 0.15,
+        infill_pattern: elysian_config::InfillPattern::Rectilinear,
+        top_shell_layers: 3,
+        solid_infill_speed_mm_s: 80.0,
+        vertical_shell_speed: 80.0,
+        vertical_shell_speed_is_percent: true,
+        first_layer_speed_mm_s: 20.0,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        slow_down_for_layer_cooling: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     assert!(sliced
         .layers
@@ -1435,18 +1532,17 @@ fn floating_vertical_shell_feature() {
 
 #[test]
 fn floating_shell_over_sparse_uses_bridge_speed() {
-    let settings = {
-        let mut s = SliceSettings::default();
-        s.detect_floating_vertical_shell = true;
-        s.bridge_speed_mm_s = 25.0;
-        s.solid_infill_speed_mm_s = 80.0;
-        s.vertical_shell_speed = 80.0;
-        s.vertical_shell_speed_is_percent = true;
-        s.first_layer_speed_mm_s = 80.0;
-        s.filament_max_volumetric_speed_mm3_s = 0.0;
-        s.slow_down_for_layer_cooling = false;
-        s.retract_when_changing_layer = false;
-        s
+    let settings = SliceSettings {
+        detect_floating_vertical_shell: true,
+        bridge_speed_mm_s: 25.0,
+        solid_infill_speed_mm_s: 80.0,
+        vertical_shell_speed: 80.0,
+        vertical_shell_speed_is_percent: true,
+        first_layer_speed_mm_s: 80.0,
+        filament_max_volumetric_speed_mm3_s: 0.0,
+        slow_down_for_layer_cooling: false,
+        retract_when_changing_layer: false,
+        ..SliceSettings::default()
     };
     let bed = vec![
         elysian_geom::Point::from_mm(0.0, 0.0),
@@ -1545,8 +1641,10 @@ fn default_cube_closes_fan_on_layer_zero() {
 #[test]
 fn default_cube_skips_start_fan_when_close_is_zero() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.close_fan_the_first_x_layers = 0;
+    let settings = SliceSettings {
+        close_fan_the_first_x_layers: 0,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let exec = executable_block(&gcode);
@@ -1561,15 +1659,17 @@ fn default_cube_skips_start_fan_when_close_is_zero() {
 #[test]
 fn overhang_table_boosts_part_fan() {
     let mesh = TriangleMesh::overhang_table(8.0, 8.0, 24.0, 4.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_support = false;
-    settings.fan_min_speed = 20;
-    settings.fan_max_speed = 20;
-    settings.close_fan_the_first_x_layers = 0;
-    settings.reduce_fan_stop_start_freq = true;
-    settings.overhang_fan_speed = 100;
-    settings.overhang_fan_threshold = elysian_config::OverhangFanThreshold::Bridge;
-    settings.slow_down_for_layer_cooling = false;
+    let settings = SliceSettings {
+        enable_support: false,
+        fan_min_speed: 20,
+        fan_max_speed: 20,
+        close_fan_the_first_x_layers: 0,
+        reduce_fan_stop_start_freq: true,
+        overhang_fan_speed: 100,
+        overhang_fan_threshold: elysian_config::OverhangFanThreshold::Bridge,
+        slow_down_for_layer_cooling: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Overhang wall") || gcode.contains("; FEATURE: Bridge"));
@@ -1581,14 +1681,16 @@ fn overhang_table_boosts_part_fan() {
 #[test]
 fn ironing_uses_ironing_fan_speed() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.ironing_type = elysian_config::IroningType::TopSurfaces;
-    settings.fan_min_speed = 100;
-    settings.fan_max_speed = 100;
-    settings.close_fan_the_first_x_layers = 1;
-    settings.reduce_fan_stop_start_freq = true;
-    settings.ironing_fan_speed = 40;
-    settings.slow_down_for_layer_cooling = false;
+    let settings = SliceSettings {
+        ironing_type: elysian_config::IroningType::TopSurfaces,
+        fan_min_speed: 100,
+        fan_max_speed: 100,
+        close_fan_the_first_x_layers: 1,
+        reduce_fan_stop_start_freq: true,
+        ironing_fan_speed: 40,
+        slow_down_for_layer_cooling: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains("; FEATURE: Ironing"));
@@ -1600,10 +1702,12 @@ fn ironing_uses_ironing_fan_speed() {
 #[test]
 fn long_travel_emits_retract_and_unretract() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.wipe = false;
-    settings.retract_when_changing_layer = false;
-    settings.slow_down_for_layer_cooling = false;
+    let settings = SliceSettings {
+        wipe: false,
+        retract_when_changing_layer: false,
+        slow_down_for_layer_cooling: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(gcode.contains(" ; retract"), "{gcode}");
@@ -1618,16 +1722,18 @@ fn long_travel_emits_retract_and_unretract() {
 #[test]
 fn reduce_infill_retraction_skips_sparse_hops() {
     let mesh = TriangleMesh::cube(40.0);
-    let mut settings = SliceSettings::default();
     // Grid has two orthogonal passes per layer, producing an internal travel hop
     // between passes that `reduce_infill_retraction` should skip when enabled.
-    settings.infill_pattern = InfillPattern::Grid;
-    settings.infill_density = 0.10;
-    settings.wipe = false;
-    settings.retract_when_changing_layer = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retraction_minimum_travel_mm = 1.0;
-    settings.reduce_infill_retraction_mode = ReduceInfillRetractionMode::Enabled;
+    let mut settings = SliceSettings {
+        infill_pattern: InfillPattern::Grid,
+        infill_density: 0.10,
+        wipe: false,
+        retract_when_changing_layer: false,
+        slow_down_for_layer_cooling: false,
+        retraction_minimum_travel_mm: 1.0,
+        reduce_infill_retraction_mode: ReduceInfillRetractionMode::Enabled,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let skipped = feature_retract_count(&write_gcode(&settings, &sliced).unwrap(), "Sparse infill");
     settings.reduce_infill_retraction_mode = ReduceInfillRetractionMode::Disabled;
@@ -1646,15 +1752,17 @@ fn reduce_infill_retraction_skips_sparse_hops() {
 #[test]
 fn reduce_infill_retraction_auto_follows_stickiness() {
     let mesh = TriangleMesh::cube(40.0);
-    let mut settings = SliceSettings::default();
-    settings.infill_pattern = InfillPattern::Grid;
-    settings.infill_density = 0.10;
-    settings.wipe = false;
-    settings.retract_when_changing_layer = false;
-    settings.slow_down_for_layer_cooling = false;
-    settings.retraction_minimum_travel_mm = 1.0;
-    settings.reduce_infill_retraction_mode = ReduceInfillRetractionMode::Auto;
-    settings.filament_metal_stickiness = FilamentMetalStickiness::None;
+    let mut settings = SliceSettings {
+        infill_pattern: InfillPattern::Grid,
+        infill_density: 0.10,
+        wipe: false,
+        retract_when_changing_layer: false,
+        slow_down_for_layer_cooling: false,
+        retraction_minimum_travel_mm: 1.0,
+        reduce_infill_retraction_mode: ReduceInfillRetractionMode::Auto,
+        filament_metal_stickiness: FilamentMetalStickiness::None,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let pla = feature_retract_count(&write_gcode(&settings, &sliced).unwrap(), "Sparse infill");
     settings.filament_metal_stickiness = FilamentMetalStickiness::High;
@@ -1668,11 +1776,13 @@ fn reduce_infill_retraction_auto_follows_stickiness() {
 #[test]
 fn short_travel_skips_retract() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.retraction_minimum_travel_mm = 1.0e6;
-    settings.retract_when_changing_layer = false;
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
+    let settings = SliceSettings {
+        retraction_minimum_travel_mm: 1.0e6,
+        retract_when_changing_layer: false,
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(!gcode.contains(" ; retract"), "{gcode}");
@@ -1755,9 +1865,11 @@ fn h2c_spiral_hops_on_travel() {
 #[test]
 fn default_cube_skips_z_hop() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.wipe = false;
-    settings.slow_down_for_layer_cooling = false;
+    let settings = SliceSettings {
+        wipe: false,
+        slow_down_for_layer_cooling: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(!gcode.contains("; spiral lift Z"));
@@ -1787,13 +1899,15 @@ fn h2c_emits_auxiliary_fan() {
 #[test]
 fn exhaust_fan_when_filtration_enabled() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.support_air_filtration = true;
-    settings.activate_air_filtration = true;
-    settings.during_print_exhaust_fan_speed = 70;
-    settings.complete_print_exhaust_fan_speed = 80;
-    settings.slow_down_for_layer_cooling = false;
-    settings.wipe = false;
+    let settings = SliceSettings {
+        support_air_filtration: true,
+        activate_air_filtration: true,
+        during_print_exhaust_fan_speed: 70,
+        complete_print_exhaust_fan_speed: 80,
+        slow_down_for_layer_cooling: false,
+        wipe: false,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(
@@ -1895,12 +2009,19 @@ fn no_slow_down_keeps_outer_wall_feed() {
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(
-        gcode.contains("_EXTERNAL_PERIMETER"),
-        "outer walls should carry the C++ cooling marker\n{gcode}"
+        !gcode.contains(";_EXTRUDE_SET_SPEED") && !gcode.contains(";_EXTERNAL_PERIMETER"),
+        "internal cooling markers must be consumed before final output\n{gcode}"
     );
-    let outer_kept = gcode
-        .lines()
-        .any(|line| line.contains("_EXTERNAL_PERIMETER") && line.contains(" F12000"));
+    let mut in_outer = false;
+    let mut outer_kept = false;
+    for line in gcode.lines() {
+        let t = line.trim();
+        if let Some(feat) = t.strip_prefix("; FEATURE:") {
+            in_outer = feat.trim() == "Outer wall";
+        } else if in_outer && t.starts_with("G1 ") && t.contains(" E") && t.contains(" F12000") {
+            outer_kept = true;
+        }
+    }
     assert!(
         outer_kept,
         "200 mm/s outer walls should not be stretched\n{gcode}"
@@ -2008,9 +2129,28 @@ fn default_cube_keeps_generic_marlin_footer() {
     assert!(gcode.contains("\nG28\n") || gcode.lines().any(|l| l == "G28"));
 }
 
+fn bbl_oracle_paths_or_skip() -> Option<elysian_config::BblOraclePaths> {
+    if let Some(paths) = elysian_config::bbl_oracle_paths() {
+        return Some(paths);
+    }
+    let require = matches!(
+        std::env::var("BAMBU_STUDIO_REQUIRE_ORACLE").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    );
+    if require {
+        panic!(
+            "BAMBU_STUDIO_REQUIRE_ORACLE=1 but upstream BambuStudio profiles were not found; set BAMBU_STUDIO_RESOURCES or check out ../BambuStudio"
+        );
+    }
+    eprintln!("skipping BBL external-profile test: upstream BambuStudio profiles not found");
+    None
+}
+
 #[test]
 fn h2c_emits_machine_end_gcode() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     settings.filament_max_volumetric_speed_mm3_s = 0.0;
@@ -2072,7 +2212,9 @@ fn h2c_emits_machine_end_gcode() {
 
 #[test]
 fn h2c_emits_machine_start_gcode() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2237,7 +2379,9 @@ fn cube_gcode_has_bbl_envelope() {
 
 #[test]
 fn h2c_opens_and_closes_spaghetti_detector() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2284,7 +2428,9 @@ fn default_cube_skips_time_lapse_gcode() {
 
 #[test]
 fn h2c_emits_time_lapse_gcode_each_layer() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2345,7 +2491,9 @@ fn h2c_emits_time_lapse_gcode_each_layer() {
 
 #[test]
 fn h2c_i3_timelapse_adds_legacy_z_offset() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2373,7 +2521,9 @@ fn h2c_i3_timelapse_adds_legacy_z_offset() {
 
 #[test]
 fn h2c_filament_start_emits_exhaust_pwm_when_filtration_on() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2411,7 +2561,9 @@ fn default_cube_skips_wrapping_detection() {
 
 #[test]
 fn h2c_skips_wrapping_detection_when_disabled() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2436,7 +2588,9 @@ fn h2c_skips_wrapping_detection_when_disabled() {
 
 #[test]
 fn h2c_emits_wrapping_detection_on_layers_3_10_19() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2515,7 +2669,9 @@ fn default_cube_skips_first_layer_scan() {
 
 #[test]
 fn h2c_skips_first_layer_scan_by_default() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2531,8 +2687,10 @@ fn h2c_skips_first_layer_scan_by_default() {
 #[test]
 fn scan_first_layer_emits_m976_on_second_layer() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.scan_first_layer = true;
+    let settings = SliceSettings {
+        scan_first_layer: true,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let exec = executable_block(&gcode);
@@ -2572,11 +2730,13 @@ fn default_cube_skips_second_layer_temp_transition() {
 #[test]
 fn second_layer_emits_m104_m140_when_temps_change() {
     let mesh = TriangleMesh::cube(20.0);
-    let mut settings = SliceSettings::default();
-    settings.temperature_initial_layer_c = 230;
-    settings.temperature_c = 220;
-    settings.bed_temperature_initial_layer_c = 65;
-    settings.bed_temperature_c = 55;
+    let settings = SliceSettings {
+        temperature_initial_layer_c: 230,
+        temperature_c: 220,
+        bed_temperature_initial_layer_c: 65,
+        bed_temperature_c: 55,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     let exec = executable_block(&gcode);
@@ -2600,7 +2760,9 @@ fn second_layer_emits_m104_m140_when_temps_change() {
 
 #[test]
 fn h2c_cool_plate_skips_second_layer_bed_temp() {
-    let paths = elysian_config::bbl_oracle_paths().expect("upstream BambuStudio profiles");
+    let Some(paths) = bbl_oracle_paths_or_skip() else {
+        return;
+    };
     let mesh = TriangleMesh::cube(20.0);
     let mut settings = SliceSettings::bbl_0_20();
     elysian_config::overlay_bbl_profile(&mut settings, &paths.machine).unwrap();
@@ -2856,8 +3018,10 @@ fn is_rapid_g0(line: &str) -> bool {
 
 #[test]
 fn write_gcode_for_objects_by_layer_interleaves_all_objects() {
-    let mut settings = SliceSettings::default();
-    settings.print_sequence = String::from("by layer");
+    let settings = SliceSettings {
+        print_sequence: String::from("by layer"),
+        ..SliceSettings::default()
+    };
     let left = TriangleMesh::cube(10.0);
     let mut right = TriangleMesh::cube(10.0);
     for v in &mut right.vertices {
@@ -2868,7 +3032,11 @@ fn write_gcode_for_objects_by_layer_interleaves_all_objects() {
     let gcode = write_gcode_for_objects(&settings, &[a, b]).unwrap();
     let tp = crate::process_gcode_moves(&gcode, &settings);
 
-    assert_eq!(tp.layer_zs.len(), 50, "shared Z heights should interleave into 50 layers");
+    assert_eq!(
+        tp.layer_zs.len(),
+        50,
+        "shared Z heights should interleave into 50 layers"
+    );
     let layer0_end = tp.layer_move_ends[0];
     let has_left = tp.moves[..layer0_end]
         .iter()
@@ -2877,7 +3045,10 @@ fn write_gcode_for_objects_by_layer_interleaves_all_objects() {
         .iter()
         .any(|m| m.role.is_extrusion() && m.to[0] > 75.0);
     assert!(has_left, "layer 0 missing left object extrusions");
-    assert!(has_right, "layer 0 missing right object extrusions (was previously dropped)");
+    assert!(
+        has_right,
+        "layer 0 missing right object extrusions (was previously dropped)"
+    );
 }
 
 #[test]
@@ -2905,8 +3076,14 @@ fn process_gcode_moves_extracts_roles_kinematics_and_matches_summary() {
     assert_eq!(tp.layer_zs.len(), sliced.layers.len());
     assert_eq!(tp.layer_times_s.len(), sliced.layers.len());
     assert_eq!(tp.layer_move_ends.len(), sliced.layers.len());
-    assert!(tp.moves.iter().any(|m| m.role == crate::MoveRole::OuterWall));
-    assert!(tp.moves.iter().any(|m| m.role == crate::MoveRole::InnerWall));
+    assert!(tp
+        .moves
+        .iter()
+        .any(|m| m.role == crate::MoveRole::OuterWall));
+    assert!(tp
+        .moves
+        .iter()
+        .any(|m| m.role == crate::MoveRole::InnerWall));
     assert!(tp.moves.iter().any(|m| m.role == crate::MoveRole::Travel));
     assert!(tp.moves.iter().any(|m| m.role == crate::MoveRole::Seam));
     assert!(tp
@@ -2922,18 +3099,21 @@ fn process_gcode_moves_extracts_roles_kinematics_and_matches_summary() {
 
 #[test]
 fn change_filament_gcode_expands_h2c_toolchange_placeholders() {
-    let mut settings = SliceSettings::default();
-    settings.filament_count = 2;
-    settings.nozzle_diameters_mm = vec![0.4, 0.4];
-    settings.filament_map = vec![1, 2];
-    settings.wall_filament = 1;
-    settings.sparse_infill_filament = 2;
-    settings.infill_density = 0.25;
+    let settings = SliceSettings {
+        filament_count: 2,
+        nozzle_diameters_mm: vec![0.4, 0.4],
+        filament_map: vec![1, 2],
+        wall_filament: 1,
+        sparse_infill_filament: 2,
+        infill_density: 0.25,
+        ..SliceSettings::default()
+    };
     let mesh = TriangleMesh::cube(10.0);
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let tpl = "; H2C SWAP prev=[previous_extruder] next=[next_extruder] cnt=[toolchange_count] z=[layer_z]\nT[next_extruder]";
     let opts = crate::GcodeOptions {
         change_filament_gcode: Some(tpl),
+        ..Default::default()
     };
     let (gcode, tp) = crate::write_gcode_and_process(&settings, &sliced, &opts).unwrap();
     assert!(
@@ -2952,15 +3132,17 @@ fn change_filament_gcode_expands_h2c_toolchange_placeholders() {
 
 #[test]
 fn tool_ordering_minimizes_multi_region_swaps_across_layers() {
-    let mut settings = SliceSettings::default();
-    settings.filament_count = 2;
-    settings.nozzle_diameters_mm = vec![0.4, 0.4];
-    settings.filament_map = vec![1, 2];
-    settings.infill_density = 0.0;
-    settings.top_shell_layers = 0;
-    settings.bottom_shell_layers = 0;
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
+    let settings = SliceSettings {
+        filament_count: 2,
+        nozzle_diameters_mm: vec![0.4, 0.4],
+        filament_map: vec![1, 2],
+        infill_density: 0.0,
+        top_shell_layers: 0,
+        bottom_shell_layers: 0,
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        ..SliceSettings::default()
+    };
 
     let left = TriangleMesh::cube(10.0);
     let mut right = TriangleMesh::cube(10.0);
@@ -2990,11 +3172,13 @@ fn tool_ordering_minimizes_multi_region_swaps_across_layers() {
 
 #[test]
 fn write_gcode_for_objects_by_layer_preserves_single_region_per_object_filaments() {
-    let mut settings = SliceSettings::default();
-    settings.print_sequence = String::from("by layer");
-    settings.filament_count = 2;
-    settings.nozzle_diameters_mm = vec![0.4, 0.4];
-    settings.filament_map = vec![1, 2];
+    let settings = SliceSettings {
+        print_sequence: String::from("by layer"),
+        filament_count: 2,
+        nozzle_diameters_mm: vec![0.4, 0.4],
+        filament_map: vec![1, 2],
+        ..SliceSettings::default()
+    };
 
     let left = TriangleMesh::cube(4.0);
     let mut right = TriangleMesh::cube(6.0);
@@ -3074,16 +3258,19 @@ fn single_nozzle_ams_emits_zero_based_toolchanges_and_expands_settings_template(
     let mut v2 = elysian_model::ModelVolume::model_part("b", right, 2);
     v2.config.insert("extruder".into(), "2".into());
 
-    let mut settings = SliceSettings::default();
     // Single-nozzle AMS printer (P1P/P1S/X1C/A1): all filaments map to nozzle 1.
-    settings.filament_count = 4;
-    settings.filament_map = vec![1, 1, 1, 1];
-    settings.machine_start_gcode = String::from("M620 S[initial_extruder]A\nT[initial_extruder]");
-    settings.change_filament_gcode =
-        String::from("M620 S[next_extruder]A\nT[next_extruder]\nM621 S[next_extruder]A");
-    settings.infill_density = 0.0;
-    settings.top_shell_layers = 0;
-    settings.bottom_shell_layers = 0;
+    let settings = SliceSettings {
+        filament_count: 4,
+        filament_map: vec![1, 1, 1, 1],
+        machine_start_gcode: String::from("M620 S[initial_extruder]A\nT[initial_extruder]"),
+        change_filament_gcode: String::from(
+            "M620 S[next_extruder]A\nT[next_extruder]\nM621 S[next_extruder]A",
+        ),
+        infill_density: 0.0,
+        top_shell_layers: 0,
+        bottom_shell_layers: 0,
+        ..SliceSettings::default()
+    };
 
     let sliced = slice_volumes(&[v1, v2], &settings).unwrap();
     let (gcode, tp) =
@@ -3108,9 +3295,11 @@ fn single_nozzle_ams_emits_zero_based_toolchanges_and_expands_settings_template(
 #[test]
 fn pressure_advance_and_bambu_m106_p1_fan_are_emitted_and_parsed() {
     let mesh = TriangleMesh::cube(10.0);
-    let mut settings = SliceSettings::default();
-    settings.enable_pressure_advance = true;
-    settings.pressure_advance = 0.035;
+    let mut settings = SliceSettings {
+        enable_pressure_advance: true,
+        pressure_advance: 0.035,
+        ..SliceSettings::default()
+    };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
     let gcode = write_gcode(&settings, &sliced).unwrap();
     assert!(
@@ -3123,8 +3312,10 @@ fn pressure_advance_and_bambu_m106_p1_fan_are_emitted_and_parsed() {
     assert!(klipper.contains("SET_PRESSURE_ADVANCE ADVANCE=0.0350"));
 
     // Processor must recognize Bambu part-cooling fan `M106 P1 S204` (~80%) and 0-based `T1`.
-    let mut s = SliceSettings::default();
-    s.filament_map = vec![1, 1];
+    let s = SliceSettings {
+        filament_map: vec![1, 1],
+        ..SliceSettings::default()
+    };
     let sample = ";LAYER:0\nT0\nM106 P1 S204\nG1 X0 Y0 Z0.2 F6000\nG1 X10 Y0 E1.0 F1800\nT1\nG1 X20 Y0 E2.0 F1800\n";
     let tp = crate::process_gcode_moves(sample, &s);
     assert!(
@@ -3133,8 +3324,7 @@ fn pressure_advance_and_bambu_m106_p1_fan_are_emitted_and_parsed() {
         tp.moves.iter().map(|m| m.fan_percent).collect::<Vec<_>>()
     );
     assert!(
-        tp.moves.iter().any(|m| m.filament_id == 0)
-            && tp.moves.iter().any(|m| m.filament_id == 1),
+        tp.moves.iter().any(|m| m.filament_id == 0) && tp.moves.iter().any(|m| m.filament_id == 1),
         "T0 and T1 must map to filament_id 0 and 1 without colliding on T1 -> 0"
     );
 }
@@ -3143,19 +3333,21 @@ fn pressure_advance_and_bambu_m106_p1_fan_are_emitted_and_parsed() {
 fn tool_ordering_lookahead_and_flush_accounting_match_bambu_studio() {
     // Layer 0 uses T0 + T1 + T2; Layer 1 uses ONLY T2.
     // Look-ahead must finish Layer 0 with T2 so Layer 1 emits 0 toolchanges (total 2, not 3).
-    let mut settings = SliceSettings::default();
-    settings.filament_count = 3;
-    settings.filament_map = vec![1, 1, 1];
-    settings.enable_prime_tower = true;
-    settings.prime_tower_width_mm = 25.0;
-    settings.wipe = true;
-    settings.wipe_distance_mm = 1.0;
-    settings.retraction_length_mm = 0.8;
-    settings.infill_density = 0.0;
-    settings.top_shell_layers = 0;
-    settings.bottom_shell_layers = 0;
-    settings.skirt_loops = 0;
-    settings.brim_width_mm = 0.0;
+    let settings = SliceSettings {
+        filament_count: 3,
+        filament_map: vec![1, 1, 1],
+        enable_prime_tower: true,
+        prime_tower_width_mm: 25.0,
+        wipe: true,
+        wipe_distance_mm: 1.0,
+        retraction_length_mm: 0.8,
+        infill_density: 0.0,
+        top_shell_layers: 0,
+        bottom_shell_layers: 0,
+        skirt_loops: 0,
+        brim_width_mm: 0.0,
+        ..SliceSettings::default()
+    };
 
     let mut m0 = TriangleMesh::cube(4.0);
     // m0 and m1 span layer 0 only (0.2mm); m2 spans 10 layers (2.0mm).

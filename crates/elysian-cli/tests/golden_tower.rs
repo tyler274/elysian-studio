@@ -1,8 +1,8 @@
 //! Multifilament test tower: rewrite G-code vs upstream C++ Bambu Studio CLI.
 //!
 //! The project 3MF embeds P1P 0.28 mm Extra Draft settings, tree supports, a
-//! prime tower, and eight filament-mapped parts. Compare layer/Z geometry and
-//! object FEATURE roles. Flush volumes and wipe-tower TCR follow the rewrite matrix.
+//! prime tower, and eight filament-mapped parts. Compare layer/Z geometry,
+//! object FEATURE roles, multi-filament toolchanges, and weight/time bounds.
 
 mod common;
 
@@ -14,7 +14,10 @@ use elysian_gcode::{assert_matches_cpp_with, parse_config_comments, parse_gcode}
 use elysian_io::load_3mf;
 use elysian_model::ModelVolume;
 
-use common::{bambu_studio_or_skip, run_cpp_slice_3mf, rust_slice_plate, tests_dir};
+use common::{
+    assert_golden_invariants, assert_ratio_in_bounds, bambu_studio_or_skip, run_cpp_slice_3mf,
+    rust_slice_plate, tests_dir,
+};
 
 const TOWER_3MF: &str = "Multifilament+advanced+full+test+tower.3mf";
 
@@ -52,7 +55,7 @@ fn tower_3mf_loads() {
         model.objects[0]
             .volumes
             .iter()
-            .any(|v| v.config.get("extruder").is_some()),
+            .any(|v| v.config.contains_key("extruder")),
         "tower parts should carry per-volume extruder ids"
     );
     assert!(
@@ -176,10 +179,11 @@ fn tower_matches_cpp_bambu_studio() {
     );
 
     eprintln!(
-        "[golden_tower] RS: layers={} time={:?}s weight={:?}g wipes={} m204={} tc={} m620={} m621={} unexp={} | CPP: layers={:?} time={:?}s weight={:?}g wipes={} m204={} tc={} m620={} m621={}",
+        "[golden_tower] RS: layers={} time={:?}s weight={:?}g fil_g={:?} wipes={} m204={} tc={} m620={}/{} unexp={} | CPP: layers={:?} time={:?}s weight={:?}g wipes={} m204={} tc={} m620={}/{}",
         ours.layer_changes,
         ours.estimated_seconds,
         ours.filament_g,
+        ours.filament_weights_g,
         ours.wipe_count,
         ours.m204_count,
         ours.toolchange_commands,
@@ -196,18 +200,28 @@ fn tower_matches_cpp_bambu_studio() {
         cpp.m621_count,
     );
 
+    assert_golden_invariants("golden_tower", &ours_gcode, &ours);
+
     let cpp_layers = cpp
         .total_layer_number
         .map(|n| n as usize)
         .unwrap_or(cpp.layer_changes);
-    // Independent support layer height and the C++ wipe tower can add extra
-    // CHANGE_LAYER comments vs the rewrite's object-only stack.
-    let layer_slop = (cpp_layers / 10).max(15);
-    assert_matches_cpp_with(&ours, &cpp, TOWER_OBJECT_ROLES, layer_slop, 0.8);
-    assert_eq!(
-        ours.unexpanded_placeholders, 0,
-        "Tower executable G-code must not contain literal [initial_extruder] or [next_extruder]"
+    let layer_slop = (cpp_layers / 20).max(5);
+    assert_matches_cpp_with(&ours, &cpp, TOWER_OBJECT_ROLES, layer_slop, 0.5);
+
+    if let (Some(rs_g), Some(cpp_g)) = (ours.filament_g, cpp.filament_g) {
+        assert_ratio_in_bounds("golden_tower", "weight [g]", rs_g, cpp_g, 0.85, 1.15);
+    }
+    assert!(
+        ours.filament_weights_g.len() >= 5,
+        "8-color Tower should report per-filament weights for multiple filaments, got {:?}",
+        ours.filament_weights_g
     );
+    if let (Some(rs_s), Some(cpp_s)) = (ours.estimated_seconds, cpp.estimated_seconds) {
+        // Lookahead tool ordering reduces toolchanges (63 vs 105), lowering
+        // purge/swap time vs C++ while remaining bounded on both sides.
+        assert_ratio_in_bounds("golden_tower", "time [s]", rs_s, cpp_s, 0.55, 1.25);
+    }
     assert!(
         ours.toolchange_commands >= 50,
         "8-color Tower must emit real AMS toolchanges (C++={}), got {}",
@@ -215,8 +229,8 @@ fn tower_matches_cpp_bambu_studio() {
         ours.toolchange_commands
     );
     assert!(
-        ours.m620_count >= 50 && ours.m621_count >= 50,
-        "8-color Tower must expand P1P change_filament_gcode (M620/M621): m620={} m621={}",
+        ours.m620_count >= 50 && ours.m620_count == ours.m621_count,
+        "8-color Tower must emit balanced P1P change_filament_gcode (M620/M621): m620={} m621={}",
         ours.m620_count,
         ours.m621_count
     );

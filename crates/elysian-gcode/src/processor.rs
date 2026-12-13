@@ -601,7 +601,8 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
             } else if let Some(val) = note.strip_prefix("FILAMENT_ID:") {
                 if let Ok(id) = val.trim().parse::<usize>() {
                     let next_fil = id.saturating_sub(1).min(255) as u8;
-                    let next_ext = settings.filament_extruder_index(next_fil as usize).min(255) as u8;
+                    let next_ext =
+                        settings.filament_extruder_index(next_fil as usize).min(255) as u8;
                     if seen_layer && (next_fil != filament_id || next_ext != extruder_id) {
                         toolchange_count += 1;
                         if next_ext == extruder_id {
@@ -691,7 +692,8 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
                     // Bambu logical filament tool commands are 0-based (T0..T63).
                     if t_val < 64 {
                         let next_fil = t_val as u8;
-                        let next_ext = settings.filament_extruder_index(next_fil as usize).min(255) as u8;
+                        let next_ext =
+                            settings.filament_extruder_index(next_fil as usize).min(255) as u8;
                         if seen_layer && (next_fil != filament_id || next_ext != extruder_id) {
                             toolchange_count += 1;
                             if next_ext == extruder_id {
@@ -811,7 +813,9 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
         if de > 0.0 && !wiping && (xyz > 1e-9 || (seen_layer && flushing)) {
             filament_mm += de;
             *filament_mm_by_slot.entry(filament_id).or_insert(0.0) += de;
-            filament_extruder_seen.entry(filament_id).or_insert(extruder_id);
+            filament_extruder_seen
+                .entry(filament_id)
+                .or_insert(extruder_id);
             if role == MoveRole::PrimeTower {
                 *prime_tower_mm_by_slot.entry(filament_id).or_insert(0.0) += de;
             }
@@ -916,8 +920,7 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
         if let Some(m) = moves.get_mut(idx) {
             m.time_s = dt as f32;
             if m.role.is_extrusion() && m.e_delta_mm > 0.0 && dt > 1e-9 {
-                m.volumetric_flow_mm3_s =
-                    ((f64::from(m.e_delta_mm) * filament_area) / dt) as f32;
+                m.volumetric_flow_mm3_s = ((f64::from(m.e_delta_mm) * filament_area) / dt) as f32;
             }
         }
     }
@@ -1013,9 +1016,7 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
         }
         e_entry.2 += 1;
 
-        let f_entry = feat_map
-            .entry(m.role as usize)
-            .or_insert((m.role, 0.0));
+        let f_entry = feat_map.entry(m.role as usize).or_insert((m.role, 0.0));
         f_entry.1 += f64::from(m.time_s);
     }
     let extruder_usage: Vec<ExtruderUsage> = ext_map
@@ -1675,8 +1676,10 @@ mod tests {
 
     #[test]
     fn retract_e_only_counts_time() {
-        let mut settings = SliceSettings::default();
-        settings.retract_acceleration_mm_s2 = 1500.0;
+        let settings = SliceSettings {
+            retract_acceleration_mm_s2: 1500.0,
+            ..SliceSettings::default()
+        };
         let gcode = "G90\nG1 E-30 F1800\n";
         let stats = process_gcode(gcode, &settings);
         assert_eq!(stats.move_count, 1);
