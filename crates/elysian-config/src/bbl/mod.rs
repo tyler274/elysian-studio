@@ -6,6 +6,7 @@ mod parse;
 mod paths;
 mod xy;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -18,12 +19,12 @@ pub use inherit::{flatten_bbl_profile, write_flattened_bbl_profile};
 pub use parse::{apply_config_pairs, is_region_key, normalize_filament_colour};
 pub use paths::{
     bbl_oracle_paths, bbl_resources_dir, delete_user_filament, discover_studio_presets,
-    discover_studio_presets_in, json_instantiation_enabled, json_profile_string,
-    list_bbl_profiles, list_filament_json_dir, list_instantiated_bbl_profiles,
-    list_studio_user_filaments, patch_filament_colour, patch_user_filament_settings,
-    profile_filament_id, read_bambu_studio_bootstrap, read_bambu_studio_bootstrap_from,
-    resolve_ams_filament, save_user_filament, BambuStudioBootstrap, BblOraclePaths,
-    BblProfileEntry, BblProfileKind, StudioPresetSet,
+    discover_studio_presets_in, json_instantiation_enabled, json_profile_string, list_bbl_profiles,
+    list_filament_json_dir, list_instantiated_bbl_profiles, list_studio_user_filaments,
+    patch_filament_colour, patch_user_filament_settings, profile_filament_id,
+    read_bambu_studio_bootstrap, read_bambu_studio_bootstrap_from, resolve_ams_filament,
+    save_user_filament, BambuStudioBootstrap, BblOraclePaths, BblProfileEntry, BblProfileKind,
+    StudioPresetSet,
 };
 
 #[derive(Debug, Error)]
@@ -85,6 +86,45 @@ pub fn settings_from_json(text: &str) -> Result<SliceSettings, ConfigError> {
         ));
     };
     Ok(parse::settings_from_map(&map))
+}
+
+/// Parse Slic3r/BambuStudio INI `key = value` pairs (skipping comments and `[section]` headers).
+pub fn parse_ini_pairs(text: &str) -> BTreeMap<String, String> {
+    let mut pairs = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || (line.starts_with('[') && line.ends_with(']'))
+        {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() {
+                pairs.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+    pairs
+}
+
+/// Overlay INI `key = value` settings onto `SliceSettings`.
+pub fn overlay_ini_str(settings: &mut SliceSettings, text: &str) {
+    let pairs = parse_ini_pairs(text);
+    parse::apply_config_pairs(settings, &pairs, false);
+}
+
+/// Load and overlay a Slic3r/BambuStudio `.ini` file onto `SliceSettings`.
+pub fn overlay_ini_file(
+    settings: &mut SliceSettings,
+    path: impl AsRef<Path>,
+) -> Result<(), ConfigError> {
+    let text = std::fs::read_to_string(path)?;
+    overlay_ini_str(settings, &text);
+    Ok(())
 }
 
 #[cfg(test)]

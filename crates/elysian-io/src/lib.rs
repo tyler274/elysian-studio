@@ -5,8 +5,9 @@ mod obj;
 mod svg;
 mod threemf;
 
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufWriter, Cursor};
 use std::path::Path;
 
 use elysian_geom::TriangleMesh;
@@ -39,8 +40,46 @@ pub enum IoError {
 }
 
 pub fn load_stl(path: impl AsRef<Path>) -> Result<TriangleMesh, IoError> {
-    let mut reader = BufReader::new(File::open(path)?);
-    let indexed: IndexedMesh = stl_io::read_stl(&mut reader)?;
+    let bytes = std::fs::read(path)?;
+    load_stl_bytes(&bytes)
+}
+
+/// Parse binary or ASCII STL bytes, tolerating CRLF line endings, trailing tokens
+/// on `endloop`/`endfacet`/`endsolid`, and nonstandard/infinite facet normals.
+pub fn load_stl_bytes(bytes: &[u8]) -> Result<TriangleMesh, IoError> {
+    if bytes.is_empty() {
+        return Err(IoError::Message("empty STL file".into()));
+    }
+    // Check if the payload is an exact-size binary STL (80-byte header + u32 count + 50*count).
+    let is_exact_binary = if bytes.len() >= 84 {
+        let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        84usize
+            .checked_add(count.saturating_mul(50))
+            .is_some_and(|expected| expected == bytes.len() && count > 0)
+    } else {
+        false
+    };
+
+    if is_exact_binary {
+        if let Ok(mesh) = read_stl_via_crate(bytes) {
+            return Ok(mesh);
+        }
+    }
+
+    // Try standard `stl_io` first (handles standard ASCII and binary).
+    if let Ok(mesh) = read_stl_via_crate(bytes) {
+        if !mesh.indices.is_empty() {
+            return Ok(mesh);
+        }
+    }
+
+    // Fall back to lenient ASCII STL parser for CRLF, trailing tokens, and `inf`/invalid normals.
+    parse_ascii_stl_lenient(bytes)
+}
+
+fn read_stl_via_crate(bytes: &[u8]) -> Result<TriangleMesh, IoError> {
+    let mut cursor = Cursor::new(bytes);
+    let indexed: IndexedMesh = stl_io::read_stl(&mut cursor)?;
     let vertices = indexed
         .vertices
         .iter()
@@ -57,6 +96,84 @@ pub fn load_stl(path: impl AsRef<Path>) -> Result<TriangleMesh, IoError> {
             ]
         })
         .collect();
+    Ok(TriangleMesh { vertices, indices })
+}
+
+fn parse_ascii_stl_lenient(bytes: &[u8]) -> Result<TriangleMesh, IoError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        IoError::Message("invalid STL: neither valid binary nor UTF-8 ASCII".into())
+    })?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("solid"))
+    {
+        return Err(IoError::Message(
+            "invalid STL: ASCII STL must begin with `solid`".into(),
+        ));
+    }
+
+    let mut vertices: Vec<Vec3> = Vec::new();
+    let mut indices: Vec<[u32; 3]> = Vec::new();
+    let mut vert_map: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut loop_verts: Vec<u32> = Vec::with_capacity(3);
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(kw) = parts.next() else {
+            continue;
+        };
+        if kw.eq_ignore_ascii_case("vertex") {
+            let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next()) else {
+                return Err(IoError::Message(format!(
+                    "invalid STL vertex line: `{line}`"
+                )));
+            };
+            let x: f32 = xs
+                .parse()
+                .map_err(|_| IoError::Message(format!("invalid STL vertex x: `{xs}`")))?;
+            let y: f32 = ys
+                .parse()
+                .map_err(|_| IoError::Message(format!("invalid STL vertex y: `{ys}`")))?;
+            let z: f32 = zs
+                .parse()
+                .map_err(|_| IoError::Message(format!("invalid STL vertex z: `{zs}`")))?;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err(IoError::Message(format!(
+                    "non-finite STL vertex coordinate in `{line}`"
+                )));
+            }
+            // Canonicalize -0.0 to 0.0 for deterministic vertex deduplication.
+            let cx = if x == 0.0 { 0.0 } else { x };
+            let cy = if y == 0.0 { 0.0 } else { y };
+            let cz = if z == 0.0 { 0.0 } else { z };
+            let key = [cx.to_bits(), cy.to_bits(), cz.to_bits()];
+            let idx = *vert_map.entry(key).or_insert_with(|| {
+                let id = vertices.len() as u32;
+                vertices.push(Vec3::new(cx, cy, cz));
+                id
+            });
+            loop_verts.push(idx);
+            if loop_verts.len() == 3 {
+                indices.push([loop_verts[0], loop_verts[1], loop_verts[2]]);
+                loop_verts.clear();
+            }
+        } else if kw.eq_ignore_ascii_case("outer") || kw.eq_ignore_ascii_case("endloop") {
+            loop_verts.clear();
+        }
+        // `facet normal ...`, `endfacet ...`, `solid ...`, `endsolid ...` are intentionally
+        // lenient so trailing tokens and invalid/infinite facet normals never fail load.
+    }
+
+    if indices.is_empty() {
+        return Err(IoError::Message(
+            "invalid STL: no triangles found in ASCII STL".into(),
+        ));
+    }
     Ok(TriangleMesh { vertices, indices })
 }
 

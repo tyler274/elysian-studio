@@ -174,7 +174,13 @@ fn parse_obj_groups(src: &str, default_name: &str) -> Result<Vec<(String, Triang
             }
             indices.push(mapped);
         }
-        out.push((name, TriangleMesh { vertices: verts, indices }));
+        out.push((
+            name,
+            TriangleMesh {
+                vertices: verts,
+                indices,
+            },
+        ));
     }
 
     if out.is_empty() {

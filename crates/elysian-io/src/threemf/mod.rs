@@ -202,7 +202,9 @@ pub fn write_sliced_3mf_bytes(
     plates: &[SlicedPlateInfo],
 ) -> Result<Vec<u8>, IoError> {
     if plates.is_empty() {
-        return Err(IoError::Message("sliced 3MF requires at least one plate".into()));
+        return Err(IoError::Message(
+            "sliced 3MF requires at least one plate".into(),
+        ));
     }
     let (model_xml, settings_xml) = if let Some(m) = model {
         let exported = model_xml_from_model(m)?;

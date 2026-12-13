@@ -8,7 +8,9 @@ use elysian_config::BedShape;
 use elysian_geom::{Aabb3, TriangleMesh};
 use glam::{Vec2, Vec3};
 
-use crate::{drop_instance_to_bed, Instance, Model, ModelObject, ModelVolume, PartPlate, VolumeType};
+use crate::{
+    drop_instance_to_bed, Instance, Model, ModelObject, ModelVolume, PartPlate, VolumeType,
+};
 
 /// Built-in parametric primitive meshes matching Bambu Studio's "Add Primitive".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,7 +213,8 @@ pub fn is_mesh_manifold(mesh: &TriangleMesh) -> bool {
     if mesh.indices.is_empty() {
         return false;
     }
-    let mut edges: HashMap<(QuantKey, QuantKey), usize> = HashMap::with_capacity(mesh.indices.len() * 3);
+    let mut edges: HashMap<(QuantKey, QuantKey), usize> =
+        HashMap::with_capacity(mesh.indices.len() * 3);
     for tri in &mesh.indices {
         let [a, b, c] = mesh.triangle(*tri);
         let ka = quantize_vertex(a, 1000.0);
@@ -224,13 +227,38 @@ pub fn is_mesh_manifold(mesh: &TriangleMesh) -> bool {
             *edges.entry((u, v)).or_insert(0) += 1;
         }
     }
-    edges.iter().all(|(&(u, v), &count)| {
-        count == 1 && edges.get(&(v, u)).copied() == Some(1)
-    })
+    edges
+        .iter()
+        .all(|(&(u, v), &count)| count == 1 && edges.get(&(v, u)).copied() == Some(1))
 }
 
-/// Split a [`TriangleMesh`] into its vertex-connected shells (handles unshared
-/// STL triangle soups by welding quantized vertex positions at `1e-4` mm).
+/// Merge coincident vertices (within `1e-4` mm) and remap triangle indices (C++ `its_merge_vertices`).
+pub fn merge_mesh_vertices(mesh: &mut TriangleMesh) {
+    let mut new_verts: Vec<Vec3> = Vec::with_capacity(mesh.vertices.len());
+    let mut map: HashMap<QuantKey, u32> = HashMap::with_capacity(mesh.vertices.len());
+    let mut old_to_new: Vec<u32> = Vec::with_capacity(mesh.vertices.len());
+    for &v in &mesh.vertices {
+        let key = quantize_vertex(v, 10_000.0);
+        let idx = *map.entry(key).or_insert_with(|| {
+            let id = new_verts.len() as u32;
+            new_verts.push(v);
+            id
+        });
+        old_to_new.push(idx);
+    }
+    for tri in &mut mesh.indices {
+        tri[0] = old_to_new[tri[0] as usize];
+        tri[1] = old_to_new[tri[1] as usize];
+        tri[2] = old_to_new[tri[2] as usize];
+    }
+    mesh.vertices = new_verts;
+}
+
+/// Split a [`TriangleMesh`] into its edge-connected shells (matching C++ `its_split`).
+///
+/// Uses shared vertex-index edges for indexed meshes (preserving separate shells that
+/// touch only at a single non-manifold vertex or coincident merged shells), and falls
+/// back to quantized-position edge welding for unindexed triangle soups.
 pub fn split_mesh_connected_components(mesh: &TriangleMesh) -> Vec<TriangleMesh> {
     let n = mesh.indices.len();
     if n == 0 {
@@ -263,17 +291,46 @@ pub fn split_mesh_connected_components(mesh: &TriangleMesh) -> Vec<TriangleMesh>
         }
     }
 
-    let mut vert_owner: HashMap<QuantKey, usize> = HashMap::with_capacity(mesh.vertices.len());
-    for (ti, tri) in mesh.indices.iter().enumerate() {
-        for &vi in tri {
-            let Some(&pos) = mesh.vertices.get(vi as usize) else {
+    // Detect if the mesh shares vertex indices or is an unindexed triangle soup.
+    let mut edge_owner_idx: HashMap<(u32, u32), usize> = HashMap::with_capacity(n * 3);
+    let mut shared_edge_hits = 0usize;
+    for (ti, &[a, b, c]) in mesh.indices.iter().enumerate() {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let edge = if u <= v { (u, v) } else { (v, u) };
+            if let Some(&prev_ti) = edge_owner_idx.get(&edge) {
+                union(&mut parent, &mut rank, prev_ti, ti);
+                shared_edge_hits += 1;
+            } else {
+                edge_owner_idx.insert(edge, ti);
+            }
+        }
+    }
+
+    // If no edges were shared by index (unindexed STL triangle soup), fall back to
+    // quantized-position edge connectivity.
+    if shared_edge_hits == 0 && n > 1 {
+        let mut edge_owner_pos: HashMap<(QuantKey, QuantKey), usize> =
+            HashMap::with_capacity(n * 3);
+        for (ti, tri) in mesh.indices.iter().enumerate() {
+            let Some(&va) = mesh.vertices.get(tri[0] as usize) else {
                 continue;
             };
-            let key = quantize_vertex(pos, 10_000.0);
-            if let Some(&prev_ti) = vert_owner.get(&key) {
-                union(&mut parent, &mut rank, prev_ti, ti);
-            } else {
-                vert_owner.insert(key, ti);
+            let Some(&vb) = mesh.vertices.get(tri[1] as usize) else {
+                continue;
+            };
+            let Some(&vc) = mesh.vertices.get(tri[2] as usize) else {
+                continue;
+            };
+            let ka = quantize_vertex(va, 10_000.0);
+            let kb = quantize_vertex(vb, 10_000.0);
+            let kc = quantize_vertex(vc, 10_000.0);
+            for (u, v) in [(ka, kb), (kb, kc), (kc, ka)] {
+                let edge = if u <= v { (u, v) } else { (v, u) };
+                if let Some(&prev_ti) = edge_owner_pos.get(&edge) {
+                    union(&mut parent, &mut rank, prev_ti, ti);
+                } else {
+                    edge_owner_pos.insert(edge, ti);
+                }
             }
         }
     }
@@ -329,7 +386,11 @@ impl CutPlane {
         let n = self.normal.normalize_or_zero();
         Self {
             origin: self.origin,
-            normal: if n.length_squared() < 1e-12 { Vec3::Z } else { n },
+            normal: if n.length_squared() < 1e-12 {
+                Vec3::Z
+            } else {
+                n
+            },
         }
     }
 
@@ -407,10 +468,8 @@ pub fn cut_mesh_at_plane(mesh: &TriangleMesh, plane: CutPlane) -> CutResult {
         cut_segments = open_edges.len();
         if !open_edges.is_empty() {
             // Reverse open edges of `lower` so the cap stitches cleanly onto `lower`.
-            let cap_edges: Vec<(Vec3, Vec3)> = open_edges
-                .into_iter()
-                .map(|(a, b)| (b, a))
-                .collect();
+            let cap_edges: Vec<(Vec3, Vec3)> =
+                open_edges.into_iter().map(|(a, b)| (b, a)).collect();
             let cap_tris = triangulate_plane_edges(&cap_edges, plane);
             for [a, b, c] in cap_tris {
                 lower.push_tri(a, b, c);
@@ -505,7 +564,13 @@ fn clip_polygon_halfspace(pts: &[Vec3; 3], ds: &[f32; 3], keep_lower: bool, eps:
             clean.push(p);
         }
     }
-    if clean.len() >= 2 && clean.first().unwrap().distance_squared(*clean.last().unwrap()) <= 1e-10 {
+    if clean.len() >= 2
+        && clean
+            .first()
+            .unwrap()
+            .distance_squared(*clean.last().unwrap())
+            <= 1e-10
+    {
         clean.pop();
     }
     clean
@@ -862,12 +927,7 @@ fn ear_clip_2d(pts: &[Vec2]) -> Vec<[usize; 3]> {
 
 impl Model {
     fn next_object_id(&self) -> u32 {
-        self.objects
-            .iter()
-            .map(|o| o.object_id)
-            .max()
-            .unwrap_or(0)
-            + 1
+        self.objects.iter().map(|o| o.object_id).max().unwrap_or(0) + 1
     }
 
     fn ensure_plate(&mut self, plate: usize) -> usize {
@@ -891,7 +951,13 @@ impl Model {
 
     /// Compute a clean non-overlapping bed XY offset for placing a new object of
     /// `local_aabb` onto `plate`.
-    fn smart_bed_offset(&self, plate: usize, local_aabb: Aabb3, bed: &BedShape, near: Option<Aabb3>) -> Vec3 {
+    fn smart_bed_offset(
+        &self,
+        plate: usize,
+        local_aabb: Aabb3,
+        bed: &BedShape,
+        near: Option<Aabb3>,
+    ) -> Vec3 {
         let (x0, y0, x1, y1) = bed.printable_aabb();
         let (cx, cy) = bed.center();
         let size = local_aabb.size();
@@ -916,12 +982,8 @@ impl Model {
         };
 
         // Preferred origin: right next to `near` (for Clone) or bed center (for Add Primitive).
-        let base_x = near
-            .map(|a| a.max.x + 8.0)
-            .unwrap_or(cx - size.x * 0.5);
-        let base_y = near
-            .map(|a| a.min.y)
-            .unwrap_or(cy - size.y * 0.5);
+        let base_x = near.map(|a| a.max.x + 8.0).unwrap_or(cx - size.x * 0.5);
+        let base_y = near.map(|a| a.min.y).unwrap_or(cy - size.y * 0.5);
 
         let step_x = (size.x + 8.0).max(12.0);
         let step_y = (size.y + 8.0).max(12.0);
@@ -947,7 +1009,11 @@ impl Model {
             if tx < x0 + 2.0 || tx + size.x > x1 - 2.0 || ty < y0 + 2.0 || ty + size.y > y1 - 2.0 {
                 continue;
             }
-            let offset = Vec3::new(tx - local_aabb.min.x, ty - local_aabb.min.y, -local_aabb.min.z);
+            let offset = Vec3::new(
+                tx - local_aabb.min.x,
+                ty - local_aabb.min.y,
+                -local_aabb.min.z,
+            );
             let cand = Aabb3 {
                 min: local_aabb.min + offset,
                 max: local_aabb.max + offset,
@@ -960,7 +1026,11 @@ impl Model {
         // Fallback: place clamped near preferred position.
         let tx = base_x.clamp(x0 + 2.0, (x1 - size.x - 2.0).max(x0 + 2.0));
         let ty = base_y.clamp(y0 + 2.0, (y1 - size.y - 2.0).max(y0 + 2.0));
-        Vec3::new(tx - local_aabb.min.x, ty - local_aabb.min.y, -local_aabb.min.z)
+        Vec3::new(
+            tx - local_aabb.min.x,
+            ty - local_aabb.min.y,
+            -local_aabb.min.z,
+        )
     }
 
     /// Add a parametric primitive (`Cube` / `Cylinder` / `Sphere` / `Disc`) onto `plate`.
@@ -973,7 +1043,10 @@ impl Model {
     ) -> usize {
         let plate = self.ensure_plate(plate);
         // Normalize implicit single-plate indices before adding a new object.
-        if self.plates.len() == 1 && self.plates[0].object_indices.is_empty() && !self.objects.is_empty() {
+        if self.plates.len() == 1
+            && self.plates[0].object_indices.is_empty()
+            && !self.objects.is_empty()
+        {
             self.plates[0].object_indices = (0..self.objects.len()).collect();
         }
         let mesh = primitive_mesh(kind, size_mm);
@@ -1010,7 +1083,12 @@ impl Model {
     }
 
     /// Clone `object_idx` onto `plate` with a non-overlapping bed offset.
-    pub fn clone_object(&mut self, plate: usize, object_idx: usize, bed: &BedShape) -> Option<usize> {
+    pub fn clone_object(
+        &mut self,
+        plate: usize,
+        object_idx: usize,
+        bed: &BedShape,
+    ) -> Option<usize> {
         let src = self.objects.get(object_idx)?.clone();
         let plate = self.ensure_plate(plate);
         if self.plates.len() == 1 && self.plates[0].object_indices.is_empty() {
@@ -1148,11 +1226,7 @@ impl Model {
                 }
             } else {
                 for (ci, comp) in comps.into_iter().enumerate() {
-                    pieces.push((
-                        format!("{}_{}", vol.name, ci + 1),
-                        comp,
-                        vol.config.clone(),
-                    ));
+                    pieces.push((format!("{}_{}", vol.name, ci + 1), comp, vol.config.clone()));
                 }
             }
         }
@@ -1217,11 +1291,8 @@ impl Model {
                         next_part_id += 1;
                         id
                     };
-                    let mut part = ModelVolume::model_part(
-                        format!("{}_part{}", vol.name, ci + 1),
-                        comp,
-                        pid,
-                    );
+                    let mut part =
+                        ModelVolume::model_part(format!("{}_part{}", vol.name, ci + 1), comp, pid);
                     part.config = vol.config.clone();
                     part.hidden = vol.hidden;
                     new_volumes.push(part);
@@ -1235,6 +1306,7 @@ impl Model {
 
     /// Perform a horizontal planar cut of `object_idx` at `world_z`.
     /// Returns the object indices of the kept halves, or `None` if the cut missed.
+    #[allow(clippy::too_many_arguments)]
     pub fn cut_object_at_z(
         &mut self,
         plate: usize,
@@ -1313,7 +1385,10 @@ impl Model {
 
     /// Append a new empty build plate and return its index.
     pub fn add_plate(&mut self, name: Option<String>) -> usize {
-        if self.plates.len() == 1 && self.plates[0].object_indices.is_empty() && !self.objects.is_empty() {
+        if self.plates.len() == 1
+            && self.plates[0].object_indices.is_empty()
+            && !self.objects.is_empty()
+        {
             self.plates[0].object_indices = (0..self.objects.len()).collect();
         }
         let idx = self.plates.len();

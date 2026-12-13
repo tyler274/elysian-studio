@@ -168,8 +168,16 @@ impl Affine2 {
                     if nums.len() >= 3 {
                         let cx = nums[1];
                         let cy = nums[2];
-                        let t1 = Self { e: cx, f: cy, ..Self::default() };
-                        let t2 = Self { e: -cx, f: -cy, ..Self::default() };
+                        let t1 = Self {
+                            e: cx,
+                            f: cy,
+                            ..Self::default()
+                        };
+                        let t2 = Self {
+                            e: -cx,
+                            f: -cy,
+                            ..Self::default()
+                        };
                         t1.mul(r).mul(t2)
                     } else {
                         r
@@ -288,8 +296,10 @@ fn collect_shape_element(e: &BytesStart<'_>, xf: Affine2, out: &mut Vec<Vec<Vec2
                     .filter_map(|t| t.parse::<f32>().ok())
                     .collect();
                 let pts: Vec<Vec2> = nums
-                    .chunks_exact(2)
-                    .map(|c| Vec2::new(c[0], c[1]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[x, y]| Vec2::new(x, y))
                     .collect();
                 push_transformed(pts, xf, out);
             }
@@ -385,7 +395,11 @@ fn parse_path_d(d: &str) -> Vec<Vec<Vec2>> {
                 } else {
                     cur_loop.clear();
                 }
-                cur = if c == 'm' { cur + Vec2::new(x, y) } else { Vec2::new(x, y) };
+                cur = if c == 'm' {
+                    cur + Vec2::new(x, y)
+                } else {
+                    Vec2::new(x, y)
+                };
                 start = cur;
                 cur_loop.push(cur);
                 last_ctrl = None;
@@ -396,7 +410,11 @@ fn parse_path_d(d: &str) -> Vec<Vec<Vec2>> {
                 let (Some(x), Some(y)) = (read_f(&tokens, &mut i), read_f(&tokens, &mut i)) else {
                     break;
                 };
-                cur = if c == 'l' { cur + Vec2::new(x, y) } else { Vec2::new(x, y) };
+                cur = if c == 'l' {
+                    cur + Vec2::new(x, y)
+                } else {
+                    Vec2::new(x, y)
+                };
                 cur_loop.push(cur);
                 last_ctrl = None;
             }
@@ -581,10 +599,8 @@ fn sample_cubic(out: &mut Vec<Vec2>, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, ste
     for s in 1..=steps {
         let t = s as f32 / steps as f32;
         let u = 1.0 - t;
-        let p = p0 * (u * u * u)
-            + p1 * (3.0 * u * u * t)
-            + p2 * (3.0 * u * t * t)
-            + p3 * (t * t * t);
+        let p =
+            p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
         out.push(p);
     }
 }
@@ -660,7 +676,8 @@ fn extrude_polygon(mesh: &mut TriangleMesh, raw: &[Vec2], height: f32) {
     }
     // Top cap (+Z, CCW) and bottom cap (-Z, CW)
     for [a, b, c] in cap_tris {
-        mesh.indices.push([base + n + a, base + n + b, base + n + c]);
+        mesh.indices
+            .push([base + n + a, base + n + b, base + n + c]);
         mesh.indices.push([base + a, base + c, base + b]);
     }
     // Side walls (outward CCW)

@@ -110,12 +110,7 @@ impl LayerHeightProfile {
     /// Compact human-readable range summary for UI display.
     pub fn summary_label(&self) -> String {
         match (self.min_height(), self.max_height()) {
-            (Some(lo), Some(hi)) => format!(
-                "{} knots ({:.2}–{:.2} mm)",
-                self.knots.len(),
-                lo,
-                hi
-            ),
+            (Some(lo), Some(hi)) => format!("{} knots ({:.2}–{:.2} mm)", self.knots.len(), lo, hi),
             _ => "None".into(),
         }
     }

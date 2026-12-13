@@ -1546,6 +1546,13 @@ pub fn project_settings_json(settings: &SliceSettings) -> Result<String, ConfigE
             settings.filament_pre_cooling_temperature.to_string(),
         );
     }
+    if settings.filament_pre_cooling_temperature_nc != 0 {
+        insert(
+            &mut map,
+            "filament_pre_cooling_temperature_nc",
+            settings.filament_pre_cooling_temperature_nc.to_string(),
+        );
+    }
     if settings.filament_map_mode != crate::FilamentMapMode::AutoForFlush {
         insert(
             &mut map,
