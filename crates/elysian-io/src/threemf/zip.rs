@@ -18,6 +18,8 @@ use std::collections::BTreeMap;
 pub(crate) const MODEL_PATH: &str = "3D/3dmodel.model";
 pub(crate) const MODEL_SETTINGS_PATH: &str = "Metadata/model_settings.config";
 pub(crate) const PROJECT_SETTINGS_PATH: &str = "Metadata/project_settings.config";
+pub(crate) const LAYER_HEIGHTS_PROFILE_PATH: &str = "Metadata/layer_heights_profile.txt";
+const LEGACY_LAYER_HEIGHTS_PROFILE_PATH: &str = "Metadata/Slic3r_PE_layer_heights_profile.txt";
 #[allow(dead_code)]
 pub(crate) const SLICE_INFO_PATH: &str = "Metadata/slice_info.config";
 const RELS_PATH: &str = "_rels/.rels";
@@ -34,6 +36,7 @@ const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
   <Default Extension="config" ContentType="application/xml"/>
+  <Default Extension="txt" ContentType="text/plain"/>
   <Default Extension="gcode" ContentType="text/plain"/>
   <Default Extension="md5" ContentType="text/plain"/>
   <Default Extension="png" ContentType="image/png"/>
@@ -203,6 +206,10 @@ where
 
     let settings_xml = zip_optional(&mut zip, &entries, MODEL_SETTINGS_PATH)?;
     let project_json = zip_optional(&mut zip, &entries, PROJECT_SETTINGS_PATH)?;
+    let layer_heights_txt = match zip_optional(&mut zip, &entries, LAYER_HEIGHTS_PROFILE_PATH)? {
+        Some(txt) => Some(txt),
+        None => zip_optional(&mut zip, &entries, LEGACY_LAYER_HEIGHTS_PROFILE_PATH)?,
+    };
     let thumbnail_png = read_thumbnail_from_archive(&mut zip, &entries)?;
     let extra_n = extras.len();
 
@@ -215,6 +222,9 @@ where
     let t_set = Instant::now();
     if let Some(settings_xml) = settings_xml {
         crate::bbs::apply(&mut model, &settings_xml)?;
+    }
+    if let Some(ref txt) = layer_heights_txt {
+        apply_layer_heights_profile_txt(&mut model, txt);
     }
     if let Some(ref project_json) = project_json {
         model.settings = Some(
@@ -510,10 +520,83 @@ fn attr_quoted(src: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// Parse canonical Bambu Studio `Metadata/layer_heights_profile.txt`
+/// (or legacy PrusaSlicer `Metadata/Slic3r_PE_layer_heights_profile.txt`)
+/// and attach each profile onto `model.objects[object_id - 1]`.
+///
+/// Format (C++ `bbs_3mf.cpp::_extract_layer_heights_profile_config_from_archive`):
+/// `object_id=<1-based-index>|<z0>;<h0>;<z1>;<h1>;...`
+pub(super) fn apply_layer_heights_profile_txt(model: &mut Model, txt: &str) {
+    for raw_line in txt.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((id_part, data_part)) = line.split_once('|') else {
+            continue;
+        };
+        let Some((_, id_str)) = id_part.split_once('=') else {
+            continue;
+        };
+        let Ok(object_id) = id_str.trim().parse::<usize>() else {
+            continue;
+        };
+        if object_id == 0 {
+            continue;
+        }
+        let Some(obj) = model.objects.get_mut(object_id - 1) else {
+            continue;
+        };
+        let vals: Vec<f64> = data_part
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if vals.len() < 2 || !vals.len().is_multiple_of(2) {
+            continue;
+        }
+        let mut knots = Vec::with_capacity(vals.len() / 2);
+        for &[z_mm, height_mm] in vals.as_chunks::<2>().0 {
+            if z_mm.is_finite() && height_mm.is_finite() && height_mm > 0.0 {
+                knots.push(elysian_model::LayerHeightKnot { z_mm, height_mm });
+            }
+        }
+        if !knots.is_empty() {
+            let profile = elysian_model::LayerHeightProfile::from_knots(knots, 0.5, 2.0);
+            obj.set_layer_height_profile(Some(&profile));
+        }
+    }
+}
+
+/// Format all object variable layer height profiles into canonical Bambu Studio
+/// `Metadata/layer_heights_profile.txt` content (`None` if no object has a profile).
+pub(super) fn format_layer_heights_profile_txt(model: &Model) -> Option<String> {
+    let mut out = String::new();
+    for (idx, obj) in model.objects.iter().enumerate() {
+        let Some(profile) = obj.layer_height_profile() else {
+            continue;
+        };
+        if profile.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("object_id={}|", idx + 1));
+        for (ki, knot) in profile.knots.iter().enumerate() {
+            if ki > 0 {
+                out.push(';');
+            }
+            out.push_str(&format!("{:.6};{:.6}", knot.z_mm, knot.height_mm));
+        }
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 pub(super) fn write_package_with_thumbnail(
     model_xml: &str,
     settings_xml: &str,
     project_json: Option<&str>,
+    layer_heights_txt: Option<&str>,
     thumbnail_png: Option<&[u8]>,
 ) -> Result<Vec<u8>, IoError> {
     let mut cursor = Cursor::new(Vec::new());
@@ -541,6 +624,10 @@ pub(super) fn write_package_with_thumbnail(
         if let Some(json) = project_json {
             zip.start_file(PROJECT_SETTINGS_PATH, opts)?;
             zip.write_all(json.as_bytes())?;
+        }
+        if let Some(txt) = layer_heights_txt {
+            zip.start_file(LAYER_HEIGHTS_PROFILE_PATH, opts)?;
+            zip.write_all(txt.as_bytes())?;
         }
         if let Some(png) = thumbnail_png {
             zip.start_file("Metadata/plate_1.png", opts)?;

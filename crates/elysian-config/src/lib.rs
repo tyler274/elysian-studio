@@ -1592,6 +1592,16 @@ pub struct SliceSettings {
     pub machine_start_gcode: String,
     /// C++ `change_filament_gcode`. Expanded automatically on logical filament changes.
     pub change_filament_gcode: String,
+    /// C++ `printing_by_object_gcode`. Expanded automatically between sequential objects.
+    pub printing_by_object_gcode: String,
+    /// C++ `machine_load_filament_time` (seconds). Used by GCodeProcessor on filament loads.
+    pub machine_load_filament_time_s: f64,
+    /// C++ `machine_unload_filament_time` (seconds). Used by GCodeProcessor on filament unloads.
+    pub machine_unload_filament_time_s: f64,
+    /// C++ `machine_switch_extruder_time` (seconds). Used by GCodeProcessor on dual-extruder switches.
+    pub machine_switch_extruder_time_s: f64,
+    /// C++ `machine_hotend_change_time` (seconds). Used by GCodeProcessor on Vortek hotend swaps.
+    pub machine_hotend_change_time_s: f64,
     /// C++ `filament_start_gcode` for the active filament.
     pub filament_start_gcode: String,
     /// C++ `filament_type`.
@@ -1678,6 +1688,9 @@ pub struct SliceSettings {
     pub filament_map: Vec<i32>,
     /// C++ `physical_extruder_map` (logical filament id → physical nozzle).
     pub physical_extruder_map: Vec<i32>,
+    /// C++ `printer_extruder_id` (per-hotend-slot 1-based physical extruder ids;
+    /// e.g. `[1, 1, 1, 2, 2]` on Bambu Lab H2C Vortek).
+    pub printer_extruder_id: Vec<i32>,
     /// C++ `scan_first_layer`: nozzle-cam inspect on the second layer.
     pub scan_first_layer: bool,
     /// C++ `printer_structure` (`corexy`, `i3`, …).
@@ -2030,6 +2043,11 @@ impl Default for SliceSettings {
             retraction_distance_when_ec: 0.0,
             machine_start_gcode: String::new(),
             change_filament_gcode: String::new(),
+            printing_by_object_gcode: String::new(),
+            machine_load_filament_time_s: 0.0,
+            machine_unload_filament_time_s: 0.0,
+            machine_switch_extruder_time_s: 0.0,
+            machine_hotend_change_time_s: 0.0,
             filament_start_gcode: String::new(),
             filament_type: String::from("PLA"),
             filament_vendor: String::from("Generic"),
@@ -2073,6 +2091,7 @@ impl Default for SliceSettings {
             wrapping_detection_gcode: String::new(),
             filament_map: vec![1],
             physical_extruder_map: vec![0],
+            printer_extruder_id: Vec::new(),
             scan_first_layer: false,
             printer_structure: String::from("undefine"),
             print_sequence: String::from("by layer"),
@@ -2908,6 +2927,60 @@ impl SliceSettings {
             map => map[filament_id.min(map.len() - 1)],
         };
         (raw.max(1) as usize).saturating_sub(1)
+    }
+
+    /// Effective 0-based physical extruder index for `filament_id`, accounting
+    /// for H2C/multi-extruder auto-assignment when `filament_map` is collapsed
+    /// onto one extruder while `printer_extruder_id` exposes multiple extruders.
+    pub fn effective_filament_extruder_index(&self, filament_id: usize) -> usize {
+        if self.printer_extruder_id.len() > 1 && self.filament_map_mode != FilamentMapMode::Manual {
+            let mut distinct_exts: Vec<usize> = self
+                .printer_extruder_id
+                .iter()
+                .map(|&e| (e.max(1) as usize).saturating_sub(1))
+                .collect();
+            distinct_exts.sort_unstable();
+            distinct_exts.dedup();
+            let map_has_multiple = self
+                .filament_map
+                .iter()
+                .map(|&e| e.max(1))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1;
+            if distinct_exts.len() > 1 && !map_has_multiple {
+                return distinct_exts[filament_id % distinct_exts.len()];
+            }
+        }
+        self.filament_extruder_index(filament_id)
+    }
+
+    /// 0-based physical hotend / induction-nozzle slot assigned to `filament_id`.
+    ///
+    /// On single-nozzle printers (`printer_extruder_id.len() <= 1`), every
+    /// filament on an extruder shares its extruder's single hotend. On
+    /// multi-hotend Vortek printers like H2C (`printer_extruder_id = [1,1,1,2,2]`),
+    /// each filament gets its own induction hotend slot up to that extruder's
+    /// capacity so swaps between dedicated hotends require zero flush.
+    pub fn filament_hotend_index(&self, filament_id: usize) -> usize {
+        let ext = self.effective_filament_extruder_index(filament_id);
+        if self.printer_extruder_id.len() <= 1 {
+            return ext;
+        }
+        let ext_1based = (ext + 1) as i32;
+        let slots_for_ext: Vec<usize> = self
+            .printer_extruder_id
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, &e)| (e.max(1) == ext_1based).then_some(slot))
+            .collect();
+        if slots_for_ext.is_empty() {
+            return ext;
+        }
+        let rank_on_ext = (0..filament_id)
+            .filter(|&f| self.effective_filament_extruder_index(f) == ext)
+            .count();
+        slots_for_ext[rank_on_ext % slots_for_ext.len()]
     }
 
     /// C++ Bambu logical tool (`T{filament_id}`) for a 1-based filament id:

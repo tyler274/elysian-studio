@@ -157,7 +157,14 @@ pub fn write_project_3mf_bytes(
     } else {
         None
     };
-    zip::write_package_with_thumbnail(&exported.xml, &settings, project.as_deref(), thumbnail_png)
+    let layer_heights = zip::format_layer_heights_profile_txt(model);
+    zip::write_package_with_thumbnail(
+        &exported.xml,
+        &settings,
+        project.as_deref(),
+        layer_heights.as_deref(),
+        thumbnail_png,
+    )
 }
 
 pub fn write_project_3mf(

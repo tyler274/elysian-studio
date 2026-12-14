@@ -148,9 +148,17 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
     let interface = settings.enable_tower_interface_features;
     // Detect which layers actually trigger a toolchange (either intra-layer multi-tool
     // or a cross-layer filament transition); stop building the prime tower after the
-    // final toolchange layer (matching C++ `WipeTower::finish_layer`).
+    // final toolchange layer (matching C++ `WipeTower::finish_layer`). When a plate
+    // uses only one filament (zero toolchanges), skip the prime tower entirely unless
+    // Smooth timelapse (`timelapse_type == 1`) requires a parking tower.
     let tc_flags = layer_toolchange_flags(layers, settings);
     let last_tc_layer = tc_flags.iter().rposition(|&f| f);
+    if last_tc_layer.is_none() && settings.timelapse_type != 1 {
+        for layer in layers.iter_mut() {
+            layer.prime_tower.clear();
+        }
+        return;
+    }
 
     let x0 = settings.wipe_tower_x_mm;
     let y0 = settings.wipe_tower_y_mm;
@@ -342,6 +350,7 @@ mod tests {
     }
 
     fn dummy_layers(n: usize) -> Vec<Layer> {
+        let seg = vec![Point::from_mm(0.0, 0.0), Point::from_mm(10.0, 0.0)];
         (0..n)
             .map(|i| Layer {
                 z_mm: 0.2 * i as f64 + 0.1,
@@ -349,11 +358,11 @@ mod tests {
                 height_mm: 0.2,
                 print_z_mm: 0.2 * (i as f64 + 1.0),
                 contours: Vec::new(),
-                outer_walls: Vec::new(),
+                outer_walls: vec![seg.clone()],
                 inner_walls: Vec::new(),
                 gap_infill: Vec::new(),
                 infill_region: Vec::new(),
-                infill: Vec::new(),
+                infill: vec![seg.clone()],
                 combined_infill: Vec::new(),
                 combined_infill_height_mm: 0.0,
                 solid_infill: Vec::new(),
@@ -385,10 +394,31 @@ mod tests {
     }
 
     #[test]
+    fn single_filament_plate_in_multifilament_project_skips_prime_tower() {
+        let settings = SliceSettings {
+            enable_prime_tower: true,
+            filament_count: 3,
+            wall_filament: 1,
+            sparse_infill_filament: 1,
+            solid_infill_filament: 1,
+            prime_tower_width_mm: 35.0,
+            ..SliceSettings::default()
+        };
+        let mut layers = dummy_layers(5);
+        apply(&mut layers, &settings);
+        assert!(
+            layers.iter().all(|l| l.prime_tower.is_empty()),
+            "single-filament plate inside multi-filament project must skip prime tower"
+        );
+    }
+
+    #[test]
     fn interface_ribs_and_ironing_add_paths() {
         let mut settings = SliceSettings {
             enable_prime_tower: true,
             filament_count: 2,
+            wall_filament: 1,
+            sparse_infill_filament: 2,
             prime_tower_width_mm: 35.0,
             enable_tower_interface_features: false,
             prime_tower_flat_ironing: false,
@@ -418,13 +448,20 @@ mod tests {
         let mut settings = SliceSettings {
             enable_prime_tower: true,
             filament_count: 2,
+            wall_filament: 1,
+            sparse_infill_filament: 2,
             prime_tower_width_mm: 35.0,
             ..SliceSettings::default()
         };
         let mut sparse = dummy_layers(3);
+        // Only layer 2 triggers a toolchange; layer 1 uses sparse stabilization hatch.
+        sparse[0].infill.clear();
+        sparse[1].infill.clear();
         apply(&mut sparse, &settings);
         settings.flush_volumes_mm3 = vec![0.0, 3200.0, 3200.0, 0.0];
         let mut dense = dummy_layers(3);
+        dense[0].infill.clear();
+        dense[1].infill.clear();
         apply(&mut dense, &settings);
         assert!(
             dense[1].prime_tower.iter().map(|p| p.len()).sum::<usize>()

@@ -97,15 +97,13 @@ pub fn run() -> iced::Result {
 
     tracing_subscriber::fmt()
         .with_env_filter({
-            let mut filter = tracing_subscriber::EnvFilter::from_default_env()
+            let filter = tracing_subscriber::EnvFilter::from_default_env()
                 .add_directive("elysian_ui=info".parse().unwrap())
                 .add_directive("elysian_gpu=info".parse().unwrap());
             #[cfg(debug_assertions)]
-            {
-                filter = filter
-                    .add_directive("elysian_protocol=debug".parse().unwrap())
-                    .add_directive("elysian_ui=debug".parse().unwrap());
-            }
+            let filter = filter
+                .add_directive("elysian_protocol=debug".parse().unwrap())
+                .add_directive("elysian_ui=debug".parse().unwrap());
             filter
         })
         .init();
