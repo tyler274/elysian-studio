@@ -1069,6 +1069,33 @@ pub(super) fn apply_map_onto(s: &mut SliceSettings, map: &serde_json::Map<String
     if let Some(v) = text(map, "change_filament_gcode") {
         s.change_filament_gcode = v;
     }
+    if let Some(v) =
+        text(map, "printing_by_object_gcode").or_else(|| text(map, "between_objects_gcode"))
+    {
+        s.printing_by_object_gcode = v;
+    }
+    if let Some(v) = num(map, "machine_load_filament_time") {
+        s.machine_load_filament_time_s = v.max(0.0);
+    }
+    if let Some(v) = num(map, "ams_filament_load_time_ams") {
+        if v > 0.0 {
+            s.machine_load_filament_time_s = v;
+        }
+    }
+    if let Some(v) = num(map, "machine_unload_filament_time") {
+        s.machine_unload_filament_time_s = v.max(0.0);
+    }
+    if let Some(v) = num(map, "ams_filament_unload_time_ams") {
+        if v > 0.0 {
+            s.machine_unload_filament_time_s = v;
+        }
+    }
+    if let Some(v) = num(map, "machine_switch_extruder_time") {
+        s.machine_switch_extruder_time_s = v.max(0.0);
+    }
+    if let Some(v) = num(map, "machine_hotend_change_time") {
+        s.machine_hotend_change_time_s = v.max(0.0);
+    }
     if let Some(v) = text(map, "filament_start_gcode") {
         s.filament_start_gcode = v;
     }
@@ -1155,6 +1182,9 @@ pub(super) fn apply_map_onto(s: &mut SliceSettings, map: &serde_json::Map<String
     }
     if let Some(v) = ints(map, "physical_extruder_map") {
         s.physical_extruder_map = v;
+    }
+    if let Some(v) = ints(map, "printer_extruder_id") {
+        s.printer_extruder_id = v;
     }
     if let Some(v) = bool_val(map, "scan_first_layer") {
         s.scan_first_layer = v;

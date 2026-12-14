@@ -400,6 +400,10 @@ pub struct RegionFills {
     pub top: Vec<Polyline>,
     pub bottom: Vec<Polyline>,
     pub bridge: Vec<Polyline>,
+    /// Per-region top-shell polygons (used by per-region ironing).
+    pub top_region: Vec<Polygon>,
+    /// Per-region ironing paths (when region settings override ironing).
+    pub ironing: Vec<Polyline>,
 }
 
 impl RegionFills {
@@ -1200,6 +1204,8 @@ fn attach_single_region_filament(res: &mut SliceResult, settings: &SliceSettings
             bridge: layer.bridge.clone(),
             bottom: layer.bottom_surface.clone(),
             top: layer.top_surface.clone(),
+            top_region: layer.top_region.clone(),
+            ironing: layer.ironing.clone(),
         }];
     }
 }
@@ -5083,17 +5089,34 @@ mod tests {
     }
 
     #[test]
+    fn single_filament_plate_in_multifilament_project_skips_prime_tower() {
+        let mesh = TriangleMesh::cube(20.0);
+        let settings = SliceSettings {
+            enable_prime_tower: true,
+            filament_count: 3,
+            ..SliceSettings::default()
+        };
+        let sliced = slice_mesh(&mesh, &settings).unwrap();
+        assert!(
+            sliced.layers.iter().all(|l| l.prime_tower.is_empty()),
+            "plate using only 1 filament must skip prime tower even when project has filament_count=3"
+        );
+    }
+
+    #[test]
     fn multi_filament_fills_prime_tower() {
         let mesh = TriangleMesh::cube(20.0);
         let settings = SliceSettings {
             enable_prime_tower: true,
             filament_count: 2,
+            wall_filament: 1,
+            sparse_infill_filament: 2,
             ..SliceSettings::default()
         };
         let sliced = slice_mesh(&mesh, &settings).unwrap();
         assert!(
             sliced.layers.iter().any(|l| !l.prime_tower.is_empty()),
-            "C++ wipe tower fills the prime-tower square when has_wipe_tower"
+            "C++ wipe tower fills the prime-tower square when has_wipe_tower and >=2 filaments used"
         );
         let layer0 = &sliced.layers[0];
         assert!(
@@ -5105,9 +5128,15 @@ mod tests {
     #[test]
     fn wipe_tower_no_sparse_skips_layers_without_toolchange() {
         let mesh = TriangleMesh::cube(20.0);
+        // Bottom 3 layers are solid (filament 1 only -> no toolchange on layers 1..=2);
+        // sparse infill on layer 3+ switches to filament 2 so the plate genuinely needs a tower.
         let mut settings = SliceSettings {
             enable_prime_tower: true,
             filament_count: 2,
+            wall_filament: 1,
+            solid_infill_filament: 1,
+            sparse_infill_filament: 2,
+            bottom_shell_layers: 3,
             wipe_tower_no_sparse_layers: true,
             ..SliceSettings::default()
         };
@@ -5117,8 +5146,12 @@ mod tests {
             "layer 0 still prints the tower brim"
         );
         assert!(
-            sliced.layers[1..].iter().all(|l| l.prime_tower.is_empty()),
-            "C++ wipe_tower_no_sparse_layers skips layers with no toolchange"
+            sliced.layers[1].prime_tower.is_empty(),
+            "C++ wipe_tower_no_sparse_layers skips non-toolchange layer 1"
+        );
+        assert!(
+            !sliced.layers[4].prime_tower.is_empty(),
+            "toolchange layer still primes on tower"
         );
         settings.timelapse_type = 1;
         let smooth = slice_mesh(&mesh, &settings).unwrap();
@@ -6024,6 +6057,8 @@ mod tests {
         let p_low = SliceSettings {
             enable_prime_tower: true,
             filament_count: 2,
+            wall_filament: 1,
+            sparse_infill_filament: 2,
             prime_tower_width_mm: 30.0,
             filament_prime_volume: 25.0,
             ..SliceSettings::default()

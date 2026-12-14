@@ -307,6 +307,78 @@ pub fn format_time_dhms(mut time_s: f64) -> String {
     }
 }
 
+/// Tracks per-extruder loaded `(filament_id, hotend_id)` state to match C++
+/// `GCodeProcessor::process_filament_change` load / unload / switch timing.
+#[derive(Default)]
+struct ToolchangeTimer {
+    current_extruder: Option<u8>,
+    current_filament: Option<u8>,
+    loaded_in_extruder: BTreeMap<u8, (u8, usize)>,
+}
+
+impl ToolchangeTimer {
+    /// Record a tool selection and return the additional change duration (seconds).
+    ///
+    /// Matches C++ `GCodeProcessor::process_filament_change`:
+    /// - Before the first layer (or on the initial filament selection), only records
+    ///   state without charging mid-print swap overhead.
+    /// - Switching physical extruders adds `machine_switch_extruder_time_s`.
+    /// - Loading a different filament or Vortek hotend into the target extruder adds
+    ///   `machine_unload_filament_time_s` (if another filament/hotend was mounted
+    ///   there) plus `machine_load_filament_time_s` (and `machine_hotend_change_time_s`
+    ///   when swapping hotend slots on the same extruder).
+    fn on_select(
+        &mut self,
+        seen_layer: bool,
+        next_fil: u8,
+        next_ext: u8,
+        next_hotend: usize,
+        settings: &SliceSettings,
+    ) -> f64 {
+        let mut extra = 0.0;
+        if seen_layer && self.current_filament.is_some() {
+            let changed =
+                self.current_filament != Some(next_fil) || self.current_extruder != Some(next_ext);
+            if changed {
+                if let Some(prev_ext) = self.current_extruder {
+                    if prev_ext != next_ext {
+                        extra += settings.machine_switch_extruder_time_s.max(0.0);
+                    }
+                }
+                let prev_in_target = self.loaded_in_extruder.get(&next_ext).copied();
+                if prev_in_target != Some((next_fil, next_hotend)) {
+                    if let Some((_, prev_hotend)) = prev_in_target {
+                        extra += settings.machine_unload_filament_time_s.max(0.0);
+                        if prev_hotend != next_hotend {
+                            extra += settings.machine_hotend_change_time_s.max(0.0);
+                        }
+                    }
+                    extra += settings.machine_load_filament_time_s.max(0.0);
+                }
+            }
+        }
+        self.current_extruder = Some(next_ext);
+        self.current_filament = Some(next_fil);
+        self.loaded_in_extruder
+            .insert(next_ext, (next_fil, next_hotend));
+        extra
+    }
+}
+
+/// Extract a virtual G-code move body from a `;VG1 ...` comment line
+/// (C++ `GCodeProcessor::process_VG1`), returning `"G1 ..."` when matched.
+fn virtual_g1_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed
+        .strip_prefix(";VG1")
+        .or_else(|| trimmed.strip_prefix(";vg1"))?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(&trimmed[2..])
+    } else {
+        None
+    }
+}
+
 pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
     let mut x = 0.0_f64;
     let mut y = 0.0_f64;
@@ -322,7 +394,10 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
     let mut filament_mm = 0.0_f64;
     let mut wiping = false;
     let mut flushing = false;
+    let mut vflushing = false;
     let mut seen_layer = false;
+    let mut pending_filament_comment = false;
+    let mut tc_timer = ToolchangeTimer::default();
     let mut blocks = Vec::new();
     let mut prev_state: Option<PrevMove> = None;
     let mut print_accel = settings.default_acceleration_mm_s2.max(1.0);
@@ -338,14 +413,49 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
         } else if line.contains("WIPE_END") {
             wiping = false;
         }
-        if let Some(note) = line.trim().strip_prefix(';').map(str::trim) {
-            if note == "FLUSH_START" {
-                flushing = true;
-            } else if note == "FLUSH_END" {
-                flushing = false;
+        let mut is_virtual_g1 = false;
+        let effective_cmd_line = if let Some(vg1) = virtual_g1_line(line) {
+            is_virtual_g1 = true;
+            vg1.trim()
+        } else {
+            if let Some(note) = line.trim().strip_prefix(';').map(str::trim) {
+                if note == "FLUSH_START" {
+                    flushing = true;
+                } else if note == "FLUSH_END" {
+                    flushing = false;
+                } else if note == "VFLUSH_START" {
+                    vflushing = true;
+                } else if note == "VFLUSH_END" {
+                    vflushing = false;
+                } else if let Some(val) = note.strip_prefix("FILAMENT_ID:") {
+                    if let Ok(id) = val.trim().parse::<usize>() {
+                        let next_fil = id.saturating_sub(1).min(255) as u8;
+                        let next_ext = settings
+                            .effective_filament_extruder_index(next_fil as usize)
+                            .min(255) as u8;
+                        let next_hotend = settings.filament_hotend_index(next_fil as usize);
+                        let extra = tc_timer.on_select(
+                            seen_layer,
+                            next_fil,
+                            next_ext,
+                            next_hotend,
+                            settings,
+                        );
+                        if extra > 0.0 {
+                            pending_dwell_s += extra;
+                            completed_time_s += synchronize_motion(
+                                &mut blocks,
+                                &mut prev_state,
+                                &mut pending_dwell_s,
+                            );
+                        }
+                        pending_filament_comment = true;
+                    }
+                }
             }
-        }
-        let trimmed = strip_comment(line).trim();
+            strip_comment(line).trim()
+        };
+        let trimmed = effective_cmd_line;
         if trimmed.is_empty() {
             continue;
         }
@@ -365,7 +475,50 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
                         synchronize_motion(&mut blocks, &mut prev_state, &mut pending_dwell_s);
                 }
             }
+            "SYNC" => {
+                if let Some(seconds) = parse_axis(&upper, b'T') {
+                    if seconds.is_finite() && seconds > 0.0 {
+                        pending_dwell_s += seconds;
+                        completed_time_s +=
+                            synchronize_motion(&mut blocks, &mut prev_state, &mut pending_dwell_s);
+                    }
+                }
+                continue;
+            }
             _ => {}
+        }
+        if let Some(t_str) = command.strip_prefix('T') {
+            if !t_str.is_empty() && t_str.bytes().all(|b| b.is_ascii_digit()) {
+                if pending_filament_comment {
+                    pending_filament_comment = false;
+                    continue;
+                }
+                if let Ok(t_val) = t_str.parse::<u32>() {
+                    if t_val < 64 {
+                        let next_fil = t_val as u8;
+                        let next_ext = settings
+                            .effective_filament_extruder_index(next_fil as usize)
+                            .min(255) as u8;
+                        let next_hotend = settings.filament_hotend_index(next_fil as usize);
+                        let extra = tc_timer.on_select(
+                            seen_layer,
+                            next_fil,
+                            next_ext,
+                            next_hotend,
+                            settings,
+                        );
+                        if extra > 0.0 {
+                            pending_dwell_s += extra;
+                            completed_time_s += synchronize_motion(
+                                &mut blocks,
+                                &mut prev_state,
+                                &mut pending_dwell_s,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
         }
         if command == "M204" {
             apply_m204(
@@ -439,7 +592,10 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
         };
         let e_only = xyz < 1e-9 && de.abs() > 1e-9;
         let distance = if e_only { de.abs() } else { xyz };
-        if de > 0.0 && !wiping && (xyz > 1e-9 || (seen_layer && flushing)) {
+        if de > 0.0
+            && !wiping
+            && (xyz > 1e-9 || (seen_layer && (flushing || (is_virtual_g1 && vflushing))))
+        {
             filament_mm += de;
         }
         x = nx;
@@ -477,7 +633,9 @@ pub fn process_gcode(gcode: &str, settings: &SliceSettings) -> ProcessorResult {
             &mut prev_state,
         );
         blocks.push(block);
-        move_count += 1;
+        if !is_virtual_g1 {
+            move_count += 1;
+        }
     }
 
     completed_time_s += synchronize_motion(&mut blocks, &mut prev_state, &mut pending_dwell_s);
@@ -519,6 +677,7 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
     let mut filament_mm = 0.0_f64;
     let mut wiping = false;
     let mut flushing = false;
+    let mut vflushing = false;
     let mut overhang_active = false;
     let mut current_feature = MoveRole::Custom;
     let mut line_width_mm = settings.line_width_mm.max(0.05) as f32;
@@ -528,8 +687,9 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
     let mut seen_layer = false;
     let mut fan_percent = 0_u8;
     let mut filament_id: u8 = 0;
-    let mut extruder_id: u8 = settings.filament_extruder_index(0).min(255) as u8;
+    let mut extruder_id: u8 = settings.effective_filament_extruder_index(0).min(255) as u8;
     let mut pending_filament_comment = false;
+    let mut tc_timer = ToolchangeTimer::default();
     let mut toolchange_count = 0usize;
     let mut prev_was_non_extruding = true;
 
@@ -553,81 +713,110 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
 
     for line in gcode.lines() {
         let trimmed_line = line.trim();
-        if let Some(rest) = trimmed_line.strip_prefix(';') {
-            let note = rest.trim();
-            if note == "CHANGE_LAYER" {
-                if seen_layer {
-                    layer_move_ends.push(moves.len());
-                    layer_index = layer_index.saturating_add(1);
-                } else {
-                    seen_layer = true;
-                }
-                layer_zs.push(layer_z);
-                prev_was_non_extruding = true;
-            } else if let Some(val) = note.strip_prefix("Z_HEIGHT:") {
-                if let Ok(v) = val.trim().parse::<f32>() {
-                    layer_z = v;
-                    if let Some(last) = layer_zs.last_mut() {
-                        *last = v;
+        let mut is_virtual_g1 = false;
+        let trimmed = if let Some(vg1) = virtual_g1_line(line) {
+            is_virtual_g1 = true;
+            vg1.trim()
+        } else {
+            if let Some(rest) = trimmed_line.strip_prefix(';') {
+                let note = rest.trim();
+                if note == "CHANGE_LAYER" {
+                    if seen_layer {
+                        layer_move_ends.push(moves.len());
+                        layer_index = layer_index.saturating_add(1);
+                    } else {
+                        seen_layer = true;
                     }
-                }
-            } else if let Some(val) = note.strip_prefix("LAYER_HEIGHT:") {
-                if let Ok(v) = val.trim().parse::<f32>() {
-                    if v > 1e-4 {
-                        layer_height_mm = v;
-                    }
-                }
-            } else if let Some(val) = note.strip_prefix("FEATURE:") {
-                current_feature = MoveRole::from_feature(val);
-                overhang_active = current_feature == MoveRole::OverhangWall;
-            } else if let Some(val) = note.strip_prefix("LINE_WIDTH:") {
-                if let Ok(v) = val.trim().parse::<f32>() {
-                    if v > 1e-4 {
-                        line_width_mm = v;
-                    }
-                }
-            } else if note.contains("WIPE_START") {
-                wiping = true;
-            } else if note.contains("WIPE_END") {
-                wiping = false;
-            } else if note == "FLUSH_START" {
-                flushing = true;
-            } else if note == "FLUSH_END" {
-                flushing = false;
-            } else if note.contains("_OVERHANG_FAN_START") {
-                overhang_active = true;
-            } else if note.contains("_OVERHANG_FAN_END") {
-                overhang_active = false;
-            } else if let Some(val) = note.strip_prefix("FILAMENT_ID:") {
-                if let Ok(id) = val.trim().parse::<usize>() {
-                    let next_fil = id.saturating_sub(1).min(255) as u8;
-                    let next_ext =
-                        settings.filament_extruder_index(next_fil as usize).min(255) as u8;
-                    if seen_layer && (next_fil != filament_id || next_ext != extruder_id) {
-                        toolchange_count += 1;
-                        if next_ext == extruder_id {
-                            let fv = settings.flush_volume_mm3(
-                                i32::from(filament_id) + 1,
-                                i32::from(next_fil) + 1,
-                            );
-                            *flush_by_filament.entry(next_fil).or_insert(0.0) += fv;
+                    layer_zs.push(layer_z);
+                    prev_was_non_extruding = true;
+                } else if let Some(val) = note.strip_prefix("Z_HEIGHT:") {
+                    if let Ok(v) = val.trim().parse::<f32>() {
+                        layer_z = v;
+                        if let Some(last) = layer_zs.last_mut() {
+                            *last = v;
                         }
                     }
-                    filament_id = next_fil;
-                    extruder_id = next_ext;
-                    pending_filament_comment = true;
-                    prev_was_non_extruding = true;
+                } else if let Some(val) = note.strip_prefix("LAYER_HEIGHT:") {
+                    if let Ok(v) = val.trim().parse::<f32>() {
+                        if v > 1e-4 {
+                            layer_height_mm = v;
+                        }
+                    }
+                } else if let Some(val) = note.strip_prefix("FEATURE:") {
+                    current_feature = MoveRole::from_feature(val);
+                    overhang_active = current_feature == MoveRole::OverhangWall;
+                } else if let Some(val) = note.strip_prefix("LINE_WIDTH:") {
+                    if let Ok(v) = val.trim().parse::<f32>() {
+                        if v > 1e-4 {
+                            line_width_mm = v;
+                        }
+                    }
+                } else if note.contains("WIPE_START") {
+                    wiping = true;
+                } else if note.contains("WIPE_END") {
+                    wiping = false;
+                } else if note == "FLUSH_START" {
+                    flushing = true;
+                } else if note == "FLUSH_END" {
+                    flushing = false;
+                } else if note == "VFLUSH_START" {
+                    vflushing = true;
+                } else if note == "VFLUSH_END" {
+                    vflushing = false;
+                } else if note.contains("_OVERHANG_FAN_START") {
+                    overhang_active = true;
+                } else if note.contains("_OVERHANG_FAN_END") {
+                    overhang_active = false;
+                } else if let Some(val) = note.strip_prefix("FILAMENT_ID:") {
+                    if let Ok(id) = val.trim().parse::<usize>() {
+                        let next_fil = id.saturating_sub(1).min(255) as u8;
+                        let next_ext = settings
+                            .effective_filament_extruder_index(next_fil as usize)
+                            .min(255) as u8;
+                        let prev_hotend = settings.filament_hotend_index(filament_id as usize);
+                        let next_hotend = settings.filament_hotend_index(next_fil as usize);
+                        if seen_layer && (next_fil != filament_id || next_ext != extruder_id) {
+                            toolchange_count += 1;
+                            if prev_hotend == next_hotend && next_fil != filament_id {
+                                let fv = settings.flush_volume_mm3(
+                                    i32::from(filament_id) + 1,
+                                    i32::from(next_fil) + 1,
+                                );
+                                *flush_by_filament.entry(next_fil).or_insert(0.0) += fv;
+                            }
+                        }
+                        let extra = tc_timer.on_select(
+                            seen_layer,
+                            next_fil,
+                            next_ext,
+                            next_hotend,
+                            settings,
+                        );
+                        if extra > 0.0 {
+                            pending_dwell_s += extra;
+                            completed_time_s += synchronize_motion_indexed(
+                                &mut blocks,
+                                &mut block_move_indices,
+                                &mut moves,
+                                &mut prev_state,
+                                &mut pending_dwell_s,
+                            );
+                        }
+                        filament_id = next_fil;
+                        extruder_id = next_ext;
+                        pending_filament_comment = true;
+                        prev_was_non_extruding = true;
+                    }
+                }
+            } else {
+                if line.contains("WIPE_START") {
+                    wiping = true;
+                } else if line.contains("WIPE_END") {
+                    wiping = false;
                 }
             }
-        } else {
-            if line.contains("WIPE_START") {
-                wiping = true;
-            } else if line.contains("WIPE_END") {
-                wiping = false;
-            }
-        }
-
-        let trimmed = strip_comment(line).trim();
+            strip_comment(line).trim()
+        };
         if trimmed.is_empty() {
             continue;
         }
@@ -679,6 +868,21 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
                 }
                 continue;
             }
+            "SYNC" => {
+                if let Some(seconds) = parse_axis(&upper, b'T') {
+                    if seconds.is_finite() && seconds > 0.0 {
+                        pending_dwell_s += seconds;
+                        completed_time_s += synchronize_motion_indexed(
+                            &mut blocks,
+                            &mut block_move_indices,
+                            &mut moves,
+                            &mut prev_state,
+                            &mut pending_dwell_s,
+                        );
+                    }
+                }
+                continue;
+            }
             _ => {}
         }
         if let Some(t_str) = command.strip_prefix('T') {
@@ -692,17 +896,37 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
                     // Bambu logical filament tool commands are 0-based (T0..T63).
                     if t_val < 64 {
                         let next_fil = t_val as u8;
-                        let next_ext =
-                            settings.filament_extruder_index(next_fil as usize).min(255) as u8;
+                        let next_ext = settings
+                            .effective_filament_extruder_index(next_fil as usize)
+                            .min(255) as u8;
+                        let prev_hotend = settings.filament_hotend_index(filament_id as usize);
+                        let next_hotend = settings.filament_hotend_index(next_fil as usize);
                         if seen_layer && (next_fil != filament_id || next_ext != extruder_id) {
                             toolchange_count += 1;
-                            if next_ext == extruder_id {
+                            if prev_hotend == next_hotend && next_fil != filament_id {
                                 let fv = settings.flush_volume_mm3(
                                     i32::from(filament_id) + 1,
                                     i32::from(next_fil) + 1,
                                 );
                                 *flush_by_filament.entry(next_fil).or_insert(0.0) += fv;
                             }
+                        }
+                        let extra = tc_timer.on_select(
+                            seen_layer,
+                            next_fil,
+                            next_ext,
+                            next_hotend,
+                            settings,
+                        );
+                        if extra > 0.0 {
+                            pending_dwell_s += extra;
+                            completed_time_s += synchronize_motion_indexed(
+                                &mut blocks,
+                                &mut block_move_indices,
+                                &mut moves,
+                                &mut prev_state,
+                                &mut pending_dwell_s,
+                            );
                         }
                         filament_id = next_fil;
                         extruder_id = next_ext;
@@ -810,13 +1034,16 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
             current_feature
         };
 
-        if de > 0.0 && !wiping && (xyz > 1e-9 || (seen_layer && flushing)) {
+        if de > 0.0
+            && !wiping
+            && (xyz > 1e-9 || (seen_layer && (flushing || (is_virtual_g1 && vflushing))))
+        {
             filament_mm += de;
             *filament_mm_by_slot.entry(filament_id).or_insert(0.0) += de;
             filament_extruder_seen
                 .entry(filament_id)
                 .or_insert(extruder_id);
-            if role == MoveRole::PrimeTower {
+            if !is_virtual_g1 && role == MoveRole::PrimeTower {
                 *prime_tower_mm_by_slot.entry(filament_id).or_insert(0.0) += de;
             }
         }
@@ -833,7 +1060,7 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
         }
 
         // Emit a zero-duration Seam marker at the start of a new wall loop.
-        if seen_layer && prev_was_non_extruding && role.is_wall() {
+        if !is_virtual_g1 && seen_layer && prev_was_non_extruding && role.is_wall() {
             moves.push(ProcessedMove {
                 from: from_pt,
                 to: from_pt,
@@ -852,7 +1079,9 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
                 time_s: 0.0,
             });
         }
-        prev_was_non_extruding = !role.is_extrusion();
+        if !is_virtual_g1 {
+            prev_was_non_extruding = !role.is_extrusion();
+        }
 
         let inv = 1.0 / distance;
         let dir = if e_only {
@@ -877,32 +1106,36 @@ pub fn process_gcode_moves(gcode: &str, settings: &SliceSettings) -> ProcessedTo
             settings,
             &mut prev_state,
         );
-        let move_idx = moves.len();
-        let approx_flow = if role.is_extrusion() && de > 0.0 && distance > 1e-9 {
-            ((de * filament_area) / (distance / cruise)) as f32
-        } else {
-            0.0
-        };
-        moves.push(ProcessedMove {
-            from: from_pt,
-            to: to_pt,
-            role,
-            speed_mm_s: cruise as f32,
-            volumetric_flow_mm3_s: approx_flow,
-            layer_index,
-            layer_z: if layer_z > 0.0 { layer_z } else { to_pt[2] },
-            layer_time_s: 0.0,
-            fan_percent,
-            extruder_id,
-            filament_id,
-            line_width_mm,
-            layer_height_mm,
-            e_delta_mm: de as f32,
-            time_s: 0.0,
-        });
         blocks.push(block);
-        block_move_indices.push(move_idx);
-        move_count += 1;
+        if is_virtual_g1 {
+            block_move_indices.push(usize::MAX);
+        } else {
+            let move_idx = moves.len();
+            let approx_flow = if role.is_extrusion() && de > 0.0 && distance > 1e-9 {
+                ((de * filament_area) / (distance / cruise)) as f32
+            } else {
+                0.0
+            };
+            moves.push(ProcessedMove {
+                from: from_pt,
+                to: to_pt,
+                role,
+                speed_mm_s: cruise as f32,
+                volumetric_flow_mm3_s: approx_flow,
+                layer_index,
+                layer_z: if layer_z > 0.0 { layer_z } else { to_pt[2] },
+                layer_time_s: 0.0,
+                fan_percent,
+                extruder_id,
+                filament_id,
+                line_width_mm,
+                layer_height_mm,
+                e_delta_mm: de as f32,
+                time_s: 0.0,
+            });
+            block_move_indices.push(move_idx);
+            move_count += 1;
+        }
     }
 
     completed_time_s += synchronize_motion_indexed(

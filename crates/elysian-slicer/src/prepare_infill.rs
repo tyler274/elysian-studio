@@ -546,6 +546,8 @@ fn emit_shells(
                 } else {
                     bottom_paths.clone()
                 },
+                top_region: top_region.clone(),
+                ironing: Vec::new(),
             };
             if let Some(slot) = layer.region_fills.get_mut(r) {
                 *slot = fills;

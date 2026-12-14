@@ -10,7 +10,11 @@
 #      on `vmovaps`). Set `ELYSIAN_USE_SYSTEM_LD=1` (or `ELYSIAN_LINKER=lld` / `bfd`)
 #      when linking AVX2-exercising tests/builds until ElyLD fixes section alignment.
 #   3. Portable fallback (e.g. GitHub Actions `ubuntu-latest` or hosts without ElyLD):
-#      `ld.lld` -> `ld.bfd` -> system `ld` on PATH (excluding this wrapper dir) -> `/usr/bin/ld`.
+#      Inside Nix shells (`NIX_BINTOOLS` / `NIX_CC`), prefer the Nix bintools wrapper
+#      (`ld.lld` -> `ld.bfd` -> `ld`) first so Nix's `-dynamic-linker` and rpath flags
+#      are never bypassed by an unwrapped host/profile linker. Otherwise search `$PATH`
+#      (`ld.lld` -> `ld.bfd` -> `ld`, excluding this wrapper dir) and only fall back to
+#      `/usr/bin/ld` if no linker exists on `$PATH`.
 set -eu
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -41,7 +45,27 @@ find_in_path() {
   return 1
 }
 
+# Inside a Nix devShell/sandbox, prefer Nix's wrapped bintools so `-dynamic-linker`
+# points at Nix's glibc interpreter rather than a missing `/lib64/ld-linux-*.so.*`.
+find_in_nix_bintools() {
+  _target=$1
+  for _prefix in "${NIX_BINTOOLS:-}" "${NIX_CC:-}"; do
+    [ -n "$_prefix" ] || continue
+    _cand="$_prefix/bin/$_target"
+    if [ -x "$_cand" ] && [ ! -d "$_cand" ]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 exec_system_fallback() {
+  for _name in ld.lld ld.bfd ld; do
+    if _cand=$(find_in_nix_bintools "$_name"); then
+      exec "$_cand" "$@"
+    fi
+  done
   for _name in ld.lld ld.bfd ld; do
     if _cand=$(find_in_path "$_name"); then
       exec "$_cand" "$@"
@@ -58,12 +82,12 @@ exec_system_fallback() {
 if [ -n "${ELYSIAN_LINKER:-}" ]; then
   case "$ELYSIAN_LINKER" in
     lld|ld.lld)
-      if _cand=$(find_in_path ld.lld); then exec "$_cand" "$@"; fi
+      if _cand=$(find_in_nix_bintools ld.lld) || _cand=$(find_in_path ld.lld); then exec "$_cand" "$@"; fi
       printf '%s\n' "scripts/wild-bin/ld: ELYSIAN_LINKER=$ELYSIAN_LINKER requested but ld.lld not found" >&2
       exit 1
       ;;
     bfd|ld.bfd)
-      if _cand=$(find_in_path ld.bfd); then exec "$_cand" "$@"; fi
+      if _cand=$(find_in_nix_bintools ld.bfd) || _cand=$(find_in_path ld.bfd); then exec "$_cand" "$@"; fi
       printf '%s\n' "scripts/wild-bin/ld: ELYSIAN_LINKER=$ELYSIAN_LINKER requested but ld.bfd not found" >&2
       exit 1
       ;;
