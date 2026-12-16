@@ -119,7 +119,7 @@ scripts/cuda-env.sh target/cuda/release/elysian-cli slice tests/golden/cube_20mm
 # Studio: Slice menu -> Backend -> CUDA SIMT / CUDA Tile (session only).
 scripts/cuda-env.sh cargo oxide build --device-codegen-crate elysian_cuda_simt -- \
   --release -p elysian-ui --features cuda
-scripts/cuda-env.sh target/cuda/release/elysian-ui
+scripts/cuda-env.sh target/cuda/release/elysian-studio
 
 # Hardware parity tests (fail, never skip, without a GPU):
 scripts/cuda-env.sh cargo oxide test --device-codegen-crate elysian_cuda_simt -- \
