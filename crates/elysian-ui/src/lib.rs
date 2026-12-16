@@ -32,11 +32,12 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use elysian_config::{
     apply_sku_with_generic_base, clone_filament_as_user, delete_user_filament,
-    discover_studio_presets, list_filament_json_dir, list_studio_user_filaments, load_bbl_process,
-    load_default_catalog, overlay_bbl_profile, patch_filament_colour,
-    patch_user_filament_settings, profile_filament_id, project_settings_json,
-    read_bambu_studio_bootstrap, resolve_ams_filament, BblProfileEntry, BblProfileKind,
-    CatalogFilament, CatalogIndex, FilamentMapMode, SeamPosition, SliceSettings, TopOneWallType,
+    discover_studio_presets, discover_studio_presets_in, list_filament_json_dir,
+    list_studio_user_filaments, load_bbl_process, load_default_catalog, overlay_bbl_profile,
+    patch_filament_colour, patch_user_filament_settings, profile_filament_id,
+    project_settings_json, read_bambu_studio_bootstrap, read_bambu_studio_bootstrap_from,
+    resolve_ams_filament, BambuStudioBootstrap, BblProfileEntry, BblProfileKind, CatalogFilament,
+    CatalogIndex, FilamentMapMode, SeamPosition, SliceSettings, TopOneWallType,
 };
 use elysian_device::{AmsState, AmsTray, AmsUnit, MachineState};
 use elysian_gcode::{
@@ -63,10 +64,10 @@ use elysian_protocol::cloud_print::{
 use elysian_protocol::{
     auto_import_if_needed, camera_serial_from_bind, describe_hms, is_dummy_serial,
     load_cached_catalog, load_cloud_session, load_inventory, load_lan_codes, pack_config_3mf,
-    pack_sliced_3mf, refresh_catalog, save_cloud_session, save_inventory,
-    save_lan_codes, CloudApi, CloudDevice, CloudSession, FilamentSpool, Inventory, LanBackend,
+    pack_sliced_3mf, refresh_catalog, save_cloud_session, save_inventory, save_lan_codes, CloudApi,
+    CloudDevice, CloudSession, FilamentSpool, Inventory, LanBackend, LayerFilamentList,
     LoginResult, MqttSession, PlatePackInput, ProjectFileOpts, SessionConfig, SliceFilamentInfo,
-    SliceObjectInfo, Sliced3mfInput, StudioPrinter,
+    SliceNozzleInfo, SliceObjectInfo, Sliced3mfInput, StudioPrinter,
 };
 use elysian_slicer::{
     check_print_path_conflicts, compute_filament_map, run_with_threads, slice_objects_parallel,
@@ -313,6 +314,7 @@ pub struct App {
     calibration_layer_gcode: Option<String>,
     slice_all: bool,
     print_export: bool,
+    export_scope: ExportPlatesScope,
     recent_models: Vec<PathBuf>,
     recent_thumbs: HashMap<(PathBuf, u64), iced::widget::image::Handle>,
     project_file: Option<PathBuf>,
@@ -341,6 +343,15 @@ pub struct App {
     gui_test_mode: bool,
 }
 
+/// Target plate scope for `.gcode.3mf` export actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPlatesScope {
+    /// Export only the currently active plate.
+    CurrentPlate,
+    /// Export every fresh sliced plate in the project cache.
+    AllSlicedPlates,
+}
+
 #[allow(private_interfaces)]
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -366,6 +377,7 @@ pub enum Message {
     CenterSelected,
     CameraBottom,
     ExportGcode3mf,
+    ExportAllPlatesGcode3mf,
     ExportStl,
     ExportStlPicked(Option<PathBuf>),
     ExportGcode,
@@ -1055,10 +1067,7 @@ pub enum CalibrationMsg {
     RetractEnd(String),
     RetractStep(String),
     GeneratePlate,
-    RequestPrinterCalibration {
-        bitmask: u32,
-        label: &'static str,
-    },
+    RequestPrinterCalibration { bitmask: u32, label: &'static str },
     ConfirmPrinterCalibration,
     CancelPrinterCalibration,
     RunPrinterCalibration(u32),
@@ -1151,7 +1160,18 @@ impl App {
             scene.set_mesh(mesh);
         }
         scene.pack_gpu();
-        let discovered_presets = discover_studio_presets();
+        let (discovered_processes, discovered_filaments, discovered_machines, studio_filaments) =
+            if bootstrap_from_disk {
+                let discovered = discover_studio_presets();
+                (
+                    discovered.processes,
+                    discovered.filaments,
+                    discovered.machines,
+                    list_studio_user_filaments(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
         let mut app = Self {
             adapter,
             scene,
@@ -1180,11 +1200,11 @@ impl App {
             pack_inflight: false,
             pack_gen: 0,
             mqtt_status: String::new(),
-            process_profiles: discovered_presets.processes,
-            filament_profiles: discovered_presets.filaments,
+            process_profiles: discovered_processes,
+            filament_profiles: discovered_filaments,
             user_filaments: Vec::new(),
-            studio_filaments: list_studio_user_filaments(),
-            machine_profiles: discovered_presets.machines,
+            studio_filaments,
+            machine_profiles: discovered_machines,
             process_name: None,
             filament_name: None,
             machine_name: None,
@@ -1272,6 +1292,7 @@ impl App {
             calibration_layer_gcode: None,
             slice_all: false,
             print_export: false,
+            export_scope: ExportPlatesScope::CurrentPlate,
             recent_models: Vec::new(),
             recent_thumbs: HashMap::new(),
             project_file: None,
@@ -1310,8 +1331,6 @@ impl App {
                 app.draft_archived = first.archived;
                 app.selected_spool = Some(0);
             }
-        } else {
-            app.catalog = load_default_catalog();
         }
         app.init_filament_slots();
         app.sync_keep_solid();
@@ -1337,12 +1356,34 @@ impl App {
         app
     }
 
+    /// Construct a hermetic `App` bootstrapped from an explicit Bambu Studio
+    /// directory fixture (e.g. a tempdir containing `BambuStudio.conf` and/or
+    /// `system/BBL/`) without reading or mutating host `$HOME`.
+    pub fn new_with_bootstrap_fixture(adapter: String, studio_dir: &std::path::Path) -> Self {
+        let mut app = Self::new_internal(adapter, false);
+        let discovered = discover_studio_presets_in(studio_dir);
+        app.process_profiles = discovered.processes;
+        app.filament_profiles = discovered.filaments;
+        app.machine_profiles = discovered.machines;
+        app.init_filament_slots();
+        let boot = read_bambu_studio_bootstrap_from(&studio_dir.join("BambuStudio.conf"));
+        app.apply_bambu_studio_bootstrap(boot);
+        app.sync_solid_styles();
+        app.sync_gizmo();
+        app.sync_filament_map();
+        app
+    }
+
     fn bootstrap_from_bambu_studio(&mut self) {
         // Auto-import Bambu Studio credentials & LAN access codes on first run or when
         // config has a stale placeholder serial (e.g. `01H2C0000000001`).
         let _ = auto_import_if_needed(&elysian_protocol::default_config_dir());
+        let boot = read_bambu_studio_bootstrap();
+        self.apply_bambu_studio_bootstrap(boot);
+    }
 
-        if let Some(boot) = read_bambu_studio_bootstrap() {
+    fn apply_bambu_studio_bootstrap(&mut self, boot: Option<BambuStudioBootstrap>) {
+        if let Some(boot) = boot {
             if let Some(machine) = boot.machine.as_deref().filter(|s| !s.trim().is_empty()) {
                 if self.machine_profiles.iter().any(|p| p.name == machine) {
                     self.apply_named_profile(BblProfileKind::Machine, machine);
@@ -1526,9 +1567,12 @@ impl App {
         self.project_meta = ProjectMeta {
             title: "H2C Dual-Nozzle Calibration Assembly".into(),
             author: "Elysian Engineering".into(),
-            description: "Multi-plate functional enclosure with PVA/PLA-S interface supports.".into(),
+            description: "Multi-plate functional enclosure with PVA/PLA-S interface supports."
+                .into(),
             license: "CC BY 4.0".into(),
-            notes: "Use Textured PEI Plate at 55°C; Left (T0) PLA Basic Green, Right (T1) Support W.".into(),
+            notes:
+                "Use Textured PEI Plate at 55°C; Left (T0) PLA Basic Green, Right (T1) Support W."
+                    .into(),
         };
         if let Some(model) = self.model.as_mut().map(Arc::make_mut) {
             if model.plates.len() < 2 {
@@ -1876,10 +1920,8 @@ impl App {
         if self.cloud_session.serial != serial && !is_dummy_serial(serial) {
             self.cloud_session.serial = serial.to_string();
             if self.cloud_session.has_bearer() {
-                let _ = save_cloud_session(
-                    elysian_protocol::default_config_dir(),
-                    &self.cloud_session,
-                );
+                let _ =
+                    save_cloud_session(elysian_protocol::default_config_dir(), &self.cloud_session);
             }
         }
     }
@@ -1925,59 +1967,59 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Viewport(event) => {
-                match event {
-                    ViewportEvent::ContextMenu {
-                        screen_pos,
+            Message::Viewport(event) => match event {
+                ViewportEvent::ContextMenu {
+                    screen_pos,
+                    hit_object,
+                } => {
+                    self.close_all_menus();
+                    if let Some(obj_idx) = hit_object {
+                        self.select_plate_object_by_solid(obj_idx);
+                    }
+                    self.context_menu = Some(ContextMenuState {
+                        x: screen_pos.0,
+                        y: screen_pos.1,
                         hit_object,
-                    } => {
-                        self.close_all_menus();
-                        if let Some(obj_idx) = hit_object {
-                            self.select_plate_object_by_solid(obj_idx);
-                        }
-                        self.context_menu = Some(ContextMenuState {
-                            x: screen_pos.0,
-                            y: screen_pos.1,
-                            hit_object,
-                        });
-                    }
-                    ViewportEvent::SelectObject { hit_object, .. } => {
-                        self.context_menu = None;
-                        if let Some(solid_idx) = hit_object {
-                            self.select_plate_object_by_solid(solid_idx);
-                        }
-                    }
-                    ViewportEvent::PaintStroke {
-                        ndc_x,
-                        ndc_y,
-                        aspect,
-                        phase,
-                    } => {
-                        self.context_menu = None;
-                        if phase == PaintStrokePhase::Start {
-                            self.ext_paint_stroke_begin();
-                        }
-                        if self.prepare_ext.color_paint_active || self.prepare_ext.is_support_seam_paint_active() {
-                            self.ext_paint_stroke(ndc_x, ndc_y, aspect);
-                        } else if self.paint_kind.is_some() {
-                            self.paint_pick(ndc_x, ndc_y, aspect);
-                        }
-                        self.mark_plate_dirty(self.plate);
-                    }
-                    other => {
-                        if matches!(
-                            other,
-                            ViewportEvent::Click { .. } | ViewportEvent::DragStart { .. }
-                        ) {
-                            self.context_menu = None;
-                        }
-                        if matches!(other, ViewportEvent::DragEnd) {
-                            self.mark_plate_dirty(self.plate);
-                        }
-                        self.handle_viewport(other);
+                    });
+                }
+                ViewportEvent::SelectObject { hit_object, .. } => {
+                    self.context_menu = None;
+                    if let Some(solid_idx) = hit_object {
+                        self.select_plate_object_by_solid(solid_idx);
                     }
                 }
-            }
+                ViewportEvent::PaintStroke {
+                    ndc_x,
+                    ndc_y,
+                    aspect,
+                    phase,
+                } => {
+                    self.context_menu = None;
+                    if phase == PaintStrokePhase::Start {
+                        self.ext_paint_stroke_begin();
+                    }
+                    if self.prepare_ext.color_paint_active
+                        || self.prepare_ext.is_support_seam_paint_active()
+                    {
+                        self.ext_paint_stroke(ndc_x, ndc_y, aspect);
+                    } else if self.paint_kind.is_some() {
+                        self.paint_pick(ndc_x, ndc_y, aspect);
+                    }
+                    self.mark_plate_dirty(self.plate);
+                }
+                other => {
+                    if matches!(
+                        other,
+                        ViewportEvent::Click { .. } | ViewportEvent::DragStart { .. }
+                    ) {
+                        self.context_menu = None;
+                    }
+                    if matches!(other, ViewportEvent::DragEnd) {
+                        self.mark_plate_dirty(self.plate);
+                    }
+                    self.handle_viewport(other);
+                }
+            },
             Message::Workspace(workspace) => {
                 let left_device =
                     self.workspace == Workspace::Device && workspace != Workspace::Device;
@@ -2149,11 +2191,33 @@ impl App {
             }
             Message::ExportGcode3mf => {
                 self.close_all_menus();
-                if self.last_gcode.is_none() {
+                if self
+                    .build_sliced_3mf_for_scope(ExportPlatesScope::CurrentPlate)
+                    .is_none()
+                {
                     self.push_toast("Slice plate before exporting .gcode.3mf.".into());
                     return Task::none();
                 }
-                return Task::perform(pick_export_path(), Message::ExportPicked);
+                self.export_scope = ExportPlatesScope::CurrentPlate;
+                return Task::perform(
+                    pick_export_path(ExportPlatesScope::CurrentPlate),
+                    Message::ExportPicked,
+                );
+            }
+            Message::ExportAllPlatesGcode3mf => {
+                self.close_all_menus();
+                if self
+                    .build_sliced_3mf_for_scope(ExportPlatesScope::AllSlicedPlates)
+                    .is_none()
+                {
+                    self.push_toast("Slice at least one plate before exporting .gcode.3mf.".into());
+                    return Task::none();
+                }
+                self.export_scope = ExportPlatesScope::AllSlicedPlates;
+                return Task::perform(
+                    pick_export_path(ExportPlatesScope::AllSlicedPlates),
+                    Message::ExportPicked,
+                );
             }
             Message::ExportStl => {
                 self.close_all_menus();
@@ -2623,7 +2687,11 @@ impl App {
                     return Task::none();
                 }
                 if self.print_export {
-                    return Task::perform(pick_export_path(), Message::ExportPicked);
+                    self.export_scope = ExportPlatesScope::CurrentPlate;
+                    return Task::perform(
+                        pick_export_path(ExportPlatesScope::CurrentPlate),
+                        Message::ExportPicked,
+                    );
                 }
                 self.open_print_modal();
                 return Task::none();
@@ -2637,7 +2705,7 @@ impl App {
             }
             Message::ExportPicked(None) => {}
             Message::ExportPicked(Some(path)) => {
-                let Some(sliced_input) = self.build_sliced_3mf_input() else {
+                let Some(sliced_input) = self.build_sliced_3mf_for_scope(self.export_scope) else {
                     self.status = "slice before send".into();
                     return Task::none();
                 };
@@ -3590,10 +3658,7 @@ impl App {
     }
 
     fn render_print_modal_overlay(&self) -> Element<'_, Message> {
-        let printer_name = self
-            .machine_name
-            .as_deref()
-            .unwrap_or("Bambu Lab Printer");
+        let printer_name = self.machine_name.as_deref().unwrap_or("Bambu Lab Printer");
         let data = print_modal::PrintModalViewData {
             printer_name,
             serial: &self.serial,
@@ -3623,9 +3688,11 @@ impl App {
         }
         let mesh = self.scene.mesh.clone();
         let filaments = self.filament_metas();
-        let profile = self
-            .prepare_ext
-            .active_slicer_layer_height_profile(self.model.as_deref(), self.plate, &self.settings);
+        let profile = self.prepare_ext.active_slicer_layer_height_profile(
+            self.model.as_deref(),
+            self.plate,
+            &self.settings,
+        );
         let cancel = AtomicBool::new(false);
         let sliced_res = if let Some(model) = &self.model {
             let vols = model.world_volumes_for_plate(self.plate);
@@ -3643,40 +3710,42 @@ impl App {
             slice_with_progress(&mesh, &settings, profile.as_ref(), &cancel, &|_| {})
         };
         match sliced_res {
-            Ok(result) => match write_gcode_and_process(&settings, &result, &GcodeOptions::default())
-            {
-                Ok((gcode, processed)) => {
-                    let est = (processed.summary.time_s > 0.0)
-                        .then_some(processed.summary.time_s)
-                        .or_else(|| parse_gcode(&gcode).estimated_seconds);
-                    let toolpaths = preview_pane::toolpath_from_processed(&processed, filaments);
-                    let status = format!(
-                        "sliced {} layers @ {}mm (cpu)",
-                        result.layers.len(),
-                        settings.layer_height_mm
-                    );
-                    let plate_gen = self.plate_dirty_gen(self.plate);
-                    self.plate_slice_cache.insert(
-                        self.plate,
-                        CachedPlateSlice {
-                            dirty_gen: plate_gen,
-                            gcode: gcode.clone(),
-                            estimated_seconds: est,
-                            toolpaths: toolpaths.clone(),
-                            status: status.clone(),
-                        },
-                    );
-                    self.preview_pane.set_gcode_source(&gcode);
-                    self.last_gcode = Some(gcode);
-                    self.estimated_seconds = est;
-                    self.status = status;
-                    self.scene.set_toolpaths(toolpaths);
-                    self.preview_pane.apply_to_scene(&mut self.scene);
-                    self.workspace = Workspace::Preview;
-                    self.sync_keep_solid();
+            Ok(result) => {
+                match write_gcode_and_process(&settings, &result, &GcodeOptions::default()) {
+                    Ok((gcode, processed)) => {
+                        let est = (processed.summary.time_s > 0.0)
+                            .then_some(processed.summary.time_s)
+                            .or_else(|| parse_gcode(&gcode).estimated_seconds);
+                        let toolpaths =
+                            preview_pane::toolpath_from_processed(&processed, filaments);
+                        let status = format!(
+                            "sliced {} layers @ {}mm (cpu)",
+                            result.layers.len(),
+                            settings.layer_height_mm
+                        );
+                        let plate_gen = self.plate_dirty_gen(self.plate);
+                        self.plate_slice_cache.insert(
+                            self.plate,
+                            CachedPlateSlice {
+                                dirty_gen: plate_gen,
+                                gcode: gcode.clone(),
+                                estimated_seconds: est,
+                                toolpaths: toolpaths.clone(),
+                                status: status.clone(),
+                            },
+                        );
+                        self.preview_pane.set_gcode_source(&gcode);
+                        self.last_gcode = Some(gcode);
+                        self.estimated_seconds = est;
+                        self.status = status;
+                        self.scene.set_toolpaths(toolpaths);
+                        self.preview_pane.apply_to_scene(&mut self.scene);
+                        self.workspace = Workspace::Preview;
+                        self.sync_keep_solid();
+                    }
+                    Err(err) => self.status = format!("gcode failed: {err}"),
                 }
-                Err(err) => self.status = format!("gcode failed: {err}"),
-            },
+            }
             Err(err) => self.status = format!("cpu slice failed: {err}"),
         }
     }
@@ -3715,19 +3784,20 @@ impl App {
     }
 
     pub(crate) fn mark_plate_dirty(&mut self, plate: usize) {
-        self.slice_dirty_gen = self.slice_dirty_gen.wrapping_add(1);
-        self.plate_dirty_gens.insert(plate, self.slice_dirty_gen);
+        // Bump ONLY this plate's generation so other sliced plates stay fresh in `plate_slice_cache`.
+        let next = self.plate_dirty_gen(plate).wrapping_add(1);
+        self.plate_dirty_gens.insert(plate, next);
     }
 
     pub(crate) fn mark_slice_dirty(&mut self) {
-        self.slice_dirty_gen = self.slice_dirty_gen.wrapping_add(1);
-        let n = self.plate_count();
-        for p in 0..n {
-            self.plate_dirty_gens.insert(p, self.slice_dirty_gen);
-        }
-        for k in self.plate_slice_cache.keys().copied().collect::<Vec<_>>() {
-            self.plate_dirty_gens.insert(k, self.slice_dirty_gen);
-        }
+        // Advance global generation strictly past every per-plate generation so all plates invalidate.
+        let max_gen = self
+            .plate_dirty_gens
+            .values()
+            .copied()
+            .fold(self.slice_dirty_gen, u64::max);
+        self.slice_dirty_gen = max_gen.wrapping_add(1);
+        self.plate_dirty_gens.clear();
     }
 
     fn apply_cached_plate_slice(&mut self, plate: usize) -> bool {
@@ -4063,7 +4133,13 @@ impl App {
                             print_modal::NozzleChoice::Left => 1,
                             print_modal::NozzleChoice::Right
                             | print_modal::NozzleChoice::Rack(_) => 2,
-                            print_modal::NozzleChoice::Auto => if idx == 0 { 1 } else { 2 },
+                            print_modal::NozzleChoice::Auto => {
+                                if idx == 0 {
+                                    1
+                                } else {
+                                    2
+                                }
+                            }
                         };
                         elysian_protocol::mqtt::AutoNozzleGroup {
                             id: idx as i32,
@@ -4086,11 +4162,10 @@ impl App {
                         let Some(body) = reply else {
                             return Err("printer did not reply to get_auto_nozzle_mapping".into());
                         };
-                        let parsed =
-                            elysian_protocol::mqtt::parse_auto_nozzle_mapping_reply(&body)
-                                .ok_or_else(|| {
-                                    "unexpected reply format for get_auto_nozzle_mapping".to_string()
-                                })?;
+                        let parsed = elysian_protocol::mqtt::parse_auto_nozzle_mapping_reply(&body)
+                            .ok_or_else(|| {
+                                "unexpected reply format for get_auto_nozzle_mapping".to_string()
+                            })?;
                         if !parsed.is_ok() {
                             return Err(format!(
                                 "get_auto_nozzle_mapping failed (errno={}, reason={})",
@@ -4121,7 +4196,19 @@ impl App {
             }
             PrintModalMsg::Export3mf => {
                 self.print_modal.open = false;
-                return Task::perform(pick_export_path(), Message::ExportPicked);
+                self.export_scope = ExportPlatesScope::CurrentPlate;
+                return Task::perform(
+                    pick_export_path(ExportPlatesScope::CurrentPlate),
+                    Message::ExportPicked,
+                );
+            }
+            PrintModalMsg::ExportAllPlates3mf => {
+                self.print_modal.open = false;
+                self.export_scope = ExportPlatesScope::AllSlicedPlates;
+                return Task::perform(
+                    pick_export_path(ExportPlatesScope::AllSlicedPlates),
+                    Message::ExportPicked,
+                );
             }
             PrintModalMsg::ConfirmSend => {
                 self.print_modal.open = false;
@@ -4233,22 +4320,22 @@ impl App {
         use prepare_ext::{PrepareExtMsg, PrepareToolPanel};
         match action {
             ContextAction::Clone => {
-                return self.update(Message::PrepareExt(PrepareExtMsg::CloneSelectedObject));
+                self.update(Message::PrepareExt(PrepareExtMsg::CloneSelectedObject))
             }
             ContextAction::Delete => {
-                return self.update(Message::PrepareExt(PrepareExtMsg::DeleteSelectedObject));
+                self.update(Message::PrepareExt(PrepareExtMsg::DeleteSelectedObject))
             }
             ContextAction::Split => {
-                return self.update(Message::PrepareExt(PrepareExtMsg::SplitSelectedToObjects));
+                self.update(Message::PrepareExt(PrepareExtMsg::SplitSelectedToObjects))
             }
             ContextAction::Center => {
                 self.center_selected_on_bed();
                 Task::none()
             }
             ContextAction::LayOnFace => self.update(Message::PlaterTool(PlaterTool::LayOnFace)),
-            ContextAction::Cut => self.update(Message::PrepareExt(
-                PrepareExtMsg::ToggleToolPanel(PrepareToolPanel::Cut),
-            )),
+            ContextAction::Cut => self.update(Message::PrepareExt(PrepareExtMsg::ToggleToolPanel(
+                PrepareToolPanel::Cut,
+            ))),
             ContextAction::AddModifier => {
                 self.update(Message::PrepareExt(PrepareExtMsg::AddModifierCube))
             }
@@ -4364,9 +4451,15 @@ impl App {
             let safe = sanitize_file_stem(&item.meta.name);
             let path = dir.join(format!("{safe}.json"));
             let mut map = serde_json::Map::new();
-            map.insert("name".into(), serde_json::Value::String(item.meta.name.clone()));
+            map.insert(
+                "name".into(),
+                serde_json::Value::String(item.meta.name.clone()),
+            );
             map.insert("type".into(), serde_json::Value::String(sub.into()));
-            map.insert("instantiation".into(), serde_json::Value::String("true".into()));
+            map.insert(
+                "instantiation".into(),
+                serde_json::Value::String("true".into()),
+            );
             for (k, v) in &item.values {
                 map.insert(k.clone(), serde_json::Value::String(v.clone()));
             }
@@ -4404,7 +4497,9 @@ impl App {
             name: if spool.series.is_empty() {
                 spool.label()
             } else {
-                format!("{} {}", spool.brand, spool.series).trim().to_string()
+                format!("{} {}", spool.brand, spool.series)
+                    .trim()
+                    .to_string()
             },
             material: if spool.material_type.is_empty() {
                 "PLA".into()
@@ -4487,14 +4582,18 @@ impl App {
     }
 
     fn render_plate_thumbnail_png(&self, plate: usize) -> Option<Vec<u8>> {
-        let w = 256u32;
-        let h = 256u32;
+        self.render_plate_thumbnail_png_sized(plate, 256, 256)
+    }
+
+    fn render_plate_thumbnail_png_sized(&self, plate: usize, w: u32, h: u32) -> Option<Vec<u8>> {
         let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let grid_step = (w / 8).max(8);
+        let border = (w / 64).max(2);
         for y in 0..h {
             for x in 0..w {
                 let idx = ((y * w + x) * 4) as usize;
-                let on_grid = (x % 32 == 0) || (y % 32 == 0);
-                let on_border = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
+                let on_grid = x.is_multiple_of(grid_step) || y.is_multiple_of(grid_step);
+                let on_border = x < border || y < border || x >= w - border || y >= h - border;
                 let (r, g, b) = if on_border {
                     (0x00, 0xAE, 0x42)
                 } else if on_grid {
@@ -4510,7 +4609,7 @@ impl App {
         let bw = bed.width().max(1.0);
         let bh = bed.height().max(1.0);
         if let Some(model) = &self.model {
-            for (vi, vol) in model.world_volumes_for_plate(plate).iter().enumerate() {
+            for vol in model.world_volumes_for_plate(plate) {
                 let ext = vol
                     .config
                     .get("extruder")
@@ -4524,12 +4623,11 @@ impl App {
                 let cr = (rgb[0] * 255.0).round().clamp(40.0, 255.0) as u8;
                 let cg = (rgb[1] * 255.0).round().clamp(40.0, 255.0) as u8;
                 let cb = (rgb[2] * 255.0).round().clamp(40.0, 255.0) as u8;
-                let _ = vi;
                 if let Some(aabb) = vol.mesh.aabb() {
-                    let x0 = (((aabb.min.x - bed_min_x) / bw).clamp(0.0, 1.0) * (w - 1) as f32)
-                        as u32;
-                    let x1 = (((aabb.max.x - bed_min_x) / bw).clamp(0.0, 1.0) * (w - 1) as f32)
-                        as u32;
+                    let x0 =
+                        (((aabb.min.x - bed_min_x) / bw).clamp(0.0, 1.0) * (w - 1) as f32) as u32;
+                    let x1 =
+                        (((aabb.max.x - bed_min_x) / bw).clamp(0.0, 1.0) * (w - 1) as f32) as u32;
                     let y0 = ((1.0 - ((aabb.max.y - bed_min_y) / bh).clamp(0.0, 1.0))
                         * (h - 1) as f32) as u32;
                     let y1 = ((1.0 - ((aabb.min.y - bed_min_y) / bh).clamp(0.0, 1.0))
@@ -4546,7 +4644,12 @@ impl App {
         encode_png(&rgba, w, h).ok()
     }
 
-    fn build_plate_pack_input(&self, plate: usize, gcode: &str) -> PlatePackInput {
+    fn build_plate_pack_input(
+        &self,
+        plate: usize,
+        gcode: &str,
+        cached_eta_secs: Option<f64>,
+    ) -> PlatePackInput {
         let plate_1based = (plate + 1) as u32;
         let tp: ProcessedToolpath = process_gcode_moves(gcode, &self.settings);
         let plate_name = self
@@ -4666,17 +4769,141 @@ impl App {
             });
         }
         let weight_g: f64 = filaments.iter().map(|f| f.used_g).sum();
+        let printer_model_id = self.infer_printer_model_id();
+        let is_dual = nozzle_diameters.len() > 1
+            || self.machine.supports_nozzle_rack()
+            || printer_model_id == "O1C2"
+            || printer_model_id == "O1D";
+        let default_nozzle_type = if self.machine.nozzle_type.trim().is_empty() {
+            "hardened_steel".to_string()
+        } else {
+            self.machine.nozzle_type.trim().to_string()
+        };
+        let nozzles: Vec<SliceNozzleInfo> = nozzle_diameters
+            .iter()
+            .enumerate()
+            .map(|(idx, &diameter)| SliceNozzleInfo {
+                index: idx as u32,
+                diameter,
+                nozzle_type: default_nozzle_type.clone(),
+                extruder_id: idx as u32,
+            })
+            .collect();
+        let nozzle_volume_types: Vec<String> = vec!["Standard".into(); nozzle_diameters.len()];
+        let filament_maps: Vec<u32> = if !self.settings.filament_map.is_empty() {
+            self.settings
+                .filament_map
+                .iter()
+                .map(|&m| m.max(1) as u32)
+                .collect()
+        } else {
+            filaments
+                .iter()
+                .enumerate()
+                .map(|(i, _)| ((i % nozzle_diameters.len().max(1)) + 1) as u32)
+                .collect()
+        };
+
+        // Derive per-layer active filament sets (0-based) and 1-based filament change sequence.
+        let mut layer_filaments: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+            std::collections::BTreeMap::new();
+        let mut filament_change_sequence: Vec<u32> = Vec::new();
+        for mv in &tp.moves {
+            if mv.role.is_extrusion() && mv.e_delta_mm > 0.0 {
+                let fid_0 = u32::from(mv.filament_id);
+                layer_filaments
+                    .entry(mv.layer_index)
+                    .or_default()
+                    .insert(fid_0);
+                let fid_1 = fid_0 + 1;
+                if filament_change_sequence.last().copied() != Some(fid_1) {
+                    filament_change_sequence.push(fid_1);
+                }
+            }
+        }
+        let mut layer_filament_lists: Vec<LayerFilamentList> = Vec::new();
+        let mut run_start: Option<u32> = None;
+        let mut run_end: u32 = 0;
+        let mut run_key = String::new();
+        for (layer_idx, fids) in layer_filaments {
+            let key = fids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            match run_start {
+                Some(start) if key == run_key && layer_idx == run_end + 1 => {
+                    run_end = layer_idx;
+                    let _ = start;
+                }
+                Some(start) => {
+                    layer_filament_lists.push(LayerFilamentList {
+                        filament_list: std::mem::replace(&mut run_key, key),
+                        layer_ranges: format!("{start} {run_end}"),
+                    });
+                    run_start = Some(layer_idx);
+                    run_end = layer_idx;
+                }
+                None => {
+                    run_start = Some(layer_idx);
+                    run_end = layer_idx;
+                    run_key = key;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            layer_filament_lists.push(LayerFilamentList {
+                filament_list: run_key,
+                layer_ranges: format!("{start} {run_end}"),
+            });
+        }
+        if layer_filament_lists.is_empty() {
+            let fallback_fids = filaments
+                .iter()
+                .map(|f| f.id.saturating_sub(1).to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let max_layer = tp.layer_zs.len().saturating_sub(1);
+            layer_filament_lists.push(LayerFilamentList {
+                filament_list: if fallback_fids.is_empty() {
+                    "0".into()
+                } else {
+                    fallback_fids
+                },
+                layer_ranges: format!("0 {max_layer}"),
+            });
+        }
+        if filament_change_sequence.is_empty() {
+            filament_change_sequence = filaments.iter().map(|f| f.id.max(1)).collect();
+        }
+
+        // True per-plate ETA: never bleed active plate's `self.estimated_seconds` into other plates.
+        let plate_eta_secs = cached_eta_secs
+            .or_else(|| {
+                (plate == self.plate)
+                    .then_some(self.estimated_seconds)
+                    .flatten()
+            })
+            .unwrap_or(0.0);
+
         let mut pack = PlatePackInput::minimal(plate_1based, gcode);
         pack.name = plate_name;
-        pack.thumbnail_png = self.render_plate_thumbnail_png(plate);
-        pack.prediction_secs = tp
-            .summary
-            .time_s
-            .round()
-            .max(self.estimated_seconds.unwrap_or(0.0)) as u64;
+        pack.thumbnail_png = self.render_plate_thumbnail_png_sized(plate, 256, 256);
+        pack.small_thumbnail_png = self.render_plate_thumbnail_png_sized(plate, 128, 128);
+        pack.prediction_secs = tp.summary.time_s.max(plate_eta_secs).round().max(0.0) as u64;
         pack.weight_g = weight_g;
-        pack.printer_model_id = self.infer_printer_model_id();
+        pack.printer_model_id = printer_model_id;
         pack.nozzle_diameters = nozzle_diameters;
+        pack.extruder_type = if is_dual {
+            "dual".into()
+        } else {
+            "single".into()
+        };
+        pack.nozzle_volume_types = nozzle_volume_types;
+        pack.filament_maps = filament_maps;
+        pack.nozzles = nozzles;
+        pack.layer_filament_lists = layer_filament_lists;
+        pack.filament_change_sequence = filament_change_sequence;
         pack.support_used = support_used;
         pack.label_object_enabled = !objects.is_empty();
         pack.filaments = filaments;
@@ -4684,26 +4911,56 @@ impl App {
         pack
     }
 
-    fn build_sliced_3mf_input(&self) -> Option<Sliced3mfInput> {
+    pub fn build_sliced_3mf_for_scope(&self, scope: ExportPlatesScope) -> Option<Sliced3mfInput> {
         let mut plates = Vec::new();
-        // If multiple fresh plates are cached, export all fresh cached plates!
-        let mut cached_keys: Vec<usize> = self
-            .plate_slice_cache
-            .keys()
-            .copied()
-            .filter(|&p| self.plate_is_fresh(p))
-            .collect();
-        cached_keys.sort_unstable();
-        if cached_keys.len() > 1 {
-            for p in cached_keys {
-                if let Some(c) = self.plate_slice_cache.get(&p) {
-                    plates.push(self.build_plate_pack_input(p, &c.gcode));
+        match scope {
+            ExportPlatesScope::CurrentPlate => {
+                if let Some(c) = self
+                    .plate_slice_cache
+                    .get(&self.plate)
+                    .filter(|_| self.plate_is_fresh(self.plate))
+                {
+                    plates.push(self.build_plate_pack_input(
+                        self.plate,
+                        &c.gcode,
+                        c.estimated_seconds,
+                    ));
+                } else {
+                    let gcode = self.last_gcode.as_deref()?;
+                    plates.push(self.build_plate_pack_input(
+                        self.plate,
+                        gcode,
+                        self.estimated_seconds,
+                    ));
                 }
             }
-        } else if let Some(gcode) = self.last_gcode.as_deref() {
-            plates.push(self.build_plate_pack_input(self.plate, gcode));
-        } else {
-            return None;
+            ExportPlatesScope::AllSlicedPlates => {
+                let mut cached_keys: Vec<usize> = self
+                    .plate_slice_cache
+                    .keys()
+                    .copied()
+                    .filter(|&p| self.plate_is_fresh(p))
+                    .collect();
+                cached_keys.sort_unstable();
+                if !cached_keys.is_empty() {
+                    for p in cached_keys {
+                        if let Some(c) = self.plate_slice_cache.get(&p) {
+                            plates.push(self.build_plate_pack_input(
+                                p,
+                                &c.gcode,
+                                c.estimated_seconds,
+                            ));
+                        }
+                    }
+                } else {
+                    let gcode = self.last_gcode.as_deref()?;
+                    plates.push(self.build_plate_pack_input(
+                        self.plate,
+                        gcode,
+                        self.estimated_seconds,
+                    ));
+                }
+            }
         }
         let title = if !self.project_meta.title.trim().is_empty()
             && self.project_meta.title != "Untitled Project"
@@ -4725,6 +4982,14 @@ impl App {
         })
     }
 
+    /// Pack `.gcode.3mf` bytes for the requested scope (`CurrentPlate` or `AllSlicedPlates`).
+    pub fn build_exported_3mf_bytes(&self, scope: ExportPlatesScope) -> Result<Vec<u8>, String> {
+        let input = self
+            .build_sliced_3mf_for_scope(scope)
+            .ok_or_else(|| "slice before export".to_string())?;
+        pack_sliced_3mf(&input).map_err(|e| e.to_string())
+    }
+
     /// Read-only access to the user's preferences (for tests & external inspection).
     pub fn prefs(&self) -> &prefs::UiPrefs {
         &self.prefs_state.prefs
@@ -4735,10 +5000,87 @@ impl App {
         &self.calibration.status_note
     }
 
+    /// Read-only access to the Device workspace extended state.
+    pub fn device_ext(&self) -> &device_ext::DeviceExtState {
+        &self.device_ext
+    }
+
+    /// Read-only access to the Send Print modal state.
+    pub fn print_modal(&self) -> &print_modal::PrintModalState {
+        &self.print_modal
+    }
+
+    /// Read-only access to the local Spoolman-style filament inventory.
+    pub fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    /// Read-only access to the current status bar message.
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    /// Read-only access to the selected printer serial.
+    pub fn serial(&self) -> &str {
+        &self.serial
+    }
+
+    /// Read-only access to the selected printer LAN host.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Read-only access to the current live printer telemetry snapshot.
+    pub fn machine(&self) -> &MachineState {
+        &self.machine
+    }
+
+    /// Whether the live camera feed is currently active.
+    pub fn camera_live(&self) -> bool {
+        self.camera_live
+    }
+
+    /// Current camera diagnostic note.
+    pub fn camera_note(&self) -> &str {
+        &self.camera_note
+    }
+
+    /// Whether a Vortex hotend rack safety confirmation modal is currently open.
+    pub fn rack_pending_active(&self) -> bool {
+        self.rack_pending.is_some()
+    }
+
+    /// Current `.gcode.3mf` export scope.
+    pub fn export_scope(&self) -> ExportPlatesScope {
+        self.export_scope
+    }
+
+    /// Seed cloud device list for deterministic headless printer-switching tests.
+    pub fn seed_cloud_devices_for_test(&mut self, devices: Vec<CloudDevice>) {
+        self.cloud_devices = devices;
+    }
+
+    /// Configure non-demo live camera & `print.cfg` flags for deterministic headless tests.
+    pub fn set_live_files_context_for_test(
+        &mut self,
+        host: &str,
+        access_code: &str,
+        serial: &str,
+        camera_live: bool,
+        cfg: u64,
+    ) {
+        self.host = host.into();
+        self.access_code = access_code.into();
+        self.serial = serial.into();
+        self.camera_live = camera_live;
+        self.machine.cfg = cfg;
+        self.device_ext.files.demo_mode = false;
+    }
+
     /// Build the exact `CloudPrintParams` + packed `.gcode.3mf` bytes that `ConfirmSend`
     /// would transmit, without touching network or printer hardware (useful for dry-run tests).
     pub fn build_dry_run_print_params(&self) -> Option<(CloudPrintParams, Vec<u8>)> {
-        let sliced_input = self.build_sliced_3mf_input()?;
+        let sliced_input = self.build_sliced_3mf_for_scope(ExportPlatesScope::CurrentPlate)?;
         let main_3mf = pack_sliced_3mf(&sliced_input).ok()?;
         let params = self.build_cloud_print_params();
         Some((params, main_3mf))
@@ -4813,7 +5155,9 @@ impl App {
     }
 
     fn dispatch_confirmed_print(&mut self) -> Task<Message> {
-        let Some(sliced_input) = self.build_sliced_3mf_input() else {
+        // Printing sends ONLY the active target plate being printed (never unrelated cached plates).
+        let Some(sliced_input) = self.build_sliced_3mf_for_scope(ExportPlatesScope::CurrentPlate)
+        else {
             self.status = "slice before send".into();
             return Task::none();
         };
@@ -4833,8 +5177,7 @@ impl App {
                 return Task::none();
             }
             PrintTransportPolicy::CloudOnly if !has_bearer => {
-                self.status =
-                    "cloud upload needs a Bearer token (Import Studio or login)".into();
+                self.status = "cloud upload needs a Bearer token (Import Studio or login)".into();
                 return Task::none();
             }
             PrintTransportPolicy::TryLanFirst if !lan_ready && !has_bearer => {
@@ -4955,7 +5298,6 @@ impl App {
         Task::none()
     }
 
-
     fn apply_ui_prefs(&mut self, prefs: &prefs::UiPrefs) {
         theme::set_active(prefs.appearance);
         self.show_axes = prefs.show_axes;
@@ -4994,7 +5336,6 @@ impl App {
         }
         Task::none()
     }
-
 
     pub(crate) fn is_printer_actively_printing(&self) -> bool {
         matches!(
@@ -5128,7 +5469,6 @@ impl App {
         }
         Task::none()
     }
-
 
     fn send_printer_calibration(&mut self, bitmask: u32) -> Task<Message> {
         let lan_ready = !self.host.is_empty() && !self.access_code.is_empty();
@@ -5343,7 +5683,6 @@ impl App {
         Task::none()
     }
 
-
     #[allow(dead_code)]
     fn build_slice_job(&self) -> SliceJob {
         let settings = self.settings.clone();
@@ -5429,7 +5768,6 @@ impl App {
         Task::none()
     }
 
-
     fn finish_objects(
         &mut self,
         settings: &SliceSettings,
@@ -5460,7 +5798,6 @@ impl App {
         self.sync_keep_solid();
         Task::none()
     }
-
 
     fn paint_pick(&mut self, ndc_x: f32, ndc_y: f32, aspect: f32) {
         let Some(kind) = self.paint_kind else {
@@ -5799,9 +6136,11 @@ impl App {
         self.recent_thumbs = keep;
     }
 
-    fn recent_thumb(&self, path: &PathBuf) -> Option<iced::widget::image::Handle> {
+    fn recent_thumb(&self, path: &std::path::Path) -> Option<iced::widget::image::Handle> {
         let mtime = file_mtime(path);
-        self.recent_thumbs.get(&(path.clone(), mtime)).cloned()
+        self.recent_thumbs
+            .get(&(path.to_path_buf(), mtime))
+            .cloned()
     }
 
     fn ui_prefs_path() -> PathBuf {
@@ -5870,7 +6209,6 @@ impl App {
         Task::none()
     }
 
-
     fn save_project(&self, save_as: bool) -> Task<Message> {
         if self.model.is_none() {
             return Task::none();
@@ -5916,17 +6254,13 @@ impl App {
                 color: s.colour.clone(),
                 ams_unit: s.ams_id,
                 ams_slot: s.slot_id,
-                nozzle_temp_c: s
-                    .overrides
-                    .as_ref()
-                    .map(|ov| f64::from(ov.temperature_c)),
+                nozzle_temp_c: s.overrides.as_ref().map(|ov| f64::from(ov.temperature_c)),
                 bed_temp_c: s.overrides.as_ref().map(|ov| f64::from(ov.bed_temp_c)),
                 flow_ratio: s.overrides.as_ref().map(|ov| ov.flow_ratio),
             })
             .collect();
         let thumb = self.render_plate_thumbnail_png(self.plate);
-        write_project_3mf(path, &model, &meta, &slots, thumb.as_deref())
-            .map_err(|e| e.to_string())
+        write_project_3mf(path, &model, &meta, &slots, thumb.as_deref()).map_err(|e| e.to_string())
     }
 
     fn write_project_to(&self, path: PathBuf) -> Task<Message> {
@@ -5953,10 +6287,7 @@ impl App {
                 color: s.colour.clone(),
                 ams_unit: s.ams_id,
                 ams_slot: s.slot_id,
-                nozzle_temp_c: s
-                    .overrides
-                    .as_ref()
-                    .map(|ov| f64::from(ov.temperature_c)),
+                nozzle_temp_c: s.overrides.as_ref().map(|ov| f64::from(ov.temperature_c)),
                 bed_temp_c: s.overrides.as_ref().map(|ov| f64::from(ov.bed_temp_c)),
                 flow_ratio: s.overrides.as_ref().map(|ov| ov.flow_ratio),
             })
@@ -6165,7 +6496,6 @@ impl App {
         self.sync_keep_solid();
         Task::none()
     }
-
 
     fn rewrite_filament_dir() -> PathBuf {
         elysian_protocol::default_config_dir().join("filament")
@@ -6628,6 +6958,9 @@ impl App {
     }
 
     fn persist_spools(&mut self) {
+        if self.gui_test_mode {
+            return;
+        }
         if let Err(err) = save_inventory(elysian_protocol::default_config_dir(), &self.inventory) {
             self.status = format!("inventory.json: {err}");
         }
@@ -6728,9 +7061,11 @@ impl App {
     }
 
     fn merge_pulled_spools(&mut self, pulled: Vec<FilamentSpool>) {
-        let _ = inventory::merge_cloud_spools_into_inventory(&mut self.inventory, &pulled);
-        self.persist_spools();
-        self.refresh_draft_from_selected();
+        let changed = inventory::merge_cloud_spools_into_inventory(&mut self.inventory, &pulled);
+        if changed > 0 {
+            self.persist_spools();
+            self.refresh_draft_from_selected();
+        }
     }
 
     fn bind_spool_to_active_slot(&mut self) {
@@ -6988,7 +7323,9 @@ impl App {
                     )
                     .into();
                 }
-            } else if self.has_bearer && self.chamber_handle.is_none() && self.camera_note.is_empty()
+            } else if self.has_bearer
+                && self.chamber_handle.is_none()
+                && self.camera_note.is_empty()
             {
                 self.camera_note = monitor::CAMERA_CLOUD_NEED_LAN.into();
             }
@@ -7002,7 +7339,6 @@ impl App {
         // no redundant concurrent one-shot `refresh_monitor()` needed!
         Task::none()
     }
-
 
     fn ensure_lan_access_code(&mut self) {
         if self.access_code.is_empty() && !self.serial.is_empty() {
@@ -7148,7 +7484,6 @@ impl App {
         Task::none()
     }
 
-
     fn on_camera_lan(
         &mut self,
         result: Result<Vec<elysian_protocol::DiscoveredPrinter>, String>,
@@ -7173,7 +7508,6 @@ impl App {
         Task::none()
     }
 
-
     fn continue_slice_all(&mut self) -> Task<Message> {
         let Some(i) = self.slice_all_next else {
             return Task::none();
@@ -7188,7 +7522,6 @@ impl App {
         self.slice_all = false;
         Task::none()
     }
-
 
     pub(crate) fn ams_filament_temps(&self, ams_id: u8, slot_id: u8) -> (u16, u16) {
         let tray = self
@@ -7401,7 +7734,10 @@ fn push_cloud_filaments(spools: &[FilamentSpool]) -> Result<String, String> {
 async fn pick_mesh_path() -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
         .add_filter("Projects", &["3mf", "3MF"])
-        .add_filter("Meshes", &["3mf", "3MF", "stl", "STL", "obj", "OBJ", "svg", "SVG"])
+        .add_filter(
+            "Meshes",
+            &["3mf", "3MF", "stl", "STL", "obj", "OBJ", "svg", "SVG"],
+        )
         .add_filter("3MF", &["3mf", "3MF"])
         .add_filter("STL", &["stl", "STL"])
         .add_filter("OBJ", &["obj", "OBJ"])
@@ -7435,10 +7771,14 @@ async fn pick_save_project_path(name: String) -> Option<PathBuf> {
         .map(|file| file.path().to_path_buf())
 }
 
-async fn pick_export_path() -> Option<PathBuf> {
+async fn pick_export_path(scope: ExportPlatesScope) -> Option<PathBuf> {
+    let default_name = match scope {
+        ExportPlatesScope::CurrentPlate => "plate.gcode.3mf",
+        ExportPlatesScope::AllSlicedPlates => "project_all_plates.gcode.3mf",
+    };
     rfd::AsyncFileDialog::new()
         .add_filter("G-code 3MF", &["gcode.3mf"])
-        .set_file_name("plate.gcode.3mf")
+        .set_file_name(default_name)
         .save_file()
         .await
         .map(|file| file.path().to_path_buf())
@@ -7460,12 +7800,6 @@ async fn pick_export_gcode_path() -> Option<PathBuf> {
         .save_file()
         .await
         .map(|file| file.path().to_path_buf())
-}
-
-#[allow(dead_code)]
-pub(crate) fn write_exported_3mf(gcode: &str, path: &std::path::Path) -> Result<(), String> {
-    let bytes = elysian_protocol::pack_gcode_3mf(gcode).map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
 #[allow(dead_code)]
@@ -7724,12 +8058,12 @@ fn on_window_event(
                     Key::Character("c" | "C") => Some(Message::KeyShortcut(KeyAction::Copy)),
                     Key::Character("v" | "V") => Some(Message::KeyShortcut(KeyAction::Paste)),
                     Key::Character("a" | "A") => Some(Message::KeyShortcut(KeyAction::SelectAll)),
-                    Key::Character("0") => {
-                        Some(Message::KeyShortcut(KeyAction::CameraPreset(CameraView::Iso)))
-                    }
-                    Key::Character("1") => {
-                        Some(Message::KeyShortcut(KeyAction::CameraPreset(CameraView::Top)))
-                    }
+                    Key::Character("0") => Some(Message::KeyShortcut(KeyAction::CameraPreset(
+                        CameraView::Iso,
+                    ))),
+                    Key::Character("1") => Some(Message::KeyShortcut(KeyAction::CameraPreset(
+                        CameraView::Top,
+                    ))),
                     Key::Character("2") => Some(Message::KeyShortcut(KeyAction::CameraBottom)),
                     Key::Character("3") => Some(Message::KeyShortcut(KeyAction::CameraPreset(
                         CameraView::Front,
@@ -7743,9 +8077,9 @@ fn on_window_event(
                     Key::Character("6") => Some(Message::KeyShortcut(KeyAction::CameraPreset(
                         CameraView::Right,
                     ))),
-                    Key::Character("7") => {
-                        Some(Message::KeyShortcut(KeyAction::CameraPreset(CameraView::Fit)))
-                    }
+                    Key::Character("7") => Some(Message::KeyShortcut(KeyAction::CameraPreset(
+                        CameraView::Fit,
+                    ))),
                     _ => None,
                 };
             }
@@ -7755,9 +8089,7 @@ fn on_window_event(
             match key.as_ref() {
                 Key::Named(Named::Escape) => Some(Message::KeyShortcut(KeyAction::Escape)),
                 // Delete removes the selected object; Backspace is NOT bound (prevents accidental deletion).
-                Key::Named(Named::Delete) => {
-                    Some(Message::KeyShortcut(KeyAction::DeleteSelected))
-                }
+                Key::Named(Named::Delete) => Some(Message::KeyShortcut(KeyAction::DeleteSelected)),
                 Key::Named(Named::ArrowUp) => Some(Message::KeyShortcut(KeyAction::StepLayer(1))),
                 Key::Named(Named::ArrowDown) => {
                     Some(Message::KeyShortcut(KeyAction::StepLayer(-1)))
@@ -7777,9 +8109,9 @@ fn on_window_event(
                 Key::Character("p" | "P") => Some(Message::KeyShortcut(KeyAction::ToolSeamPaint)),
                 Key::Character("a" | "A") => Some(Message::KeyShortcut(KeyAction::Arrange)),
                 Key::Character("u" | "U") => Some(Message::KeyShortcut(KeyAction::ToolMeasure)),
-                Key::Character("z" | "Z") => {
-                    Some(Message::KeyShortcut(KeyAction::CameraPreset(CameraView::Fit)))
-                }
+                Key::Character("z" | "Z") => Some(Message::KeyShortcut(KeyAction::CameraPreset(
+                    CameraView::Fit,
+                ))),
                 _ => None,
             }
         }
@@ -7792,10 +8124,8 @@ fn sanitize_file_stem(name: &str) -> String {
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
             out.push(ch);
-        } else if ch.is_whitespace() || ch == '/' || ch == '\\' {
-            if !out.ends_with('_') {
-                out.push('_');
-            }
+        } else if (ch.is_whitespace() || ch == '/' || ch == '\\') && !out.ends_with('_') {
+            out.push('_');
         }
     }
     let trimmed = out.trim_matches(['_', '.']);
@@ -7806,10 +8136,7 @@ fn sanitize_file_stem(name: &str) -> String {
     }
 }
 
-fn slice_stream(
-    job: AsyncSliceJob,
-    title: String,
-) -> impl iced::futures::Stream<Item = Message> {
+fn slice_stream(job: AsyncSliceJob, title: String) -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(32, async move |output| {
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         let _ = std::thread::Builder::new()
@@ -7889,24 +8216,14 @@ fn slice_worker(
             let sliced_plates = slice_plates_parallel(&plate_volumes, &settings, &cancel, |p| {
                 let frac = 0.10 + 0.45 * p.fraction;
                 emit_prog(
-                    format!(
-                        "{} ({}/{})",
-                        p.stage.label(),
-                        p.current,
-                        p.total.max(1)
-                    ),
+                    format!("{} ({}/{})", p.stage.label(), p.current, p.total.max(1)),
                     frac,
                 );
             })
             .map_err(|e| e.to_string())?;
 
             let mut outputs = Vec::with_capacity(sliced_plates.len());
-            for (idx, (p_in, res)) in job
-                .plates
-                .iter()
-                .zip(sliced_plates.into_iter())
-                .enumerate()
-            {
+            for (idx, (p_in, res)) in job.plates.iter().zip(sliced_plates).enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("slice cancelled".into());
                 }
@@ -8222,7 +8539,10 @@ mod device_sync {
             dev_ver: "01.03.00.00".into(),
         }])));
         assert_eq!(app.serial, "31B00A000000001");
-        assert!(!app.camera_live, "must never auto-start camera on Prepare tab");
+        assert!(
+            !app.camera_live,
+            "must never auto-start camera on Prepare tab"
+        );
         assert!(!app.live_monitor, "must not start MQTT until Device tab");
     }
 
@@ -8304,11 +8624,14 @@ mod device_sync {
                 diameter: 0.4,
                 ..Default::default()
             });
-        app.machine.nozzle_rack.rack.push(elysian_device::NozzleSlot {
-            id: 0,
-            diameter: 0.2,
-            ..Default::default()
-        });
+        app.machine
+            .nozzle_rack
+            .rack
+            .push(elysian_device::NozzleSlot {
+                id: 0,
+                diameter: 0.2,
+                ..Default::default()
+            });
         assert_eq!(app.machine.nozzle_rack.toolhead.len(), 1);
         app.monitor_fetching = true;
         let mut machine = MachineState::default();
@@ -8365,7 +8688,10 @@ mod device_sync {
     fn open_recent_switches_to_prepare_with_progress() {
         let mut app = App::new_for_gui_test();
         app.workspace = Workspace::Home;
-        let path = std::env::temp_dir().join("elysian-ui-open-progress.3mf");
+        let path = std::env::temp_dir().join(format!(
+            "elysian-ui-open-progress-{}.3mf",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
         App::write_recent_preview_3mf(&path).unwrap();
         let _ = app.update(Message::OpenRecent(path.clone()));
@@ -8556,9 +8882,15 @@ mod device_sync {
         assert!(!app.status.contains("printer IP"));
         assert!(!app.status.contains("FTPS"));
 
-        let path = std::env::temp_dir().join("elysian-ui-export-test.gcode.3mf");
+        let path = std::env::temp_dir().join(format!(
+            "elysian-ui-export-test-{}.gcode.3mf",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
-        write_exported_3mf(app.last_gcode.as_deref().unwrap(), &path).unwrap();
+        let bytes = app
+            .build_exported_3mf_bytes(ExportPlatesScope::CurrentPlate)
+            .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"PK"));
         let _ = app.update(Message::ExportPicked(Some(path.clone())));
@@ -8690,8 +9022,14 @@ mod device_sync {
         app.slice_cpu_blocking();
         assert!(app.plate_is_fresh(0));
         let _ = app.update(Message::WallLoops(4));
-        assert!(!app.plate_is_fresh(0), "process mutation must invalidate cache");
-        assert!(!app.apply_cached_plate_slice(0), "stale cache must not be applied");
+        assert!(
+            !app.plate_is_fresh(0),
+            "process mutation must invalidate cache"
+        );
+        assert!(
+            !app.apply_cached_plate_slice(0),
+            "stale cache must not be applied"
+        );
     }
 
     #[test]
@@ -8737,15 +9075,18 @@ mod device_sync {
         let evt = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace),
             modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace),
-            physical_key: iced::keyboard::key::Physical::Code(
-                iced::keyboard::key::Code::Backspace,
-            ),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Backspace),
             location: iced::keyboard::Location::Standard,
             modifiers: iced::keyboard::Modifiers::empty(),
             text: None,
             repeat: false,
         });
-        assert!(on_window_event(evt, iced::event::Status::Ignored, iced::window::Id::unique()).is_none());
+        assert!(on_window_event(
+            evt,
+            iced::event::Status::Ignored,
+            iced::window::Id::unique()
+        )
+        .is_none());
     }
 
     #[test]

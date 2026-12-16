@@ -144,7 +144,14 @@ impl crate::App {
             (
                 self.split_dropdown(&[
                     ("Print plate", Message::PrintExport(false)),
-                    ("Export plate sliced file", Message::PrintExport(true)),
+                    (
+                        "Export Current Plate (.gcode.3mf)",
+                        Message::PrintExport(true),
+                    ),
+                    (
+                        "Export All Sliced Plates (.gcode.3mf)",
+                        Message::ExportAllPlatesGcode3mf,
+                    ),
                 ]),
                 true,
                 0.0,
@@ -191,7 +198,14 @@ impl crate::App {
         }
         menu = menu.push(menu_divider());
         for (label, message) in [
-            ("Export .gcode.3mf…", Message::ExportGcode3mf),
+            (
+                "Export Current Plate (.gcode.3mf)…",
+                Message::ExportGcode3mf,
+            ),
+            (
+                "Export All Sliced Plates (.gcode.3mf)…",
+                Message::ExportAllPlatesGcode3mf,
+            ),
             ("Export STL…", Message::ExportStl),
             ("Export G-code…", Message::ExportGcode),
         ] {
@@ -204,9 +218,8 @@ impl crate::App {
         ));
         if !self.recent_models.is_empty() {
             menu = menu.push(menu_divider());
-            menu = menu.push(
-                container(text("Recent Projects").size(10).color(muted)).padding([2, 10]),
-            );
+            menu = menu
+                .push(container(text("Recent Projects").size(10).color(muted)).padding([2, 10]));
             for path in self.recent_models.iter().take(6) {
                 let label = path
                     .file_name()
@@ -263,10 +276,8 @@ impl crate::App {
 
     fn view_dropdown(&self) -> Element<'_, Message> {
         let muted = theme::text_muted_color();
-        let mut menu = column![
-            container(text("Camera").size(10).color(muted)).padding([2, 10]),
-        ]
-        .spacing(2);
+        let mut menu =
+            column![container(text("Camera").size(10).color(muted)).padding([2, 10]),].spacing(2);
         for (label, message) in [
             ("Isometric (Ctrl+0)", Message::CameraView(CameraView::Iso)),
             ("Top (Ctrl+1)", Message::CameraView(CameraView::Top)),
@@ -291,7 +302,10 @@ impl crate::App {
             "  Show Build Plate Grid"
         };
         menu = menu
-            .push(dropdown_item(axes_label, Message::ShowAxes(!self.show_axes)))
+            .push(dropdown_item(
+                axes_label,
+                Message::ShowAxes(!self.show_axes),
+            ))
             .push(dropdown_item(
                 grid_label,
                 Message::Prefs(PrefsMsg::ShowGrid(!self.prefs_state.prefs.show_grid)),
@@ -472,10 +486,7 @@ impl crate::App {
         let muted = theme::text_muted_color();
 
         // Left navigation & account rail (Bambu Studio Home layout)
-        let active_printer = self
-            .machine_name
-            .as_deref()
-            .unwrap_or("Bambu Lab Printer");
+        let active_printer = self.machine_name.as_deref().unwrap_or("Bambu Lab Printer");
         let account_title = if self.has_bearer {
             if self.cloud_user.is_empty() {
                 "Bambu Cloud Connected".to_string()
@@ -566,16 +577,16 @@ impl crate::App {
                 .spacing(2),
                 account_card,
                 text("WORKSPACES").size(10).color(muted),
-                rail_nav_button("Prepare Build Plate", Message::Workspace(Workspace::Prepare)),
+                rail_nav_button(
+                    "Prepare Build Plate",
+                    Message::Workspace(Workspace::Prepare)
+                ),
                 rail_nav_button("Device Monitor", Message::Workspace(Workspace::Device)),
                 rail_nav_button(
                     "Calibration Suite",
                     Message::Workspace(Workspace::Calibration),
                 ),
-                rail_nav_button(
-                    "Filament Manager",
-                    Message::Workspace(Workspace::Filament),
-                ),
+                rail_nav_button("Filament Manager", Message::Workspace(Workspace::Filament),),
                 rail_nav_button("Project Overview", Message::Workspace(Workspace::Project)),
                 Space::new().height(Fill),
                 rail_nav_button("Preferences (Ctrl+,)", Message::Prefs(PrefsMsg::Open)),
@@ -611,20 +622,18 @@ impl crate::App {
         ]
         .spacing(12);
 
-        let mut recent_section = column![
-            row![
-                text("Recently Opened").size(15).color(fg),
-                Space::new().width(8),
-                container(
-                    text(format!("{}", self.recent_models.len()))
-                        .size(11)
-                        .color(muted)
-                )
-                .padding([2, 8])
-                .style(|_| theme::chip()),
-            ]
-            .align_y(Alignment::Center),
+        let mut recent_section = column![row![
+            text("Recently Opened").size(15).color(fg),
+            Space::new().width(8),
+            container(
+                text(format!("{}", self.recent_models.len()))
+                    .size(11)
+                    .color(muted)
+            )
+            .padding([2, 8])
+            .style(|_| theme::chip()),
         ]
+        .align_y(Alignment::Center),]
         .spacing(12);
 
         if self.recent_models.is_empty() {
@@ -859,7 +868,10 @@ impl crate::App {
                     .to_string();
                 let item_row: Element<'_, Message> = if let Some(h) = self.recent_thumb(path) {
                     row![
-                        image(h).width(36).height(36).content_fit(ContentFit::Contain),
+                        image(h)
+                            .width(36)
+                            .height(36)
+                            .content_fit(ContentFit::Contain),
                         text(name).size(12).color(fg),
                     ]
                     .spacing(8)
@@ -901,26 +913,24 @@ impl crate::App {
             total_waste_g = s.total_waste_g;
         }
 
-        let mut bom_rows = column![
-            row![
-                text("Bill of Materials (BOM)").size(14).color(fg),
-                Space::new().width(Fill),
-                text(format!(
-                    "{} · {:.1}g · ${:.2} (waste {:.1}g)",
-                    if total_time_s > 0.0 {
-                        format_eta(total_time_s)
-                    } else {
-                        "Unsliced".into()
-                    },
-                    total_g,
-                    total_cost,
-                    total_waste_g
-                ))
-                .size(11)
-                .color(theme::PREVIEW),
-            ]
-            .align_y(Alignment::Center),
+        let mut bom_rows = column![row![
+            text("Bill of Materials (BOM)").size(14).color(fg),
+            Space::new().width(Fill),
+            text(format!(
+                "{} · {:.1}g · ${:.2} (waste {:.1}g)",
+                if total_time_s > 0.0 {
+                    format_eta(total_time_s)
+                } else {
+                    "Unsliced".into()
+                },
+                total_g,
+                total_cost,
+                total_waste_g
+            ))
+            .size(11)
+            .color(theme::PREVIEW),
         ]
+        .align_y(Alignment::Center),]
         .spacing(6);
 
         let card_border = tokens.card_border;
@@ -970,19 +980,17 @@ impl crate::App {
             .style(|_| theme::card());
 
         let plate_count = self.plate_count();
-        let mut plates_col = column![
-            row![
-                text("Plates Overview").size(14).color(fg),
-                Space::new().width(Fill),
-                text(format!(
-                    "{plate_count} plate(s) · {} cached",
-                    self.plate_slice_cache.len()
-                ))
-                .size(11)
-                .color(muted),
-            ]
-            .align_y(Alignment::Center),
+        let mut plates_col = column![row![
+            text("Plates Overview").size(14).color(fg),
+            Space::new().width(Fill),
+            text(format!(
+                "{plate_count} plate(s) · {} cached",
+                self.plate_slice_cache.len()
+            ))
+            .size(11)
+            .color(muted),
         ]
+        .align_y(Alignment::Center),]
         .spacing(6);
 
         for i in 0..plate_count {
@@ -1126,11 +1134,11 @@ impl crate::App {
         for &kind in CalibrationKind::ALL {
             let active = cal.active_kind == kind;
             tool_strip = tool_strip.push(
-                button(
-                    text(kind.short_label())
-                        .size(12)
-                        .color(if active { Color::WHITE } else { muted }),
-                )
+                button(text(kind.short_label()).size(12).color(if active {
+                    Color::WHITE
+                } else {
+                    muted
+                }))
                 .padding([6, 11])
                 .style(move |_, s| theme::notebook_tab(active, theme::PREPARE, s))
                 .on_press(Message::CalibrationTool(CalibrationMsg::SelectKind(kind))),
@@ -1330,10 +1338,7 @@ impl crate::App {
         .width(Fill)
         .style(|_| theme::card());
 
-        let printer_label = self
-            .machine_name
-            .as_deref()
-            .unwrap_or("Bambu Lab Printer");
+        let printer_label = self.machine_name.as_deref().unwrap_or("Bambu Lab Printer");
         let conn_status = if !self.host.is_empty() && !self.access_code.is_empty() {
             format!("LAN Ready ({})", self.host)
         } else if self.has_bearer && !self.serial.is_empty() {
@@ -1343,22 +1348,24 @@ impl crate::App {
         };
         let printer_busy = self.is_printer_actively_printing();
 
-        let mut device_col = column![
-            row![
-                column![
-                    text("Printer On-Device Calibration").size(14).color(fg),
-                    text(format!("{printer_label} · {conn_status}"))
-                        .size(11)
-                        .color(muted),
-                ]
-                .spacing(2),
-                Space::new().width(Fill),
-                container(text("MQTT print.calibration").size(10).color(theme::PREVIEW))
-                    .padding([3, 8])
-                    .style(|_| theme::chip()),
+        let mut device_col = column![row![
+            column![
+                text("Printer On-Device Calibration").size(14).color(fg),
+                text(format!("{printer_label} · {conn_status}"))
+                    .size(11)
+                    .color(muted),
             ]
-            .align_y(Alignment::Center),
+            .spacing(2),
+            Space::new().width(Fill),
+            container(
+                text("MQTT print.calibration")
+                    .size(10)
+                    .color(theme::PREVIEW)
+            )
+            .padding([3, 8])
+            .style(|_| theme::chip()),
         ]
+        .align_y(Alignment::Center),]
         .spacing(12);
 
         if printer_busy {
@@ -1567,23 +1574,28 @@ impl crate::App {
             meta_col = meta_col.push(text(toast).size(12).color(hud_fg));
         }
         meta_col = meta_col.push(text(self.plate_hint()).size(11).color(hud_muted));
-        let meta = container(meta_col).padding([6, 10]).style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba8(18, 20, 24, 0.72))),
-            border: Border {
-                color: Color::from_rgba8(255, 255, 255, 0.08),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..container::Style::default()
-        });
+        let meta = container(meta_col)
+            .padding([6, 10])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(18, 20, 24, 0.72))),
+                border: Border {
+                    color: Color::from_rgba8(255, 255, 255, 0.08),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            });
 
         let top: Element<'_, Message> = if self.workspace == Workspace::Preview {
             row![
                 self.plate_switcher(),
                 container(
-                    text(format!("Scheme: {}", self.preview_pane.color_scheme.label()))
-                        .size(11)
-                        .color(fg),
+                    text(format!(
+                        "Scheme: {}",
+                        self.preview_pane.color_scheme.label()
+                    ))
+                    .size(11)
+                    .color(fg),
                 )
                 .padding([3, 8])
                 .style(|_| theme::chip()),
@@ -1747,10 +1759,9 @@ impl crate::App {
             Some(i) => format!("Object #{}", i + 1),
             None => "Build Plate".to_string(),
         };
-        let mut menu = column![
-            container(text(header_label).size(10).color(muted)).padding([3, 10]),
-        ]
-        .spacing(2);
+        let mut menu =
+            column![container(text(header_label).size(10).color(muted)).padding([3, 10]),]
+                .spacing(2);
         if ctx.hit_object.is_some() {
             for (label, act) in [
                 ("Clone", ContextAction::Clone),
@@ -1800,7 +1811,10 @@ impl crate::App {
         let fg = theme::text_color();
         let muted = theme::text_muted_color();
         let rows: &[(&str, &str)] = &[
-            ("Ctrl+N / Ctrl+O / Ctrl+I", "New / Open Project / Import Model"),
+            (
+                "Ctrl+N / Ctrl+O / Ctrl+I",
+                "New / Open Project / Import Model",
+            ),
             ("Ctrl+S / Ctrl+Shift+S", "Save / Save Project As"),
             ("Ctrl+R", "Slice current plate"),
             ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
@@ -1811,22 +1825,23 @@ impl crate::App {
             ("C", "Cut object"),
             ("N / L / P", "Color Paint / Support Paint / Seam Paint"),
             ("A / U", "Auto-Arrange plate / Measure tool"),
-            ("Ctrl+0..6 / Z", "Camera Iso, Top, Bottom, Front, Back, Left, Right / Fit"),
+            (
+                "Ctrl+0..6 / Z",
+                "Camera Iso, Top, Bottom, Front, Back, Left, Right / Fit",
+            ),
             ("Up / Down / Left / Right", "Preview step layer / step move"),
             ("Space", "Preview play / pause"),
             ("Esc", "Close active tool, menu, or modal"),
         ];
-        let mut body = column![
-            row![
-                text("Keyboard Shortcuts").size(16).color(fg),
-                Space::new().width(Fill),
-                button(text("Close").size(11).color(fg))
-                    .padding([4, 10])
-                    .style(|_, s| theme::quiet(s))
-                    .on_press(Message::ShowShortcutsModal(false)),
-            ]
-            .align_y(Alignment::Center),
+        let mut body = column![row![
+            text("Keyboard Shortcuts").size(16).color(fg),
+            Space::new().width(Fill),
+            button(text("Close").size(11).color(fg))
+                .padding([4, 10])
+                .style(|_, s| theme::quiet(s))
+                .on_press(Message::ShowShortcutsModal(false)),
         ]
+        .align_y(Alignment::Center),]
         .spacing(6);
         for (keys, desc) in rows {
             body = body.push(
@@ -1842,7 +1857,11 @@ impl crate::App {
             );
         }
         Some(modal_backdrop(
-            container(body).padding(18).width(520).style(|_| theme::card()).into(),
+            container(body)
+                .padding(18)
+                .width(520)
+                .style(|_| theme::card())
+                .into(),
         ))
     }
 
@@ -1873,7 +1892,11 @@ impl crate::App {
         ]
         .spacing(12);
         Some(modal_backdrop(
-            container(body).padding(20).width(440).style(|_| theme::card()).into(),
+            container(body)
+                .padding(20)
+                .width(440)
+                .style(|_| theme::card())
+                .into(),
         ))
     }
 
@@ -1889,9 +1912,11 @@ impl crate::App {
             ))
             .size(13)
             .color(fg),
-            text("This moves printer axes and heats components. Make sure the build plate is clear.")
-                .size(12)
-                .color(muted),
+            text(
+                "This moves printer axes and heats components. Make sure the build plate is clear."
+            )
+            .size(12)
+            .color(muted),
             row![
                 Space::new().width(Fill),
                 button(text("Cancel").size(12).color(fg))
@@ -1911,7 +1936,11 @@ impl crate::App {
         ]
         .spacing(12);
         Some(modal_backdrop(
-            container(body).padding(20).width(440).style(|_| theme::card()).into(),
+            container(body)
+                .padding(20)
+                .width(440)
+                .style(|_| theme::card())
+                .into(),
         ))
     }
 }

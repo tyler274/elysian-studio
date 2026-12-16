@@ -170,11 +170,7 @@ fn filament_area_mm2(diameter_mm: f32) -> f64 {
     std::f64::consts::PI * r * r
 }
 
-fn find_meta<'a>(
-    filament_id: u8,
-    metas: &'a [FilamentMeta],
-    custom_colors: &[[f32; 3]],
-) -> FilamentMeta {
+fn find_meta(filament_id: u8, metas: &[FilamentMeta], custom_colors: &[[f32; 3]]) -> FilamentMeta {
     metas
         .iter()
         .find(|m| m.id == filament_id)
@@ -327,104 +323,107 @@ pub fn compute_summary(
         }
     }
 
-    let mut feature_breakdown: Vec<FeatureStats> = if let Some(ov) =
-        overrides.filter(|o| !o.feature_times.is_empty())
-    {
-        ov.feature_times
-            .iter()
-            .map(|&(role, time_s, fraction)| {
-                let (_, length_mm, filament_mm, move_count) =
-                    feature_map.get(&role).copied().unwrap_or((0.0, 0.0, 0.0, 0));
-                FeatureStats {
-                    role,
-                    time_s,
-                    percent: fraction * 100.0,
-                    length_mm,
-                    filament_mm,
-                    move_count,
-                }
-            })
-            .collect()
-    } else {
-        feature_map
-            .into_iter()
-            .map(|(role, (time_s, length_mm, filament_mm, move_count))| {
-                let percent = if total_time_s > 0.0 {
-                    (time_s / total_time_s * 100.0) as f32
-                } else {
-                    0.0
-                };
-                FeatureStats {
-                    role,
-                    time_s,
-                    percent,
-                    length_mm,
-                    filament_mm,
-                    move_count,
-                }
-            })
-            .collect()
-    };
+    let mut feature_breakdown: Vec<FeatureStats> =
+        if let Some(ov) = overrides.filter(|o| !o.feature_times.is_empty()) {
+            ov.feature_times
+                .iter()
+                .map(|&(role, time_s, fraction)| {
+                    let (_, length_mm, filament_mm, move_count) = feature_map
+                        .get(&role)
+                        .copied()
+                        .unwrap_or((0.0, 0.0, 0.0, 0));
+                    FeatureStats {
+                        role,
+                        time_s,
+                        percent: fraction * 100.0,
+                        length_mm,
+                        filament_mm,
+                        move_count,
+                    }
+                })
+                .collect()
+        } else {
+            feature_map
+                .into_iter()
+                .map(|(role, (time_s, length_mm, filament_mm, move_count))| {
+                    let percent = if total_time_s > 0.0 {
+                        (time_s / total_time_s * 100.0) as f32
+                    } else {
+                        0.0
+                    };
+                    FeatureStats {
+                        role,
+                        time_s,
+                        percent,
+                        length_mm,
+                        filament_mm,
+                        move_count,
+                    }
+                })
+                .collect()
+        };
     feature_breakdown.sort_by(|a, b| b.time_s.total_cmp(&a.time_s));
 
-    let filament_usage: Vec<FilamentUsage> = if let Some(ov) =
-        overrides.filter(|o| !o.filament_usage.is_empty())
-    {
-        ov.filament_usage
-            .iter()
-            .map(|u| {
-                let mut entry = u.clone();
-                entry.color = find_meta(u.filament_id, filaments, custom_colors).color;
-                entry
-            })
-            .collect()
-    } else {
-        filament_map
-            .into_iter()
-            .map(|(filament_id, (extruder_id, length_mm, prime_tower_mm, flush_mm))| {
-                let meta = find_meta(filament_id, filaments, custom_colors);
-                let area = filament_area_mm2(meta.diameter_mm);
-                let volume_cm3 = (length_mm * area) / 1000.0;
-                let weight_g = volume_cm3 * f64::from(meta.density_g_cm3);
-                let cost = (weight_g / 1000.0) * f64::from(meta.cost_per_kg);
-                let flush_volume_mm3 = flush_mm * area;
-                let flush_g = (flush_volume_mm3 / 1000.0) * f64::from(meta.density_g_cm3);
-                let prime_tower_g =
-                    ((prime_tower_mm * area) / 1000.0) * f64::from(meta.density_g_cm3);
-                FilamentUsage {
-                    filament_id,
-                    extruder_id,
-                    color: meta.color,
-                    length_mm,
-                    volume_cm3,
-                    weight_g,
-                    cost,
-                    flush_volume_mm3,
-                    flush_g,
-                    prime_tower_mm,
-                    prime_tower_g,
-                }
-            })
-            .collect()
-    };
+    let filament_usage: Vec<FilamentUsage> =
+        if let Some(ov) = overrides.filter(|o| !o.filament_usage.is_empty()) {
+            ov.filament_usage
+                .iter()
+                .map(|u| {
+                    let mut entry = u.clone();
+                    entry.color = find_meta(u.filament_id, filaments, custom_colors).color;
+                    entry
+                })
+                .collect()
+        } else {
+            filament_map
+                .into_iter()
+                .map(
+                    |(filament_id, (extruder_id, length_mm, prime_tower_mm, flush_mm))| {
+                        let meta = find_meta(filament_id, filaments, custom_colors);
+                        let area = filament_area_mm2(meta.diameter_mm);
+                        let volume_cm3 = (length_mm * area) / 1000.0;
+                        let weight_g = volume_cm3 * f64::from(meta.density_g_cm3);
+                        let cost = (weight_g / 1000.0) * f64::from(meta.cost_per_kg);
+                        let flush_volume_mm3 = flush_mm * area;
+                        let flush_g = (flush_volume_mm3 / 1000.0) * f64::from(meta.density_g_cm3);
+                        let prime_tower_g =
+                            ((prime_tower_mm * area) / 1000.0) * f64::from(meta.density_g_cm3);
+                        FilamentUsage {
+                            filament_id,
+                            extruder_id,
+                            color: meta.color,
+                            length_mm,
+                            volume_cm3,
+                            weight_g,
+                            cost,
+                            flush_volume_mm3,
+                            flush_g,
+                            prime_tower_mm,
+                            prime_tower_g,
+                        }
+                    },
+                )
+                .collect()
+        };
 
-    let nozzle_stats: Vec<NozzleStats> = if let Some(ov) =
-        overrides.filter(|o| !o.nozzle_stats.is_empty())
-    {
-        ov.nozzle_stats.clone()
-    } else {
-        nozzle_map
-            .into_iter()
-            .map(|(extruder_id, (time_s, filament_mm, filament_g, move_count))| NozzleStats {
-                extruder_id,
-                label: nozzle_label(extruder_id),
-                time_s,
-                filament_mm,
-                filament_g,
-                move_count,
-            })
-            .collect()
-    };
+    let nozzle_stats: Vec<NozzleStats> =
+        if let Some(ov) = overrides.filter(|o| !o.nozzle_stats.is_empty()) {
+            ov.nozzle_stats.clone()
+        } else {
+            nozzle_map
+                .into_iter()
+                .map(
+                    |(extruder_id, (time_s, filament_mm, filament_g, move_count))| NozzleStats {
+                        extruder_id,
+                        label: nozzle_label(extruder_id),
+                        time_s,
+                        filament_mm,
+                        filament_g,
+                        move_count,
+                    },
+                )
+                .collect()
+        };
 
     let total_filament_mm: f64 = filament_usage.iter().map(|u| u.length_mm).sum();
     let total_filament_cm3: f64 = filament_usage.iter().map(|u| u.volume_cm3).sum();

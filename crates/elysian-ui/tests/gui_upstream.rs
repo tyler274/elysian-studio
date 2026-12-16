@@ -7,6 +7,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+use elysian_ui::prefs::AppearanceTheme;
+use elysian_ui::theme;
 use elysian_ui::{
     decode_png, png_delta, scale_rgba, write_png, App, Message, Workspace, WINDOW_SIZE,
 };
@@ -33,7 +35,7 @@ fn upstream_dir() -> PathBuf {
 fn mean_luma(rgba: &[u8]) -> f64 {
     let n = (rgba.len() / 4).max(1) as f64;
     let mut sum = 0.0;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         sum += 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
     }
     sum / n
@@ -53,6 +55,7 @@ fn load_scaled(path: &PathBuf) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn iced_frame(workspace: Workspace, seed_device: bool) -> Option<Vec<u8>> {
+    let _theme = theme::lock_theme_for_test(AppearanceTheme::StudioDark);
     let mut app = App::new_for_gui_test();
     if seed_device {
         app.seed_device_monitor();
@@ -86,7 +89,7 @@ fn compare_or_skip(iced: &[u8], rel: &str) {
         path.display()
     );
     let (rmse, max) = png_delta(iced, &up);
-    let dir = std::env::temp_dir().join("elysian-ui-gui");
+    let dir = std::env::temp_dir().join(format!("elysian-ui-gui-{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
     let stem = rel.replace('/', "_").replace(".png", "");
     let _ = write_png(

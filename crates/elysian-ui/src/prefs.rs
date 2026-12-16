@@ -453,7 +453,9 @@ impl PrefsState {
                     .into(),
                 ),
                 checkbox(self.prefs.lan_developer_mode)
-                    .label("LAN Developer Mode (bypass cloud signing requirement when printer allows)")
+                    .label(
+                        "LAN Developer Mode (bypass cloud signing requirement when printer allows)"
+                    )
                     .on_toggle(PrefsMsg::LanDeveloperMode)
                     .style(theme::tick),
                 checkbox(self.prefs.lan_tls_pinning)
@@ -472,9 +474,7 @@ impl PrefsState {
                                 },
                                 ..container::Style::default()
                             }),
-                        text(&self.tls_status_label)
-                            .size(11)
-                            .color(tok.text_muted),
+                        text(&self.tls_status_label).size(11).color(tok.text_muted),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -500,9 +500,7 @@ impl PrefsState {
                     .style(theme::tick),
                 column![
                     row![
-                        text("Parallel Worker Threads")
-                            .size(12)
-                            .color(tok.text),
+                        text("Parallel Worker Threads").size(12).color(tok.text),
                         Space::new().width(Fill),
                         text(thread_label).size(12).color(tok.prepare),
                     ],
@@ -569,13 +567,11 @@ impl PrefsState {
 
 fn section_card<'a>(title: &'static str, body: Element<'a, PrefsMsg>) -> Element<'a, PrefsMsg> {
     let tok = theme::tokens();
-    container(
-        column![text(title).size(13).color(tok.text), body].spacing(8),
-    )
-    .padding(12)
-    .width(Fill)
-    .style(|_| theme::card())
-    .into()
+    container(column![text(title).size(13).color(tok.text), body].spacing(8))
+        .padding(12)
+        .width(Fill)
+        .style(|_| theme::card())
+        .into()
 }
 
 fn labeled_row<'a>(label: &'static str, control: Element<'a, PrefsMsg>) -> Element<'a, PrefsMsg> {
@@ -596,7 +592,8 @@ mod tests {
 
     #[test]
     fn ui_prefs_roundtrip_and_legacy_compat() {
-        let dir = std::env::temp_dir().join("elysian-ui-prefs-test");
+        let dir =
+            std::env::temp_dir().join(format!("elysian-ui-prefs-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("legacy_prefs.json");
         std::fs::write(&path, br#"{"show_axes": false}"#).expect("write legacy");
@@ -607,15 +604,18 @@ mod tests {
         assert_eq!(loaded.units, DisplayUnits::Millimeters);
 
         let full_path = dir.join("full_prefs.json");
-        let mut custom = UiPrefs::default();
-        custom.appearance = AppearanceTheme::StudioLight;
-        custom.default_transport = TransportPref::LanOnly;
-        custom.slice_threads = 8;
-        custom.units = DisplayUnits::Inches;
-        custom.camera_auto_start = true;
+        let custom = UiPrefs {
+            appearance: AppearanceTheme::StudioLight,
+            default_transport: TransportPref::LanOnly,
+            slice_threads: 8,
+            units: DisplayUnits::Inches,
+            camera_auto_start: true,
+            ..UiPrefs::default()
+        };
         custom.save_to(&full_path).expect("save");
         let reloaded = UiPrefs::load_from(&full_path);
         assert_eq!(reloaded, custom);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -639,6 +639,13 @@ mod tests {
     fn length_formatting_supports_mm_and_inches() {
         assert_eq!(format_length(25.4, DisplayUnits::Millimeters), "25.40 mm");
         assert_eq!(format_length(25.4, DisplayUnits::Inches), "1.000 in");
-        assert!((from_display_length(to_display_length(42.5, DisplayUnits::Inches), DisplayUnits::Inches) - 42.5).abs() < 1e-4);
+        assert!(
+            (from_display_length(
+                to_display_length(42.5, DisplayUnits::Inches),
+                DisplayUnits::Inches
+            ) - 42.5)
+                .abs()
+                < 1e-4
+        );
     }
 }

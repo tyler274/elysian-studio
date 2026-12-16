@@ -78,9 +78,7 @@ fn live_pure_cloud_device_tab_screenshot() {
         let first_s = first_at
             .map(|t| t.duration_since(started).as_secs_f64())
             .unwrap_or(0.0);
-        let stream_s = first_at
-            .map(|t| t.elapsed().as_secs_f64())
-            .unwrap_or(0.0);
+        let stream_s = first_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
         let fps = if count > 1 && stream_s > 0.01 {
             (count - 1) as f64 / stream_s
         } else {
@@ -96,8 +94,16 @@ fn live_pure_cloud_device_tab_screenshot() {
             last_stats.fec_lost,
             last_stats.frames_dropped,
         );
-        assert!(count >= target_frames, "{label}: expected >= {target_frames} frames, got {count}");
-        assert!(frame.width >= 1280 && frame.height >= 720, "{label}: unexpected resolution {}x{}", frame.width, frame.height);
+        assert!(
+            count >= target_frames,
+            "{label}: expected >= {target_frames} frames, got {count}"
+        );
+        assert!(
+            frame.width >= 1280 && frame.height >= 720,
+            "{label}: unexpected resolution {}x{}",
+            frame.width,
+            frame.height
+        );
         (frame, last_stats, count as u64, fps as f32)
     };
 

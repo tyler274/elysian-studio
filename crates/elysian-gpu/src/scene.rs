@@ -142,7 +142,12 @@ impl AxisGizmo {
 
     /// Pick the gizmo axis matching `tool` (shafts/handles for Move/Scale,
     /// orthogonal circular rings for Rotate).
-    pub fn pick_axis_for_tool(self, tool: PlaterTool, origin: Vec3, dir: Vec3) -> Option<GizmoAxis> {
+    pub fn pick_axis_for_tool(
+        self,
+        tool: PlaterTool,
+        origin: Vec3,
+        dir: Vec3,
+    ) -> Option<GizmoAxis> {
         let dir = dir.normalize_or_zero();
         if dir.length_squared() < 1e-12 {
             return None;
@@ -315,6 +320,8 @@ pub enum PaintStrokePhase {
     End,
 }
 
+type GpuVertexChunks = Arc<[(Arc<[Vertex]>, Aabb3)]>;
+
 /// One printable volume in world space, clustered for Fast raster.
 #[derive(Debug, Clone)]
 pub struct SceneSolid {
@@ -325,7 +332,7 @@ pub struct SceneSolid {
     pub kind: SolidKind,
     /// Live GPU model matrix (updated during drag without rebuilding vertices).
     pub transform: Mat4,
-    gpu_chunks: Option<Arc<[(Arc<[Vertex]>, Aabb3)]>>,
+    gpu_chunks: Option<GpuVertexChunks>,
 }
 
 impl SceneSolid {
@@ -728,9 +735,21 @@ impl ViewportScene {
                 (o, d)
             };
             let inv_d = Vec3::new(
-                if local_d.x.abs() > 1e-8 { 1.0 / local_d.x } else { f32::INFINITY },
-                if local_d.y.abs() > 1e-8 { 1.0 / local_d.y } else { f32::INFINITY },
-                if local_d.z.abs() > 1e-8 { 1.0 / local_d.z } else { f32::INFINITY },
+                if local_d.x.abs() > 1e-8 {
+                    1.0 / local_d.x
+                } else {
+                    f32::INFINITY
+                },
+                if local_d.y.abs() > 1e-8 {
+                    1.0 / local_d.y
+                } else {
+                    f32::INFINITY
+                },
+                if local_d.z.abs() > 1e-8 {
+                    1.0 / local_d.z
+                } else {
+                    f32::INFINITY
+                },
             );
             if let Some(aabb) = solid_aabb(solid).or_else(|| solid.mesh.aabb()) {
                 if !aabb.intersects_ray(local_o, inv_d) {
@@ -740,7 +759,9 @@ impl ViewportScene {
             if let Some(tri_idx) = solid.mesh.pick_triangle_linear(local_o, local_d) {
                 let [a, b, c] = solid.mesh.triangle(solid.mesh.indices[tri_idx]);
                 if let Some(local_t) = ray_triangle_t(local_o, local_d, a, b, c) {
-                    let world_hit = solid.transform.transform_point3(local_o + local_d * local_t);
+                    let world_hit = solid
+                        .transform
+                        .transform_point3(local_o + local_d * local_t);
                     let world_t = (world_hit - origin).dot(dir);
                     if world_t > 0.0 && world_t < best_t {
                         best_t = world_t;
@@ -1025,10 +1046,30 @@ impl ViewportScene {
             c[1].to_bits().hash(&mut hasher);
             c[2].to_bits().hash(&mut hasher);
         }
-        self.toolpaths.summary.speed_range.0.to_bits().hash(&mut hasher);
-        self.toolpaths.summary.speed_range.1.to_bits().hash(&mut hasher);
-        self.toolpaths.summary.flow_range.0.to_bits().hash(&mut hasher);
-        self.toolpaths.summary.flow_range.1.to_bits().hash(&mut hasher);
+        self.toolpaths
+            .summary
+            .speed_range
+            .0
+            .to_bits()
+            .hash(&mut hasher);
+        self.toolpaths
+            .summary
+            .speed_range
+            .1
+            .to_bits()
+            .hash(&mut hasher);
+        self.toolpaths
+            .summary
+            .flow_range
+            .0
+            .to_bits()
+            .hash(&mut hasher);
+        self.toolpaths
+            .summary
+            .flow_range
+            .1
+            .to_bits()
+            .hash(&mut hasher);
         self.toolpaths
             .summary
             .layer_time_range
@@ -1041,8 +1082,18 @@ impl ViewportScene {
             .1
             .to_bits()
             .hash(&mut hasher);
-        self.toolpaths.summary.fan_range.0.to_bits().hash(&mut hasher);
-        self.toolpaths.summary.fan_range.1.to_bits().hash(&mut hasher);
+        self.toolpaths
+            .summary
+            .fan_range
+            .0
+            .to_bits()
+            .hash(&mut hasher);
+        self.toolpaths
+            .summary
+            .fan_range
+            .1
+            .to_bits()
+            .hash(&mut hasher);
         hasher.finish()
     }
 
@@ -1278,7 +1329,12 @@ impl ViewportScene {
         }
         if let Some(measure) = self.measure_overlay {
             let pin_r = screen_axis_len(self.camera.distance, self.viewport_height) * 0.09;
-            push_sphere_marker(&mut out, measure.point_a, pin_r.clamp(0.8, 3.0), MEASURE_COLOR);
+            push_sphere_marker(
+                &mut out,
+                measure.point_a,
+                pin_r.clamp(0.8, 3.0),
+                MEASURE_COLOR,
+            );
             if let Some(b) = measure.point_b {
                 push_sphere_marker(&mut out, b, pin_r.clamp(0.8, 3.0), MEASURE_COLOR);
                 let dir = (b - measure.point_a).normalize_or_zero();
@@ -1377,7 +1433,12 @@ impl ViewportScene {
 
     fn cut_plane_bounds(&self) -> (f32, f32, f32, f32) {
         // Span the selected solid (with generous margin) or fallback to bed bounds.
-        if let Some(solid) = self.solids.iter().find(|s| s.selected).or_else(|| self.solids.first()) {
+        if let Some(solid) = self
+            .solids
+            .iter()
+            .find(|s| s.selected)
+            .or_else(|| self.solids.first())
+        {
             if let Some(local) = solid_aabb(solid).or_else(|| solid.mesh.aabb()) {
                 let aabb = transform_aabb(local, solid.transform);
                 let margin = (aabb.size().x.max(aabb.size().y) * 0.25).clamp(12.0, 40.0);
@@ -1678,9 +1739,11 @@ where
                 }
                 if matches!(kind, Some(DragKind::Paint)) {
                     let pos = cursor.position_over(bounds).or(cursor.position()).or(press);
-                    let (ndc_x, ndc_y, aspect) = pos
-                        .map(|p| cursor_ndc(bounds, p))
-                        .unwrap_or((0.0, 0.0, pane_aspect(bounds)));
+                    let (ndc_x, ndc_y, aspect) = pos.map(|p| cursor_ndc(bounds, p)).unwrap_or((
+                        0.0,
+                        0.0,
+                        pane_aspect(bounds),
+                    ));
                     return Some(shader::Action::publish(
                         ViewportEvent::PaintStroke {
                             ndc_x,
@@ -1691,7 +1754,10 @@ where
                         .into(),
                     ));
                 }
-                if click && *button == mouse::Button::Right && press_button == Some(mouse::Button::Right) {
+                if click
+                    && *button == mouse::Button::Right
+                    && press_button == Some(mouse::Button::Right)
+                {
                     if let Some(pos) = cursor.position_over(bounds).or(cursor.position()) {
                         let (ndc_x, ndc_y, aspect) = cursor_ndc(bounds, pos);
                         let (origin, dir) = self.camera.ray_from_ndc(ndc_x, ndc_y, aspect);
@@ -2120,10 +2186,7 @@ impl ScenePipeline {
             source: wgpu::ShaderSource::Wgsl(include_str!("solid.wgsl").into()),
         });
 
-        let align = device
-            .limits()
-            .min_uniform_buffer_offset_alignment
-            .max(256);
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
         let uniform_size = std::mem::size_of::<Uniforms>() as u32;
         let uniform_stride = uniform_size.div_ceil(align) * align;
         let uniform_slots = 64usize;
@@ -2489,7 +2552,11 @@ impl shader::Primitive for ScenePrimitive {
             light_dir: [light.x, light.y, light.z, 0.0],
             tint_alpha: [0.0, 0.0, 0.0, 1.0],
         };
-        queue.write_buffer(&pipeline.uniform_buf, 0, bytemuck::bytes_of(&identity_uniform));
+        queue.write_buffer(
+            &pipeline.uniform_buf,
+            0,
+            bytemuck::bytes_of(&identity_uniform),
+        );
         queue.write_buffer(
             &pipeline.label_uniform_buf,
             0,
@@ -3473,12 +3540,7 @@ fn gizmo_arrows_highlighted(
 }
 
 /// Rotate gizmo: 3 orthogonal 3D circular torus rings + active-axis highlight.
-fn gizmo_rotate_rings(
-    out: &mut Vec<Vertex>,
-    origin: Vec3,
-    len: f32,
-    active: Option<GizmoAxis>,
-) {
+fn gizmo_rotate_rings(out: &mut Vec<Vertex>, origin: Vec3, len: f32, active: Option<GizmoAxis>) {
     let radius = (len * 0.88).clamp(8.0, 44.0);
     let base_tube = (len * 0.038).clamp(0.65, 3.2);
     for (axis, normal, base_color) in [
@@ -3488,18 +3550,17 @@ fn gizmo_rotate_rings(
     ] {
         let is_active = active == Some(axis);
         let color = if is_active { AXIS_ACTIVE } else { base_color };
-        let tube = if is_active { base_tube * 1.45 } else { base_tube };
+        let tube = if is_active {
+            base_tube * 1.45
+        } else {
+            base_tube
+        };
         push_torus_ring(out, origin, normal, radius, tube, color, 28, 8);
     }
 }
 
 /// Scale gizmo: 3 colored axis shafts ending in 3D cube handles + center uniform cube.
-fn gizmo_scale_handles(
-    out: &mut Vec<Vertex>,
-    origin: Vec3,
-    len: f32,
-    active: Option<GizmoAxis>,
-) {
+fn gizmo_scale_handles(out: &mut Vec<Vertex>, origin: Vec3, len: f32, active: Option<GizmoAxis>) {
     let cube_half = (len * 0.11).clamp(1.8, 7.5);
     push_cube_handle(
         out,
@@ -3532,6 +3593,7 @@ fn gizmo_scale_handles(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_torus_ring(
     out: &mut Vec<Vertex>,
     center: Vec3,
@@ -3592,8 +3654,22 @@ fn push_cube_handle(out: &mut Vec<Vertex>, center: Vec3, half: f32, color: [f32;
         ([1, 2, 6, 5], Vec3::X),
     ];
     for (idx, normal) in faces {
-        push_lit_tri(out, corners[idx[0]], corners[idx[1]], corners[idx[2]], color, normal);
-        push_lit_tri(out, corners[idx[0]], corners[idx[2]], corners[idx[3]], color, normal);
+        push_lit_tri(
+            out,
+            corners[idx[0]],
+            corners[idx[1]],
+            corners[idx[2]],
+            color,
+            normal,
+        );
+        push_lit_tri(
+            out,
+            corners[idx[0]],
+            corners[idx[2]],
+            corners[idx[3]],
+            color,
+            normal,
+        );
     }
 }
 
@@ -3666,12 +3742,7 @@ fn transform_aabb(aabb: Aabb3, m: Mat4) -> Aabb3 {
     Aabb3::from_points(pts).unwrap_or(aabb)
 }
 
-fn push_transformed_aabb_wireframe(
-    out: &mut Vec<Vertex>,
-    aabb: Aabb3,
-    m: Mat4,
-    color: [f32; 3],
-) {
+fn push_transformed_aabb_wireframe(out: &mut Vec<Vertex>, aabb: Aabb3, m: Mat4, color: [f32; 3]) {
     let [x0, y0, z0] = [aabb.min.x, aabb.min.y, aabb.min.z];
     let [x1, y1, z1] = [aabb.max.x, aabb.max.y, aabb.max.z];
     let c = [
@@ -3685,9 +3756,18 @@ fn push_transformed_aabb_wireframe(
         m.transform_point3(Vec3::new(x0, y1, z1)),
     ];
     let edges = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
     ];
     let n = [0.0, 0.0, 1.0];
     for (a, b) in edges {
@@ -3978,10 +4058,12 @@ mod tests {
             (LEFT_ONLY[0] - studio_exclusive_tint(BED)[0]).abs() < 1e-5,
             "exclusive strip must match Studio mix(bed, white, 1/3)"
         );
-        assert!(
-            LEFT_ONLY[0] > BED[0] && LEFT_ONLY[1] > BED[1],
-            "Studio exclusive strip is lighter PEI, not a dark/blue overlay"
-        );
+        const {
+            assert!(
+                LEFT_ONLY[0] > BED[0] && LEFT_ONLY[1] > BED[1],
+                "Studio exclusive strip is lighter PEI, not a dark/blue overlay"
+            );
+        }
         assert!(!crate::label::plate_labels(&bed, NOZZLE_CAPTION).is_empty());
         let grid = grid_vertices(&bed);
         let left = bed.visible_only_rects().0.expect("left-only");
@@ -4149,7 +4231,7 @@ mod tests {
     fn gizmo_triangles_are_ccw_from_outside() {
         let verts = gizmo_arrows(Vec3::ZERO, 24.0);
         assert!(verts.len() >= 9);
-        for tri in verts.chunks_exact(3) {
+        for tri in verts.as_chunks::<3>().0 {
             let a = Vec3::from(tri[0].position);
             let b = Vec3::from(tri[1].position);
             let c = Vec3::from(tri[2].position);
@@ -4187,7 +4269,9 @@ mod tests {
 
     #[test]
     fn over_rt_limit_omits_tlas_solids() {
-        assert!(RT_TRI_LIMIT < usize::MAX / 2);
+        const {
+            assert!(RT_TRI_LIMIT < usize::MAX / 2);
+        }
         assert!(!viewport_blits_rt(true, true, 1, 0));
         assert!(viewport_blits_rt(true, true, 2, 0));
         assert!(!viewport_blits_rt(true, false, 2, 0));
@@ -4320,7 +4404,10 @@ mod tests {
                 Arc::ptr_eq(&next.mesh.tube_vert_ends, &initial.mesh.tube_vert_ends),
                 "recoloring for {scheme:?} must preserve per-move index table without retessellating"
             );
-            assert_eq!(next.mesh.tube_vertex_count(), initial.mesh.tube_vertex_count());
+            assert_eq!(
+                next.mesh.tube_vertex_count(),
+                initial.mesh.tube_vertex_count()
+            );
             assert_eq!(scene.preview_legend().scheme(), scheme);
         }
     }
@@ -4479,10 +4566,30 @@ mod tests {
     #[test]
     fn scale_drag_factor_projects_y_and_z_axes() {
         let cam = OrbitCamera::looking_at_center(Vec3::ZERO, 200.0);
-        let f_z_up = scale_drag_factor(&cam, Vec3::ZERO, Some(GizmoAxis::Z), (0.0, 0.0), (0.0, 0.2), 1.5);
-        assert!(f_z_up > 1.05, "dragging up along +Z should scale up, got {f_z_up}");
-        let f_z_dn = scale_drag_factor(&cam, Vec3::ZERO, Some(GizmoAxis::Z), (0.0, 0.0), (0.0, -0.2), 1.5);
-        assert!(f_z_dn < 0.95, "dragging down along +Z should scale down, got {f_z_dn}");
+        let f_z_up = scale_drag_factor(
+            &cam,
+            Vec3::ZERO,
+            Some(GizmoAxis::Z),
+            (0.0, 0.0),
+            (0.0, 0.2),
+            1.5,
+        );
+        assert!(
+            f_z_up > 1.05,
+            "dragging up along +Z should scale up, got {f_z_up}"
+        );
+        let f_z_dn = scale_drag_factor(
+            &cam,
+            Vec3::ZERO,
+            Some(GizmoAxis::Z),
+            (0.0, 0.0),
+            (0.0, -0.2),
+            1.5,
+        );
+        assert!(
+            f_z_dn < 0.95,
+            "dragging down along +Z should scale down, got {f_z_dn}"
+        );
     }
 
     #[test]
@@ -4522,7 +4629,10 @@ mod tests {
             bounds,
             cursor,
         );
-        assert!(act.is_some(), "left-click in Orbit mode must emit SelectObject");
+        assert!(
+            act.is_some(),
+            "left-click in Orbit mode must emit SelectObject"
+        );
 
         // 2. Short right-click -> ContextMenu (not orbit!)
         let _ = Program::<ViewportEvent>::update(
