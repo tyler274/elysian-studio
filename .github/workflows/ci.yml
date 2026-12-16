@@ -93,6 +93,17 @@ jobs:
           persist-credentials: false
           submodules: false
 
+      - name: Checkout upstream BambuStudio profiles (pinned)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: bambulab/BambuStudio
+          ref: 79df7ae309be398ed30c9f397c13c9911c2edc57
+          path: BambuStudio
+          persist-credentials: false
+          submodules: false
+          sparse-checkout: resources/profiles
+          sparse-checkout-cone-mode: true
+
       - name: Install system & Mesa lavapipe dependencies
         run: |
           sudo apt-get update
