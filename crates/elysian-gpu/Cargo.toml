@@ -35,4 +35,5 @@ wgpu.workspace = true
 elysian-wgpu-exp.workspace = true
 
 [dev-dependencies]
+elysian-io.workspace = true
 naga = { version = "30.0.1", default-features = false, features = ["wgsl-in"] }
