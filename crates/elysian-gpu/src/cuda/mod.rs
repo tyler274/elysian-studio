@@ -95,6 +95,7 @@ pub fn tile_edge_cross_x(
 
 mod simt;
 mod tile;
+pub use tile::tile_kernel;
 
 pub use simt::simt_kernel;
 
