@@ -9250,6 +9250,36 @@ mod device_sync {
         assert!(!app.status.contains("cuda"), "{}", app.status);
     }
 
+    /// Hardware: the real menu message and slice worker run each CUDA kernel
+    /// and produce the same G-code as the Default (CPU/Vulkan) path.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_menu_selection_slices_on_gpu_and_matches_default() {
+        let mut app = App::new_for_gui_test();
+        let _ = slice_current_plate_on_worker(&mut app);
+        let default_gcode = app.last_gcode.clone().expect("default slice gcode");
+        for kernel in [CudaKernel::Simt, CudaKernel::Tile] {
+            let _ = app.update(Message::ToggleSliceMenu);
+            let _ = app.update(Message::SliceCuda(Some(kernel)));
+            assert!(
+                app.last_gcode.is_none(),
+                "switching backend clears stale gcode"
+            );
+            let _ = slice_current_plate_on_worker(&mut app);
+            assert!(
+                app.status.ends_with(&format!("({kernel})")),
+                "{kernel}: {}",
+                app.status
+            );
+            assert!(app.plate_is_fresh(0));
+            assert_eq!(
+                app.last_gcode.as_deref(),
+                Some(default_gcode.as_str()),
+                "{kernel} gcode differs from Default"
+            );
+        }
+    }
+
     #[test]
     fn slice_backend_is_not_persisted_to_prefs_profile_or_3mf() {
         let dir = std::env::temp_dir().join(format!("elysian-ui-cuda-{}", std::process::id()));
