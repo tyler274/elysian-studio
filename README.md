@@ -29,7 +29,12 @@ Vulkan backend on Linux: the plater viewport, G-code preview overlay, and the
 triangle–plane contour pass. Clipper union, walls, infill, top/bottom shells, ironing, skirt, brim, and
 classic supports stay on the CPU for integer determinism. `elysian-cli slice` and the UI **Slice** button use
 Vulkan compute when an adapter is present and fall back to CPU otherwise
-(`--cpu` / `--gpu` to force). Layering follows Bambu / PrusaSlicer 3.0
+(`--cpu` / `--gpu` to force). Two opt-in exceptions to the unsafe rule:
+`elysian-wgpu-exp` owns the wgpu experimental-features token, and
+`elysian-cuda-simt` (built only with the `cuda` feature) has
+`deny(unsafe_code)` with exactly one `#[allow(unsafe_code)]` loader, because
+cuda-oxide's generated module loader is `unsafe fn`; a unit test pins that
+count. The CUDA Tile kernels in `elysian-gpu` are fully safe. Layering follows Bambu / PrusaSlicer 3.0
 `generate_object_layers`: contours at mid-slab `slice_z`, G-code at `print_z`, first layer height from `initial_layer_print_height`. Bambu `precise_z_height` (`--precise-z`) retunes the last five slabs to the object top. First-layer `elefant_foot_compensation` insets layer 0 (`--elephant-foot`).
 
 ## Build
@@ -82,6 +87,50 @@ cargo run -p elysian-cli -- slice tests/golden/cube_20mm.stl -o /tmp/cube.gcode 
 ```
 
 `cargo test -p elysian-cli --test golden_cube` slices the 20 mm cube with that profile in Rust **and** with the upstream `bambu-studio --slice=0` CLI, then compares `CHANGE_LAYER` count, `FEATURE` roles, and the C++ `; CONFIG_BLOCK` values. `cargo test -p elysian-cli --test golden_tower` does the same for `tests/multicolor/Multifilament+advanced+full+test+tower.3mf` (embedded P1P 0.28 mm settings, no `--load-settings` overlay). `golden_remielle`, `golden_eous`, and `golden_calibration` load `tests/remielle` / `tests/eous` / `tests/calibration_block` (H2C lithophane, figurine plates, and a 13-body torture block). Remielle, the Eous figurine, and the calibration-block C++ compares are `#[ignore]` (mesh size, or C++ CLI wipe-tower path conflicts); chassis plate 2 stays in the default suite. The C++ binary is taken from `BAMBU_STUDIO` or `PATH`. Profiles come from `BAMBU_STUDIO_RESOURCES` or `../BambuStudio/resources`. Set `BAMBU_STUDIO_REQUIRE_ORACLE=1` to fail if the C++ CLI is missing.
+
+## CUDA Rust contour backends (opt-in)
+
+The triangle–plane contour pass can also run on NVIDIA GPUs through two CUDA
+Rust implementations from [NVIDIA cuda-rust](https://github.com/NVIDIA/cuda-rust)
+(pinned rev `6450374d`):
+
+- **CUDA SIMT** (`cuda-oxide`, crate `elysian-cuda-simt`): one thread per
+  (triangle, layer) candidate.
+- **CUDA Tile** (`cutile-rs`, `elysian-gpu/src/cuda`): masked tiles of
+  candidates, JIT-compiled through `tileiras` on first launch.
+
+Both reproduce the CPU slicer's f64 math bit for bit (FMA contraction off via
+`.cargo/cuda-oxide.toml`); stitching, Clipper unions, walls and infill stay on
+the CPU. An explicit CUDA request runs that kernel or fails with the reason; it
+never falls back. Default builds, `nix build`, CI and `cargo deny` pull no
+NVIDIA crates.
+
+Requirements: an NVIDIA driver, Nix, Rust 1.99.1 via rustup, and `cargo-oxide`
+at the same rev (one-time setup in `scripts/cuda-env.sh`). The dev shell in
+`nix/cuda` provides CUDA 13.4 (nvcc, libNVVM, nvJitLink, tileiras) and clang 21.
+
+```bash
+# Build and run the CLI with CUDA (bare --cuda means SIMT):
+scripts/cuda-env.sh cargo oxide build --device-codegen-crate elysian_cuda_simt -- \
+  --release -p elysian-cli --features cuda
+scripts/cuda-env.sh target/cuda/release/elysian-cli slice tests/golden/cube_20mm.stl -o /tmp/cube.gcode --cuda=simt
+scripts/cuda-env.sh target/cuda/release/elysian-cli slice tests/golden/cube_20mm.stl -o /tmp/cube.gcode --cuda=tile
+
+# Studio: Slice menu -> Backend -> CUDA SIMT / CUDA Tile (session only).
+scripts/cuda-env.sh cargo oxide build --device-codegen-crate elysian_cuda_simt -- \
+  --release -p elysian-ui --features cuda
+scripts/cuda-env.sh target/cuda/release/elysian-ui
+
+# Hardware parity tests (fail, never skip, without a GPU):
+scripts/cuda-env.sh cargo oxide test --device-codegen-crate elysian_cuda_simt -- \
+  -p elysian-gpu --features cuda --test cuda_simt_parity --test cuda_tile_parity
+
+# CPU vs Vulkan vs SIMT vs Tile on the fixtures (checks parity, then times):
+scripts/cuda-compare.sh 5
+```
+
+`--cuda` cannot be combined with `--cpu` or `--gpu` (Vulkan). A build without
+the `cuda` feature rejects `--cuda` with a rebuild hint.
 
 ## Printer network (open-bamboo-networking)
 
