@@ -1,10 +1,9 @@
 //! Remielle 4-colour lithophane: rewrite G-code vs upstream C++ Bambu Studio.
 //!
 //! `tests/remielle/*.3mf` is H2C 0.08 mm High Quality, 100% zig-zag fill, four
-//! PETG colour volumes plus a board. The rewrite still emits single-filament
-//! G-code, so the oracle compares layer/Z geometry and object FEATURE roles.
-//! The C++ compare is ignored by default: 848k faces at 0.08 mm is too heavy
-//! for every workspace run (`--ignored` to opt in).
+//! PETG colour volumes plus a board with a prime tower. The C++ compare is
+//! ignored by default: 848k faces at 0.08 mm is too heavy for every workspace
+//! run (`--ignored` to opt in).
 
 mod common;
 
@@ -14,7 +13,10 @@ use elysian_config::SupportType;
 use elysian_gcode::{assert_matches_cpp_with, parse_config_comments, parse_gcode};
 use elysian_io::load_3mf;
 
-use common::{bambu_studio_or_skip, run_cpp_slice_3mf, rust_slice_plate, scene_3mf};
+use common::{
+    assert_golden_invariants, assert_ratio_in_bounds, bambu_studio_or_skip, run_cpp_slice_3mf,
+    rust_slice_plate, scene_3mf,
+};
 
 const OBJECT_ROLES: &[&str] = &[
     "Outer wall",
@@ -22,6 +24,7 @@ const OBJECT_ROLES: &[&str] = &[
     "Top surface",
     "Internal solid infill",
     "Brim",
+    "Prime tower",
 ];
 
 #[test]
@@ -78,7 +81,7 @@ fn remielle_3mf_loads() {
 }
 
 #[test]
-#[ignore = "848k-face 0.08 mm colour plate; cargo test -p elysian-cli --test golden_remielle -- --ignored"]
+#[ignore = "848k-face 0.08 mm colour plate; cargo test --release -p elysian-cli --test golden_remielle -- --ignored"]
 fn remielle_matches_cpp_bambu_studio() {
     let Some(bin) = bambu_studio_or_skip() else {
         return;
@@ -124,10 +127,39 @@ fn remielle_matches_cpp_bambu_studio() {
         density.contains("100"),
         "C++ sparse_infill_density should be 100%, got {density:?}"
     );
+
+    eprintln!(
+        "[golden_remielle] RS: layers={} z_max={:.2} time={:?}s weight={:?}g wipes={} tc={} m620={}/{} | CPP: layers={:?} z_max={:.2} time={:?}s weight={:?}g wipes={} tc={} m620={}/{}",
+        ours.layer_changes,
+        ours.z_max,
+        ours.estimated_seconds,
+        ours.filament_g,
+        ours.wipe_count,
+        ours.toolchange_commands,
+        ours.m620_count,
+        ours.m621_count,
+        cpp.total_layer_number,
+        cpp.z_max,
+        cpp.estimated_seconds,
+        cpp.filament_g,
+        cpp.wipe_count,
+        cpp.toolchange_commands,
+        cpp.m620_count,
+        cpp.m621_count,
+    );
+
+    assert_golden_invariants("golden_remielle", &ours_gcode, &ours);
     let cpp_layers = cpp
         .total_layer_number
         .map(|n| n as usize)
         .unwrap_or(cpp.layer_changes);
-    let layer_slop = (cpp_layers / 10).max(8);
-    assert_matches_cpp_with(&ours, &cpp, OBJECT_ROLES, layer_slop, 0.8);
+    let layer_slop = (cpp_layers / 20).max(5);
+    assert_matches_cpp_with(&ours, &cpp, OBJECT_ROLES, layer_slop, 0.4);
+
+    if let (Some(rs_g), Some(cpp_g)) = (ours.filament_g, cpp.filament_g) {
+        assert_ratio_in_bounds("golden_remielle", "weight [g]", rs_g, cpp_g, 0.75, 1.25);
+    }
+    if let (Some(rs_s), Some(cpp_s)) = (ours.estimated_seconds, cpp.estimated_seconds) {
+        assert_ratio_in_bounds("golden_remielle", "time [s]", rs_s, cpp_s, 0.65, 1.35);
+    }
 }
