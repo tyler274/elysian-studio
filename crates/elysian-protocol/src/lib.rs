@@ -21,6 +21,7 @@ mod inventory;
 mod lan_mqtt;
 pub mod mqtt;
 mod oauth;
+pub mod oss_sign;
 mod pack;
 pub mod presets_sync;
 mod rtsps;
@@ -49,6 +50,7 @@ pub use agora::{
     ENCRYPTION_AES_256_GCM2, RDT_MTYPE_CTRL, RDT_MTYPE_SETUP, RDT_MTYPE_VIDEO,
     RDT_PEER_TYPE_STUDIO, VIDEO_CODEC_H264, VIDEO_FRAME_TYPE_DELTA_FRAME,
 };
+pub use agora_ap::{decrypt_gcm2_packet, derive_gcm2_key, encode_rdt_frame, encrypt_gcm2_packet};
 pub use camera::{
     agora_url, auth_packet, capture_chamber, describe_rtsps, jpeg_payload_len, jpeg_to_frame,
     probe_rtsps, read_jpeg_frame, rtsps_url, snapshot_jpeg, snapshot_rtsps_frame,
@@ -57,35 +59,43 @@ pub use camera::{
 };
 pub use cloud::{
     cloud_mqtt_host, cloud_mqtt_user, load_cloud_session, load_cloud_session_default,
-    save_cloud_session, store_login_tokens, CloudBackend, CloudSession,
+    save_cloud_session, store_login_tokens, AuthSession, AuthStore, CloudBackend, CloudSession,
 };
 pub use cloud_api::{
-    api_host, bind_path, camera_serial_from_bind, camera_url_key, child_registration_key_path,
+    api_host, bind_path, build_device_region_body, build_minors_decisions_query,
+    camera_serial_from_bind, camera_url_key, child_registration_key_path,
     cloud_error_is_rate_limited, cloud_http_error, device_region_path, http_user_id,
     iot_subtask_path, iot_user_id, jwt_iot_user_id, jwt_user_id, login_body, md5_hex,
-    minors_decisions_path, model_mall_rating_inst_path, model_mall_rating_put_path,
-    mw_user_preference_path, mw_user_recommend_path, oss_config_path, parse_bind_devices,
-    parse_camera_creds, parse_camera_url_key, parse_login, parse_profile,
-    parse_subtask_cover_info, parse_upload_ticket, profile_path, refresh_body, s3_config_path,
-    slicer_device_id, slicer_http_headers, ticket_body, ticket_path, ttcode_after_post,
-    ttcode_get_path, ttcode_path, ttcode_post_body, ttcode_should_retry_get,
-    ttcode_should_retry_protocol, upload_ticket_body, user_project_detail_path, CameraCreds,
-    CameraProto, CameraUrlKey, CloudApi, CloudApiError, CloudDevice, CloudProfile, LoginResult,
-    SubtaskCoverInfo, UploadTicket, SLICER_AGENT_VERSION, SLICER_CLIENT_VERSION,
+    minors_decisions_path, minors_scene_codes_valid, model_mall_rating_inst_path,
+    model_mall_rating_put_path, mw_user_preference_path, mw_user_recommend_path, oss_config_path,
+    parse_bind_devices, parse_camera_creds, parse_camera_url_key, parse_login,
+    parse_minors_decisions, parse_profile, parse_subtask_cover_info, parse_upload_ticket,
+    profile_path, refresh_body, s3_config_path, slicer_device_id, slicer_http_headers, ticket_body,
+    ticket_path, ttcode_after_post, ttcode_get_path, ttcode_path, ttcode_post_body,
+    ttcode_should_retry_get, ttcode_should_retry_protocol, upload_ticket_body,
+    user_project_detail_path, CameraCreds, CameraProto, CameraUrlKey, CloudApi, CloudApiError,
+    CloudDevice, CloudProfile, DeviceRegionParams, LoginResult, MinorDecision,
+    MinorsDecisionResult, SubtaskCoverInfo, UploadTicket, SLICER_AGENT_VERSION,
+    SLICER_CLIENT_VERSION,
 };
 pub use credentials::{
-    candidate_import_dirs, default_config_dir, import_from_known_locations, load_device_cert,
-    load_from_dir, save_device_cert, write_to_dir, CredentialError, SlicerCredentials,
+    candidate_import_dirs, default_config_dir, device_cert_path, import_from_known_locations,
+    load_device_cert, load_from_dir, save_device_cert, write_to_dir, CredentialError,
+    DeviceCertCache, SlicerCredentials,
 };
 pub use extract::{
     extract_keys, extract_pems_from_bytes, extract_to_config_dir, find_all_stock_plugins,
     find_stock_plugin, ExtractKeysOpts, ExtractReport,
 };
-pub use ftps::{stor as ftps_stor, LAN_FTPS_PORT};
+pub use ftps::{
+    parse_ls_line, parse_pasv_port, parse_pasv_reply, stor as ftps_stor, FtpsEntry, LAN_FTPS_PORT,
+};
 pub use hms::{
     catalog_cache_path, describe_hms, fetch_catalog, load_cached_catalog, lookup_hms_intro,
-    refresh_catalog, save_cached_catalog, HMS_HOST,
+    refresh_catalog, save_cached_catalog, strip_mqtt_verify_hms_json, try_filter_hms_code,
+    HMS_CODE_MQTT_VERIFY_FAILED, HMS_HOST,
 };
+pub use https::redact_secret_headers;
 pub use inventory::{
     initial_weight, length_from_weight, load_inventory, remain_percent, remaining_weight,
     save_inventory, spool_tare, weight_from_length, Inventory, InventoryFilament, InventorySpool,
@@ -111,9 +121,11 @@ pub use oauth::{
     sign_in_url, wait_for_oauth_callback, web_host, OAuthCallback, OAUTH_CALLBACK_PORT,
 };
 pub use pack::{
-    build_model_settings_xml, build_slice_info_xml, generate_fallback_plate_png, pack_config_3mf,
-    pack_gcode_3mf, pack_sliced_3mf, sanitize_remote_name, LayerFilamentList, PackError,
-    PlatePackInput, SliceFilamentInfo, SliceNozzleInfo, SliceObjectInfo, Sliced3mfInput,
+    build_model_settings_xml, build_slice_info_xml, generate_fallback_plate_png,
+    makerworld_design_id_from_3mf, match_model_by_title, model_title_from_3dmodel, pack_config_3mf,
+    pack_gcode_3mf, pack_sliced_3mf, plates_from_slice_info, read_3mf_entry, sanitize_remote_name,
+    xml_metadata_value, CoverFileCandidate, LayerFilamentList, PackError, PlatePackInput,
+    SliceFilamentInfo, SliceNozzleInfo, SliceObjectInfo, Sliced3mfInput,
 };
 pub use session::{
     FailbackAction, LanPriorityFsm, MqttSession, SessionConfig, SessionEvent, SessionSnapshot,
@@ -125,16 +137,21 @@ pub use signing::{
     would_sign, SigningError,
 };
 pub use spools::{
-    batch_delete_body, batch_delete_params_body, filament_v2_ams_sync_path, filament_v2_batch_path,
-    filament_v2_path, filament_v2_slot_mappings_sync_path, filament_v2_soft_match_pending_path,
-    is_valid_tag_uid, load_spools, match_tray_to_spool, parse_cloud_filaments, save_spools,
-    slot_mappings_sync_body, slot_mappings_valid, spool_from_cloud_json, spool_to_cloud_json,
-    spools_path, FilamentQueryParams, FilamentSpool, SlotMappingItem, SlotMappingsSyncParams,
-    SoftMatchPendingResponse,
+    ams_sync_body, ams_sync_valid, ams_to_swagger_color_type, batch_delete_body,
+    batch_delete_params_body, filament_color_type_to_swagger, filament_config_path,
+    filament_v2_ams_sync_path, filament_v2_batch_path, filament_v2_list_path, filament_v2_path,
+    filament_v2_slot_mappings_sync_path, filament_v2_soft_match_pending_path,
+    filament_v2_soft_match_pending_query_path, is_valid_tag_uid, load_spools, match_tray_to_spool,
+    parse_cloud_filaments, parse_soft_match_pending, parse_spools_file, save_spools,
+    slot_mappings_sync_body, slot_mappings_valid, soft_match_pending_action_body,
+    spool_from_cloud_json, spool_to_cloud_json, spool_update_patch_to_cloud_json, spools_path,
+    swagger_to_filament_color_type, AmsColorType, AmsSyncItem, AmsSyncParams, FilamentColorType,
+    FilamentQueryParams, FilamentSpool, FilamentSpoolStore, SlotMappingItem,
+    SlotMappingsSyncParams, SoftMatchPendingResponse,
 };
 pub use ssdp::{
-    discover, lan_ip_from_push_status, parse_ssdp, printer_from_headers, DiscoveredPrinter,
-    SsdpError, SsdpListener, SsdpRegistry, SSDP_PORT,
+    discover, lan_ip_from_push_status, parse_ssdp, printer_from_headers, to_device_info_json,
+    DiscoveredPrinter, SsdpError, SsdpListener, SsdpRegistry, SSDP_PORT,
 };
 pub use studio_import::{
     auto_import_if_needed, default_studio_data_dir, detect_encrypted_engine_conf, import_studio,

@@ -348,11 +348,13 @@ fn encrypt_command_fields(
         obj.remove(field);
         return Ok(());
     }
-    let Some(pem) = device_cert_pem else {
-        return Ok(());
-    };
     let Some(plain) = obj.get(field).and_then(Value::as_str).map(str::to_string) else {
         return Ok(());
+    };
+    let Some(pem) = device_cert_pem else {
+        return Err(SigningError::Message(format!(
+            "secured mode requires device certificate to encrypt `{field}` for command `{command}`"
+        )));
     };
     let pub_key = public_key_from_cert_pem(pem)?;
     let enc = encrypt_field(&pub_key, plain.as_bytes())?;
@@ -405,7 +407,10 @@ mod tests {
         let mqtt = slicer_cert_id(pem).unwrap();
         let http = http_app_certification_id(pem).unwrap();
         let serial = "13f91456aea791109e924ace8665c02bdad93045";
-        assert_eq!(http, format!("C=US,O=Test,CN=bambu-studio-rs-test:{serial}"));
+        assert_eq!(
+            http,
+            format!("C=US,O=Test,CN=bambu-studio-rs-test:{serial}")
+        );
         assert!(!mqtt.contains(':'), "{mqtt}");
         assert!(mqtt.starts_with(serial), "{mqtt}");
         let headers = http_security_headers(&test_creds(), 1_700_000_000_123).unwrap();

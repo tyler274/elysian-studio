@@ -74,10 +74,7 @@ pub fn mqtt_report_rejected(body: &str) -> bool {
     {
         return true;
     }
-    match section
-        .get("print_error")
-        .or_else(|| v.get("print_error"))
-    {
+    match section.get("print_error").or_else(|| v.get("print_error")) {
         Some(Value::Number(n)) => n.as_u64().unwrap_or(0) != 0,
         Some(Value::String(s)) => {
             let t = s.trim();
@@ -672,12 +669,10 @@ pub struct AmsFilamentSetting {
 
 /// C++ `MachineObject::command_ams_filament_settings` (`print.ams_filament_setting`).
 pub fn ams_filament_setting(sequence_id: u64, setting: &AmsFilamentSetting) -> String {
-    let tray_id = setting.tray_id.unwrap_or_else(|| {
-        if setting.ams_id >= 254 {
-            254
-        } else {
-            setting.slot_id
-        }
+    let tray_id = setting.tray_id.unwrap_or(if setting.ams_id >= 254 {
+        254
+    } else {
+        setting.slot_id
     });
     let mut print = Map::new();
     print.insert("sequence_id".into(), sequence_id.to_string().into());
@@ -963,7 +958,10 @@ pub fn extrusion_cali_set_legacy(
         if bed_temp >= 0 && nozzle_temp >= 0 && max_vol_speed >= 0.0 {
             print.insert("bed_temp".into(), bed_temp.into());
             print.insert("nozzle_temp".into(), nozzle_temp.into());
-            print.insert("max_volumetric_speed".into(), serde_json::json!(max_vol_speed));
+            print.insert(
+                "max_volumetric_speed".into(),
+                serde_json::json!(max_vol_speed),
+            );
         }
     }
     Value::Object(Map::from_iter([("print".into(), Value::Object(print))])).to_string()
@@ -1606,7 +1604,7 @@ impl ProjectFileParams {
 pub fn project_file_extended(sequence_id: u64, params: &ProjectFileParams) -> String {
     let use_ams = params
         .use_ams
-        .unwrap_or_else(|| !params.ams_mapping.is_empty() || !params.ams_mapping2.is_empty());
+        .unwrap_or(!params.ams_mapping.is_empty() || !params.ams_mapping2.is_empty());
     let mut print = Map::new();
     print.insert("sequence_id".into(), sequence_id.to_string().into());
     print.insert("command".into(), "project_file".into());
@@ -2284,11 +2282,7 @@ fn merge_device_tree(
     }
 }
 
-fn merge_extruder_system(
-    sys: &mut ExtruderSystemState,
-    extruder: &Value,
-    is_full_snapshot: bool,
-) {
+fn merge_extruder_system(sys: &mut ExtruderSystemState, extruder: &Value, is_full_snapshot: bool) {
     if let Some(raw_state) = optional_u32(extruder, "state") {
         sys.raw_state = raw_state;
         sys.total_count = (raw_state & 0xF) as u8;
@@ -3033,7 +3027,8 @@ pub fn merge_ams(state: &mut AmsState, payload: &Value) -> bool {
 
 fn parse_tray(tray: &Value, fallback_id: u8, ams_id: u8) -> AmsTray {
     let id = tray.get("id").and_then(as_u8).unwrap_or(fallback_id);
-    let remain = optional_i32(tray, "remain").and_then(|r| (0..=100).contains(&r).then_some(r as u8));
+    let remain =
+        optional_i32(tray, "remain").and_then(|r| (0..=100).contains(&r).then_some(r as u8));
     let cols = tray
         .get("cols")
         .and_then(Value::as_array)
@@ -3222,8 +3217,14 @@ mod tests {
     #[test]
     fn parses_s_obj_home_flag_xcam_cfg_light2_and_ams_options() {
         let home_flag = (1u32 << 4) | (1u32 << 10) | (1u32 << 17) | (1u32 << 20);
-        let xcam_cfg = (1u32 << 7) | (2u32 << 8) | (1u32 << 10) | (1u32 << 13) | (1u32 << 16)
-            | (1u32 << 20) | (1u32 << 21) | (1u32 << 22);
+        let xcam_cfg = (1u32 << 7)
+            | (2u32 << 8)
+            | (1u32 << 10)
+            | (1u32 << 13)
+            | (1u32 << 16)
+            | (1u32 << 20)
+            | (1u32 << 21)
+            | (1u32 << 22);
         let json = serde_json::json!({
             "print": {
                 "command": "push_status",
@@ -3369,7 +3370,10 @@ mod tests {
         );
         sd.extrude_cali_manual_mode = Some(-1);
         let sv: Value = serde_json::from_str(&project_file_extended(20101, &sd)).unwrap();
-        assert_eq!(sv["print"]["url"], "file:///media/usb0/cache/part.gcode.3mf");
+        assert_eq!(
+            sv["print"]["url"],
+            "file:///media/usb0/cache/part.gcode.3mf"
+        );
         assert_eq!(sv["print"]["cfg"], "0");
         assert!(sv["print"].get("nozzle_mapping").is_none());
         assert!(sv["print"].get("extrude_cali_manual_mode").is_none());
@@ -3849,9 +3853,16 @@ mod tests {
         assert_eq!(nm["print"]["group_info"][0]["vol"], "Standard");
 
         // AMS
-        let chg: Value =
-            serde_json::from_str(&ams_change_filament_extruder(8, true, 0, 2, 220, 230, Some(1)))
-                .unwrap();
+        let chg: Value = serde_json::from_str(&ams_change_filament_extruder(
+            8,
+            true,
+            0,
+            2,
+            220,
+            230,
+            Some(1),
+        ))
+        .unwrap();
         assert_eq!(chg["print"]["command"], "ams_change_filament");
         assert_eq!(chg["print"]["extruder_id"], 1);
         assert_eq!(chg["print"]["target"], 2);
@@ -4447,7 +4458,7 @@ mod tests {
                 color: "00AE42FF".into(),
             }],
             nozzle_info: vec![AutoNozzlePhysicalInfo {
-                pos: i32::from(PHYSICAL_EXTRUDER_RIGHT),
+                pos: PHYSICAL_EXTRUDER_RIGHT,
                 nozzle_d: "0.4".into(),
                 nozzle_v: "1".into(),
                 wear: 0.0,
@@ -4455,8 +4466,7 @@ mod tests {
                 color: "00AE42FF".into(),
             }],
         };
-        let req: Value =
-            serde_json::from_str(&get_auto_nozzle_mapping_v0(42, &params)).unwrap();
+        let req: Value = serde_json::from_str(&get_auto_nozzle_mapping_v0(42, &params)).unwrap();
         assert_eq!(req["print"]["command"], "get_auto_nozzle_mapping");
         assert_eq!(req["print"]["calibration"], 1);
         assert_eq!(req["print"]["nozzle_info"][0]["pos"], 0);
