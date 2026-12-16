@@ -92,3 +92,12 @@ pub fn tile_edge_cross_x(
     .sync()?;
     Ok(out.unpartition().to_host_vec().sync()?)
 }
+
+/// The requested contour kernel on CUDA device 0.
+pub(crate) fn new_kernel(
+    kind: crate::CudaKernel,
+) -> Result<Box<dyn crate::ContourKernel>, crate::CudaError> {
+    Err(crate::CudaError::Driver(format!(
+        "{kind} contour kernel not implemented yet"
+    )))
+}

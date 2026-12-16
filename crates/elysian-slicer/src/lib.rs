@@ -54,7 +54,7 @@ pub use elephant_foot::{
 };
 pub use filament_group::{apply_filament_group, compute_filament_map, GroupSlot, GroupTray};
 pub use infill::rectilinear as fill_rectilinear;
-pub use slice_plane::{loops_from_segments, point_from_xy_mm, slice_at_z};
+pub use slice_plane::{loops_from_segments, point_from_xy_mm, slice_at_z, triangle_plane_segment};
 pub use slicing::{
     generate_object_layers, generate_object_layers_with_profile, layer_plan,
     layer_plan_with_profile, layer_z_values, LayerHeightKnot, LayerHeightProfile, LayerSpec,
