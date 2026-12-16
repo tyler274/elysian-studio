@@ -9,7 +9,15 @@ description = "wgpu Vulkan viewport and compute slice acceleration"
 [lints]
 workspace = true
 
+[features]
+default = []
+# cutile-rs Tile kernels plus the cuda-oxide SIMT crate. Build with `cargo
+# oxide` inside the CUDA dev shell (nix/cuda); see crates/elysian-cuda-simt.
+cuda = ["dep:cutile", "dep:elysian-cuda-simt", "elysian-cuda-simt/cuda"]
+
 [dependencies]
+cutile = { workspace = true, optional = true }
+elysian-cuda-simt = { workspace = true, optional = true }
 ab_glyph.workspace = true
 elysian-config.workspace = true
 elysian-geom.workspace = true

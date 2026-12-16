@@ -9,6 +9,11 @@ description = "Headless Elysian Studio slicer"
 [lints]
 workspace = true
 
+[features]
+default = []
+# NVIDIA CUDA Rust backends; see crates/elysian-cuda-simt.
+cuda = ["elysian-gpu/cuda"]
+
 [dependencies]
 elysian-alloc.workspace = true
 elysian-config.workspace = true

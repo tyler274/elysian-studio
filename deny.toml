@@ -1,6 +1,8 @@
 [graph]
 all-features = false
 no-default-features = false
+# Audit the opt-in CUDA graph too (licenses/sources of NVIDIA cuda-rust deps).
+features = ["elysian-cli/cuda", "elysian-ui/cuda"]
 
 [advisories]
 unmaintained = "workspace"
@@ -49,3 +51,5 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# NVIDIA CUDA Rust (cuda-oxide + cutile-rs), pinned by rev in Cargo.toml.
+allow-git = ["https://github.com/NVIDIA/cuda-rust"]
