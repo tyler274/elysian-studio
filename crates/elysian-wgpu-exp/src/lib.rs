@@ -81,7 +81,16 @@ fn vulkan_loader_libdir() -> Option<String> {
                     return Some(dir.to_string());
                 }
             }
-            None
+            // Non-Nix hosts (e.g. Ubuntu CI with libvulkan-dev): distro loader.
+            [
+                "/usr/lib/x86_64-linux-gnu",
+                "/usr/lib/aarch64-linux-gnu",
+                "/usr/lib64",
+                "/usr/lib",
+            ]
+            .into_iter()
+            .find(|dir| dir_has_loader(dir))
+            .map(str::to_string)
         })
         .clone()
 }
