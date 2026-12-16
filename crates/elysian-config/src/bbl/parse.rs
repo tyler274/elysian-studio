@@ -1260,6 +1260,9 @@ pub(super) fn apply_map_onto(s: &mut SliceSettings, map: &serde_json::Map<String
     if let Some(v) = i32_val(map, "filament_pre_cooling_temperature") {
         s.filament_pre_cooling_temperature = v.max(0);
     }
+    if let Some(v) = i32_val(map, "filament_pre_cooling_temperature_nc") {
+        s.filament_pre_cooling_temperature_nc = v.max(0);
+    }
     if let Some(v) = text(map, "filament_map_mode") {
         s.filament_map_mode = crate::FilamentMapMode::from_name(&v);
     }

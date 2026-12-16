@@ -13,11 +13,11 @@ pub use bbl::{
     flatten_bbl_profile, is_region_key, json_instantiation_enabled, json_profile_string,
     list_bbl_profiles, list_filament_json_dir, list_instantiated_bbl_profiles,
     list_studio_user_filaments, load_bbl_process, normalize_filament_colour, overlay_bbl_profile,
-    patch_filament_colour, patch_user_filament_settings, profile_filament_id,
-    project_settings_json, read_bambu_studio_bootstrap, read_bambu_studio_bootstrap_from,
-    resolve_ams_filament, save_user_filament, settings_from_json, write_flattened_bbl_profile,
-    BambuStudioBootstrap, BblOraclePaths, BblProfileEntry, BblProfileKind, ConfigError,
-    StudioPresetSet,
+    overlay_ini_file, overlay_ini_str, parse_ini_pairs, patch_filament_colour,
+    patch_user_filament_settings, profile_filament_id, project_settings_json,
+    read_bambu_studio_bootstrap, read_bambu_studio_bootstrap_from, resolve_ams_filament,
+    save_user_filament, settings_from_json, write_flattened_bbl_profile, BambuStudioBootstrap,
+    BblOraclePaths, BblProfileEntry, BblProfileKind, ConfigError, StudioPresetSet,
 };
 pub use bed::{BedRect, BedShape};
 pub use catalog::{
@@ -25,7 +25,10 @@ pub use catalog::{
     load_default_catalog, parse_materials, spoolman_db_dir, CatalogFilament, CatalogIndex,
     CatalogMaterial,
 };
-pub use placeholder::{expand_placeholders, PlaceholderContext};
+pub use placeholder::{
+    evaluate_boolean_expression, expand_placeholders, try_expand_placeholders, PlaceholderContext,
+    PlaceholderError,
+};
 
 /// C++ `SPARSE_INFILL_RESOLUTION` (mm). Sparse infill arc-fits coarser than walls.
 pub const SPARSE_INFILL_RESOLUTION_MM: f64 = 0.04;
@@ -1631,6 +1634,8 @@ pub struct SliceSettings {
     pub filament_ramming_travel_time: f64,
     /// C++ `filament_pre_cooling_temperature`. 0 skips emit.
     pub filament_pre_cooling_temperature: i32,
+    /// C++ `filament_pre_cooling_temperature_nc` (hotend/nozzle-change pre-cooling). 0 skips emit.
+    pub filament_pre_cooling_temperature_nc: i32,
     /// C++ `filament_map_mode`. Default flush so cube stays `filament_map = [1]`.
     pub filament_map_mode: FilamentMapMode,
     /// C++ `chamber_temperatures` / placeholder `overall_chamber_temperature`.
@@ -2046,6 +2051,7 @@ impl Default for SliceSettings {
             filament_ramming_volumetric_speed: -1.0,
             filament_ramming_travel_time: 0.0,
             filament_pre_cooling_temperature: 0,
+            filament_pre_cooling_temperature_nc: 0,
             filament_map_mode: FilamentMapMode::AutoForFlush,
             chamber_temperature_c: 0,
             temperature_vitrification_c: 45,
@@ -3249,7 +3255,129 @@ impl SliceSettings {
             },
         );
         ctx.set("has_wipe_tower", i32::from(self.has_wipe_tower()));
+        ctx.set_list(
+            "filament_pre_cooling_temperature",
+            [self.filament_pre_cooling_temperature],
+        );
+        ctx.set_list(
+            "filament_pre_cooling_temperature_nc",
+            [self.filament_pre_cooling_temperature_nc],
+        );
+        ctx.set_list("filament_cooling_before_tower", [0]);
+        ctx.set(
+            "filament_retract_length_nc",
+            self.retraction_length_mm.max(0.8),
+        );
+        ctx.set("nozzle_volume_types", "Standard");
         ctx
+    }
+
+    /// Validate numeric ranges and invariants (matching C++ `PrintConfig::validate`).
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if !self.layer_height_mm.is_finite() || self.layer_height_mm <= 0.0 {
+            errors.push("layer_height_mm must be > 0".into());
+        }
+        if !self.first_layer_height_mm.is_finite() || self.first_layer_height_mm <= 0.0 {
+            errors.push("first_layer_height_mm must be > 0".into());
+        }
+        if !self.nozzle_diameter_mm.is_finite() || self.nozzle_diameter_mm <= 0.0 {
+            errors.push("nozzle_diameter_mm must be > 0".into());
+        }
+        for (name, val) in [
+            ("line_width_mm", self.line_width_mm),
+            ("outer_wall_line_width_mm", self.outer_wall_line_width_mm),
+            ("inner_wall_line_width_mm", self.inner_wall_line_width_mm),
+            (
+                "initial_layer_line_width_mm",
+                self.initial_layer_line_width_mm,
+            ),
+            (
+                "initial_layer_infill_line_width_mm",
+                self.initial_layer_infill_line_width_mm,
+            ),
+            ("top_surface_line_width_mm", self.top_surface_line_width_mm),
+            (
+                "sparse_infill_line_width_mm",
+                self.sparse_infill_line_width_mm,
+            ),
+            (
+                "internal_solid_infill_line_width_mm",
+                self.internal_solid_infill_line_width_mm,
+            ),
+            ("support_line_width_mm", self.support_line_width_mm),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                errors.push(format!("{name} must be >= 0"));
+            }
+        }
+        if !self.infill_density.is_finite() || !(0.0..=1.0).contains(&self.infill_density) {
+            errors.push("infill_density must be in 0.0..=1.0".into());
+        }
+        if !self.print_speed_mm_s.is_finite() || self.print_speed_mm_s <= 0.0 {
+            errors.push("print_speed_mm_s must be > 0".into());
+        }
+        if !self.travel_speed_mm_s.is_finite() || self.travel_speed_mm_s <= 0.0 {
+            errors.push("travel_speed_mm_s must be > 0".into());
+        }
+        if !self.filament_diameter_mm.is_finite() || self.filament_diameter_mm <= 0.0 {
+            errors.push("filament_diameter_mm must be > 0".into());
+        }
+        if !self.filament_density_g_cm3.is_finite() || self.filament_density_g_cm3 <= 0.0 {
+            errors.push("filament_density_g_cm3 must be > 0".into());
+        }
+        if !self.skirt_distance_mm.is_finite() || self.skirt_distance_mm < 0.0 {
+            errors.push("skirt_distance_mm must be >= 0".into());
+        }
+        if !self.brim_width_mm.is_finite() || self.brim_width_mm < 0.0 {
+            errors.push("brim_width_mm must be >= 0".into());
+        }
+        if !self.retraction_length_mm.is_finite() || self.retraction_length_mm < 0.0 {
+            errors.push("retraction_length_mm must be >= 0".into());
+        }
+        if !self.z_hop_mm.is_finite() || self.z_hop_mm < 0.0 {
+            errors.push("z_hop_mm must be >= 0".into());
+        }
+        if !self.flow_ratio.is_finite() || self.flow_ratio <= 0.0 {
+            errors.push("flow_ratio must be > 0".into());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// C++ `Slic3r::get_real_skirt_dist`: total radial clearance added around an
+    /// object by per-object skirt loops, including skirt loop widths.
+    pub fn get_real_skirt_dist(&self) -> f64 {
+        if !self.skirt_per_object || !self.has_skirt() {
+            return 0.0;
+        }
+        let mut skirt_loops = self.skirt_loops;
+        if self.draft_shield != DraftShield::Disabled && skirt_loops == 0 {
+            skirt_loops = 1;
+        }
+        if skirt_loops == 0 {
+            return 0.0;
+        }
+        let width_mm = if self.initial_layer_line_width_mm > 0.0 {
+            self.initial_layer_line_width_mm
+        } else if self.line_width_mm > 0.0 {
+            self.line_width_mm
+        } else {
+            self.nozzle_diameter_mm * 1.125
+        };
+        let flow = Flow {
+            width_mm,
+            height_mm: self.first_layer_height_mm,
+            filament_diameter_mm: self.filament_diameter_mm,
+            flow_ratio: self.flow_ratio,
+            bridge: false,
+        };
+        let spacing = flow.spacing_mm();
+        let flow_width = flow.width_mm;
+        self.skirt_distance_mm + (f64::from(skirt_loops) - 0.5) * spacing + 0.5 * flow_width
     }
 
     /// C++ `generate_timelapse_gcode` placeholder extras on top of print config.

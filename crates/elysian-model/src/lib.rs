@@ -22,8 +22,8 @@ pub use history::{ModelSnapshot, UndoStack, DEFAULT_MAX_HISTORY};
 pub use layer_height::{LayerHeightKnot, LayerHeightProfile, LAYER_HEIGHT_PROFILE_KEY};
 pub use measure::{ray_pick_point, snap_to_nearest_vertex, Measurement};
 pub use ops::{
-    cut_mesh_at_plane, cut_mesh_at_z, is_mesh_manifold, mesh_signed_volume, primitive_mesh,
-    split_mesh_connected_components, CutPlane, CutResult, PrimitiveKind,
+    cut_mesh_at_plane, cut_mesh_at_z, is_mesh_manifold, merge_mesh_vertices, mesh_signed_volume,
+    primitive_mesh, split_mesh_connected_components, CutPlane, CutResult, PrimitiveKind,
 };
 pub use plater::{auto_orient_instance, drop_instance_to_bed, lay_instance_on_normal};
 
@@ -248,7 +248,9 @@ pub fn decode_bambu_paint_color(s: &str) -> Option<u8> {
     decode_paint_color_node(&bits, &mut i, &mut counts);
     counts
         .into_iter()
-        .max_by(|(slot_a, cnt_a), (slot_b, cnt_b)| cnt_a.cmp(cnt_b).then_with(|| slot_b.cmp(slot_a)))
+        .max_by(|(slot_a, cnt_a), (slot_b, cnt_b)| {
+            cnt_a.cmp(cnt_b).then_with(|| slot_b.cmp(slot_a))
+        })
         .map(|(slot, _)| slot)
 }
 
@@ -483,6 +485,55 @@ impl ModelObject {
 
     pub fn rebuild_printable_mesh(&mut self) {
         self.mesh = self.printable_mesh();
+    }
+
+    /// Translate all volumes (and cached mesh) so the object AABB is centered at the origin.
+    pub fn center_around_origin(&mut self) {
+        let Some(aabb) = self.mesh.aabb() else {
+            return;
+        };
+        let center = (aabb.min + aabb.max) * 0.5;
+        let delta = -center;
+        self.mesh.translate(delta);
+        for vol in &mut self.volumes {
+            vol.mesh.translate(delta);
+        }
+    }
+
+    /// 2D XY convex hull of the printable mesh transformed by `transform`,
+    /// clipping any triangles below `z = 0` at the `z = 0` plane (matching
+    /// BambuStudio `ModelObject::convex_hull_2d` for sinking objects).
+    pub fn convex_hull_2d(&self, transform: Mat4) -> elysian_geom::Polygon {
+        let mesh = self.printable_mesh();
+        let mut pts = Vec::new();
+        for &idx in &mesh.indices {
+            let tri = mesh.triangle(idx).map(|v| transform.transform_point3(v));
+            let above = [tri[0].z >= 0.0, tri[1].z >= 0.0, tri[2].z >= 0.0];
+            if !above[0] && !above[1] && !above[2] {
+                continue;
+            }
+            for k in 0..3 {
+                if above[k] {
+                    pts.push(elysian_geom::Point::from_mm(
+                        f64::from(tri[k].x),
+                        f64::from(tri[k].y),
+                    ));
+                }
+                let next = (k + 1) % 3;
+                if above[k] != above[next] {
+                    let a = tri[k];
+                    let b = tri[next];
+                    let dz = f64::from(b.z) - f64::from(a.z);
+                    if dz.abs() > 1e-12 {
+                        let t = -f64::from(a.z) / dz;
+                        let x = f64::from(a.x) + t * (f64::from(b.x) - f64::from(a.x));
+                        let y = f64::from(a.y) + t * (f64::from(b.y) - f64::from(a.y));
+                        pts.push(elysian_geom::Point::from_mm(x, y));
+                    }
+                }
+            }
+        }
+        elysian_geom::convex_hull(&pts)
     }
 }
 
@@ -977,10 +1028,20 @@ mod tests {
             && a2.min.y < a0.max.y;
         assert!(!overlap, "cloned object should not overlap source");
 
-        let mod_vi = model.add_modifier_volume(0, PrimitiveKind::Cube, 10.0).unwrap();
-        let neg_vi = model.add_negative_volume(0, PrimitiveKind::Sphere, 8.0).unwrap();
-        assert_eq!(model.objects[0].volumes[mod_vi].volume_type, VolumeType::Modifier);
-        assert_eq!(model.objects[0].volumes[neg_vi].volume_type, VolumeType::Negative);
+        let mod_vi = model
+            .add_modifier_volume(0, PrimitiveKind::Cube, 10.0)
+            .unwrap();
+        let neg_vi = model
+            .add_negative_volume(0, PrimitiveKind::Sphere, 8.0)
+            .unwrap();
+        assert_eq!(
+            model.objects[0].volumes[mod_vi].volume_type,
+            VolumeType::Modifier
+        );
+        assert_eq!(
+            model.objects[0].volumes[neg_vi].volume_type,
+            VolumeType::Negative
+        );
         assert!(model.delete_volume(0, neg_vi));
         assert!(!model.delete_volume(0, 0), "cannot delete last model part");
 
@@ -990,7 +1051,11 @@ mod tests {
         assert_eq!(model.plate_object_indices(p2), vec![2]);
         assert!(model.delete_plate(p2));
         assert_eq!(model.plates.len(), 1);
-        assert_eq!(model.objects.len(), 2, "exclusive object on deleted plate removed");
+        assert_eq!(
+            model.objects.len(),
+            2,
+            "exclusive object on deleted plate removed"
+        );
         assert!(!model.delete_plate(0), "cannot delete last plate");
 
         assert!(model.delete_object(1));
@@ -1018,7 +1083,9 @@ mod tests {
 
         let snap1 = history.undo(&model, 0, sp, 0).expect("undo override");
         model = snap1.model;
-        assert!(!model.objects[1].volumes[0].config.contains_key("sparse_infill_density"));
+        assert!(!model.objects[1].volumes[0]
+            .config
+            .contains_key("sparse_infill_density"));
         assert!(history.can_redo());
 
         let snap2 = history.undo(&model, 0, 1, 0).expect("undo add");
@@ -1032,7 +1099,10 @@ mod tests {
         let redo2 = history.redo(&model, 0, 1, 0).expect("redo override");
         model = redo2.model;
         assert_eq!(
-            model.objects[1].volumes[0].config.get("sparse_infill_density").map(String::as_str),
+            model.objects[1].volumes[0]
+                .config
+                .get("sparse_infill_density")
+                .map(String::as_str),
             Some("50%")
         );
     }
@@ -1045,13 +1115,8 @@ mod tests {
         assert_eq!(m.delta, Vec3::new(3.0, 4.0, 12.0));
 
         let mesh = primitive_mesh(PrimitiveKind::Cube, 20.0);
-        let (pt, snapped) = ray_pick_point(
-            &mesh,
-            Vec3::new(-9.9, -9.9, 50.0),
-            Vec3::NEG_Z,
-            1.0,
-        )
-        .expect("hit top face");
+        let (pt, snapped) = ray_pick_point(&mesh, Vec3::new(-9.9, -9.9, 50.0), Vec3::NEG_Z, 1.0)
+            .expect("hit top face");
         assert!(snapped);
         assert!((pt - Vec3::new(-10.0, -10.0, 20.0)).length() < 1e-3);
 
@@ -1059,9 +1124,18 @@ mod tests {
         assert!(obj.layer_height_profile().is_none());
         let profile = LayerHeightProfile::from_knots(
             vec![
-                LayerHeightKnot { z_mm: 0.0, height_mm: 0.2 },
-                LayerHeightKnot { z_mm: 10.0, height_mm: 0.1 },
-                LayerHeightKnot { z_mm: 20.0, height_mm: 0.24 },
+                LayerHeightKnot {
+                    z_mm: 0.0,
+                    height_mm: 0.2,
+                },
+                LayerHeightKnot {
+                    z_mm: 10.0,
+                    height_mm: 0.1,
+                },
+                LayerHeightKnot {
+                    z_mm: 20.0,
+                    height_mm: 0.24,
+                },
             ],
             0.35,
             1.5,
@@ -1147,7 +1221,9 @@ mod tests {
 
         let flow1 = build_flow_rate_coupons(1, 0.98);
         assert_eq!(flow1.model.objects.len(), 9);
-        assert!(flow1.model.objects[0].volumes[0].config.contains_key("flow_ratio"));
+        assert!(flow1.model.objects[0].volumes[0]
+            .config
+            .contains_key("flow_ratio"));
         assert!(flow1.model.objects[0].volumes[0].needs_volume_slice());
 
         let flow2 = build_flow_rate_coupons(2, 1.0);

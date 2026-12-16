@@ -48,7 +48,11 @@ pub fn build_pa_calibration(start_k: f32, end_k: f32, step_k: f32) -> Calibratio
     let band_h = 1.6_f32;
 
     // Adhesion base plate under the chevron wall.
-    append_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(64.0, 26.0, base_h));
+    append_box(
+        &mut mesh,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(64.0, 26.0, base_h),
+    );
 
     let mut z_bands = Vec::with_capacity(values.len());
     for (idx, &k) in values.iter().enumerate() {
@@ -58,7 +62,11 @@ pub fn build_pa_calibration(start_k: f32, end_k: f32, step_k: f32) -> Calibratio
         // Alternate slight lip offset every 5th band as a visual ruler tick.
         let wall_t = if idx % 5 == 0 { 2.4 } else { 1.8 };
         // Left arm (x: 4..32, y: 4..4+wall_t)
-        append_box(&mut mesh, Vec3::new(4.0, 4.0, z0), Vec3::new(32.0, 4.0 + wall_t, z1));
+        append_box(
+            &mut mesh,
+            Vec3::new(4.0, 4.0, z0),
+            Vec3::new(32.0, 4.0 + wall_t, z1),
+        );
         // Sharp 90° vertical turn arm (x: 32-wall_t..32, y: 4..20)
         append_box(
             &mut mesh,
@@ -91,11 +99,19 @@ pub fn build_pa_calibration(start_k: f32, end_k: f32, step_k: f32) -> Calibratio
 
     let layer_change_gcode = format_layer_change_gcode(&z_bands);
     let mut model = Model::from_mesh("PA Calibration Chevron", mesh);
-    if let Some(vol) = model.objects.first_mut().and_then(|o| o.volumes.first_mut()) {
-        vol.config.insert("calibration_type".into(), "pressure_advance".into());
-        vol.config.insert("calibration_start".into(), format!("{start:.4}"));
-        vol.config.insert("calibration_end".into(), format!("{end:.4}"));
-        vol.config.insert("calibration_step".into(), format!("{step:.4}"));
+    if let Some(vol) = model
+        .objects
+        .first_mut()
+        .and_then(|o| o.volumes.first_mut())
+    {
+        vol.config
+            .insert("calibration_type".into(), "pressure_advance".into());
+        vol.config
+            .insert("calibration_start".into(), format!("{start:.4}"));
+        vol.config
+            .insert("calibration_end".into(), format!("{end:.4}"));
+        vol.config
+            .insert("calibration_step".into(), format!("{step:.4}"));
     }
 
     CalibrationBuild {
@@ -169,10 +185,8 @@ pub fn build_flow_rate_coupons(pass: u8, base_flow: f32) -> CalibrationBuild {
 
         let mut vol = ModelVolume::model_part(label.clone(), coupon.clone(), (i + 1) as u32);
         vol.config.insert("flow_ratio".into(), format!("{flow:.4}"));
-        vol.config.insert(
-            "filament_flow_ratio".into(),
-            format!("{flow:.4}"),
-        );
+        vol.config
+            .insert("filament_flow_ratio".into(), format!("{flow:.4}"));
         vol.config.insert("top_shell_layers".into(), "5".into());
 
         let offset = Vec3::new(
@@ -230,11 +244,7 @@ pub fn build_flow_rate_coupons(pass: u8, base_flow: f32) -> CalibrationBuild {
 ///
 /// Builds a stepped elongated tower with crisp visual step ridges at each 2.0 mm
 /// height band and per-Z-band speed-factor (`M220 S{pct}`) metadata.
-pub fn build_max_volumetric_tower(
-    start_mm3: f32,
-    end_mm3: f32,
-    step_mm3: f32,
-) -> CalibrationBuild {
+pub fn build_max_volumetric_tower(start_mm3: f32, end_mm3: f32, step_mm3: f32) -> CalibrationBuild {
     let start = start_mm3.clamp(1.0, 60.0);
     let end = end_mm3.clamp(1.0, 60.0);
     let step = step_mm3.abs().clamp(0.25, 10.0);
@@ -300,7 +310,11 @@ pub fn build_max_volumetric_tower(
 
     let layer_change_gcode = format_layer_change_gcode(&z_bands);
     let mut model = Model::from_mesh("Max Volumetric Speed Tower", mesh);
-    if let Some(vol) = model.objects.first_mut().and_then(|o| o.volumes.first_mut()) {
+    if let Some(vol) = model
+        .objects
+        .first_mut()
+        .and_then(|o| o.volumes.first_mut())
+    {
         vol.config
             .insert("calibration_type".into(), "max_volumetric_speed".into());
         vol.config
@@ -415,9 +429,15 @@ pub fn build_temp_tower(start_c: i32, end_c: i32, step_c: i32) -> CalibrationBui
 
     let layer_change_gcode = format_layer_change_gcode(&z_bands);
     let mut model = Model::from_mesh("Temperature Tower", mesh);
-    if let Some(vol) = model.objects.first_mut().and_then(|o| o.volumes.first_mut()) {
-        vol.config.insert("calibration_type".into(), "temp_tower".into());
-        vol.config.insert("nozzle_temperature".into(), format!("{start}"));
+    if let Some(vol) = model
+        .objects
+        .first_mut()
+        .and_then(|o| o.volumes.first_mut())
+    {
+        vol.config
+            .insert("calibration_type".into(), "temp_tower".into());
+        vol.config
+            .insert("nozzle_temperature".into(), format!("{start}"));
     }
 
     CalibrationBuild {
@@ -469,13 +489,7 @@ pub fn build_retraction_towers(start_mm: f32, end_mm: f32, step_mm: f32) -> Cali
         let r0 = 4.0 - 2.0 * t0;
         let r1 = (4.0 - 2.0 * t1).max(1.5);
         for center in [left_center, right_center] {
-            append_tapered_prism(
-                &mut mesh,
-                Vec3::new(center.x, center.y, z0),
-                r0,
-                r1,
-                band_h,
-            );
+            append_tapered_prism(&mut mesh, Vec3::new(center.x, center.y, z0), r0, r1, band_h);
             // Narrow indicator flange at start of each band.
             append_tapered_prism(
                 &mut mesh,
@@ -497,8 +511,13 @@ pub fn build_retraction_towers(start_mm: f32, end_mm: f32, step_mm: f32) -> Cali
 
     let layer_change_gcode = format_layer_change_gcode(&z_bands);
     let mut model = Model::from_mesh("Retraction Twin Towers", mesh);
-    if let Some(vol) = model.objects.first_mut().and_then(|o| o.volumes.first_mut()) {
-        vol.config.insert("calibration_type".into(), "retraction".into());
+    if let Some(vol) = model
+        .objects
+        .first_mut()
+        .and_then(|o| o.volumes.first_mut())
+    {
+        vol.config
+            .insert("calibration_type".into(), "retraction".into());
         vol.config
             .insert("retraction_length".into(), format!("{start:.2}"));
     }
@@ -547,7 +566,10 @@ fn format_layer_change_gcode(bands: &[CalibrationZBand]) -> String {
     let mut out = String::new();
     for (i, band) in bands.iter().enumerate() {
         let cond = if i == 0 {
-            format!("{{if layer_z >= {:.2} && layer_z < {:.2}}}", band.z_start_mm, band.z_end_mm)
+            format!(
+                "{{if layer_z >= {:.2} && layer_z < {:.2}}}",
+                band.z_start_mm, band.z_end_mm
+            )
         } else if i + 1 == bands.len() {
             format!("{{elsif layer_z >= {:.2}}}", band.z_start_mm)
         } else {
@@ -643,8 +665,10 @@ fn append_tapered_prism(
     }
     let bot_c = start + (2 * SEGS) as u32;
     let top_c = bot_c + 1;
-    mesh.vertices.push(Vec3::new(base_center.x, base_center.y, z0));
-    mesh.vertices.push(Vec3::new(base_center.x, base_center.y, z1));
+    mesh.vertices
+        .push(Vec3::new(base_center.x, base_center.y, z0));
+    mesh.vertices
+        .push(Vec3::new(base_center.x, base_center.y, z1));
 
     for i in 0..SEGS {
         let next = (i + 1) % SEGS;

@@ -72,17 +72,18 @@ impl CatalogIndex {
     }
 }
 
-/// `SPOOLMAN_DB`, sibling `../SpoolmanDB`, then optional cache dirs.
+/// `SPOOLMAN_DB_DIR` / `SPOOLMAN_DB`, then sibling `../SpoolmanDB`.
 pub fn spoolman_db_dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SPOOLMAN_DB") {
-        let path = PathBuf::from(p);
-        if is_spoolman_root(&path) {
-            return Some(path);
+    for var in ["SPOOLMAN_DB_DIR", "SPOOLMAN_DB"] {
+        if let Ok(p) = std::env::var(var) {
+            let path = PathBuf::from(p);
+            if is_spoolman_root(&path) {
+                return Some(path);
+            }
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
-        PathBuf::from("/home/luluco/code/SpoolmanDB"),
         manifest.join("../../../SpoolmanDB"),
         manifest.join("../../SpoolmanDB"),
         PathBuf::from("..").join("SpoolmanDB"),

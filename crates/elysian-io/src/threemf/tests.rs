@@ -422,10 +422,12 @@ fn project_settings_load_from_zip() {
 #[test]
 fn write_model_roundtrips_project_settings() {
     let mut model = Model::from_mesh("cube", TriangleMesh::cube(20.0));
-    let mut settings = elysian_config::SliceSettings::default();
-    settings.layer_height_mm = 0.16;
-    settings.infill_pattern = elysian_config::InfillPattern::Grid;
-    settings.wall_generator = elysian_config::WallGenerator::Arachne;
+    let settings = elysian_config::SliceSettings {
+        layer_height_mm: 0.16,
+        infill_pattern: elysian_config::InfillPattern::Grid,
+        wall_generator: elysian_config::WallGenerator::Arachne,
+        ..Default::default()
+    };
     model.settings = Some(settings.clone());
     let bytes = write_model_3mf_bytes(&model).unwrap();
     {
@@ -674,8 +676,7 @@ fn paint_supports_load_and_roundtrip() {
     let loaded = load_3mf_bytes(&bytes).unwrap();
     assert!(loaded.objects[0].volumes[0]
         .triangle_support
-        .iter()
-        .any(|p| *p == TrianglePaint::Enforcer));
+        .contains(&TrianglePaint::Enforcer));
 }
 
 #[test]
@@ -703,14 +704,8 @@ fn paint_seam_fuzzy_color_roundtrip() {
     }
     let loaded = load_3mf_bytes(&bytes).unwrap();
     let vol = &loaded.objects[0].volumes[0];
-    assert!(vol
-        .triangle_seam
-        .iter()
-        .any(|p| *p == TrianglePaint::Enforcer));
-    assert!(vol
-        .triangle_fuzzy_skin
-        .iter()
-        .any(|p| *p == TrianglePaint::Blocker));
+    assert!(vol.triangle_seam.contains(&TrianglePaint::Enforcer));
+    assert!(vol.triangle_fuzzy_skin.contains(&TrianglePaint::Blocker));
     assert!(vol.triangle_color.iter().any(|s| s == "1"));
 }
 
@@ -875,19 +870,27 @@ fn load_progress_enumerates_zip_parse_flatten_settings() {
     .unwrap();
     assert_eq!(model.merged_mesh().unwrap().indices.len(), 12);
     assert!(
-        stages.iter().any(|s| matches!(s, super::LoadStage::OpenArchive)),
+        stages
+            .iter()
+            .any(|s| matches!(s, super::LoadStage::OpenArchive)),
         "stages: {stages:?}"
     );
     assert!(
-        stages.iter().any(|s| matches!(s, super::LoadStage::ParseRoot)),
+        stages
+            .iter()
+            .any(|s| matches!(s, super::LoadStage::ParseRoot)),
         "stages: {stages:?}"
     );
     assert!(
-        stages.iter().any(|s| matches!(s, super::LoadStage::Flatten)),
+        stages
+            .iter()
+            .any(|s| matches!(s, super::LoadStage::Flatten)),
         "stages: {stages:?}"
     );
     assert!(
-        stages.iter().any(|s| matches!(s, super::LoadStage::Settings)),
+        stages
+            .iter()
+            .any(|s| matches!(s, super::LoadStage::Settings)),
         "stages: {stages:?}"
     );
     let fractions: Vec<f32> = stages.iter().map(|s| s.fraction()).collect();
@@ -952,8 +955,12 @@ fn write_sliced_3mf_packs_multi_plate_metadata_and_md5() {
         gcode: "; plate 2\nG1 X20 Y20 E2\n".into(),
         ..Default::default()
     };
-    let bytes = super::write_sliced_3mf_bytes(Some(&model), Some(&settings), &[plate1.clone(), plate2.clone()])
-        .unwrap();
+    let bytes = super::write_sliced_3mf_bytes(
+        Some(&model),
+        Some(&settings),
+        &[plate1.clone(), plate2.clone()],
+    )
+    .unwrap();
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
 
     let mut read_entry = |name: &str| {
@@ -1014,9 +1021,11 @@ fn lossless_project_3mf_round_trips_transforms_meta_filaments_settings_and_thumb
     };
     model.objects[0].volumes[0].triangle_color =
         vec![crate::encode_bambu_paint_color(3); model.objects[0].volumes[0].mesh.indices.len()];
-    let mut settings = elysian_config::SliceSettings::default();
-    settings.layer_height_mm = 0.16;
-    settings.wall_loops = 4;
+    let settings = elysian_config::SliceSettings {
+        layer_height_mm: 0.16,
+        wall_loops: 4,
+        ..Default::default()
+    };
     model.settings = Some(settings);
 
     let meta = super::ProjectMeta3mf {
@@ -1159,5 +1168,8 @@ fn svg_loader_extrudes_rect_circle_and_concave_path() {
     let model = crate::load_model(&tmp).unwrap();
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(model.objects.len(), 1);
-    assert!((model.objects[0].mesh.aabb().unwrap().size().z - crate::DEFAULT_SVG_EXTRUDE_MM).abs() < 1e-4);
+    assert!(
+        (model.objects[0].mesh.aabb().unwrap().size().z - crate::DEFAULT_SVG_EXTRUDE_MM).abs()
+            < 1e-4
+    );
 }
