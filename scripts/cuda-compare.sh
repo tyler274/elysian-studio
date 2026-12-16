@@ -35,6 +35,17 @@ scripts/cuda-env.sh cargo oxide build --device-codegen-crate elysian_cuda_simt -
 bin="$root/target/cuda/release/examples/contour_bench"
 [ -x "$bin" ] || { echo "missing $bin" >&2; exit 1; }
 
+# On NixOS after a driver update without reboot, /run/opengl-driver holds
+# userspace newer than the loaded kernel module and Vulkan finds no adapter.
+# Point the Vulkan loader at the booted system's driver when it exists.
+if [ -z "${VK_DRIVER_FILES:-}" ] && [ -e /run/booted-system ] && command -v nix-store >/dev/null; then
+  booted=$(nix-store -qR /run/booted-system 2>/dev/null | grep -E -- '-graphics-drivers$' | head -n1 || true)
+  if [ -n "$booted" ] && [ -e "$booted/share/vulkan/icd.d/nvidia_icd.json" ]; then
+    export VK_DRIVER_FILES="$booted/share/vulkan/icd.d/nvidia_icd.json"
+    echo "vulkan driver: $VK_DRIVER_FILES" >&2
+  fi
+fi
+
 out=$(mktemp -t cuda-compare.XXXXXX)
 echo "uptime: $(uptime)" >&2
 echo "raw results: $out" >&2
