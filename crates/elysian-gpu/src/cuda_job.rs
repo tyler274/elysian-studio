@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use elysian_geom::{union_polygons, Point, TriangleMesh};
+use rayon::prelude::*;
 use elysian_slicer::{loops_from_segments, triangle_plane_segment, PlaneContours, SlicerError};
 
 /// Which CUDA Rust implementation of the contour kernel to run.
@@ -254,7 +255,7 @@ impl CudaContourJob {
         }
         let t = Instant::now();
         let layers = segs
-            .iter()
+            .par_iter()
             .map(|s| union_polygons(&loops_from_segments(s)))
             .collect();
         self.stats.host_stitch += t.elapsed();
