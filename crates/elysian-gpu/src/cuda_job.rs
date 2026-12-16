@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use elysian_geom::{union_polygons, Point, TriangleMesh};
-use rayon::prelude::*;
 use elysian_slicer::{loops_from_segments, triangle_plane_segment, PlaneContours, SlicerError};
+use rayon::prelude::*;
 
 /// Which CUDA Rust implementation of the contour kernel to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
