@@ -4,6 +4,8 @@
 
 mod camera;
 mod compute;
+#[cfg(feature = "cuda")]
+pub mod cuda;
 mod label;
 mod meshlet;
 mod rt;
