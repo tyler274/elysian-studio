@@ -1384,6 +1384,8 @@ dependencies = [
  "cuda-core",
  "cuda-device",
  "cuda-host",
+ "elysian-slicer",
+ "glam 0.29.3",
 ]
 
 [[package]]
@@ -1426,6 +1428,7 @@ dependencies = [
  "elysian-config",
  "elysian-cuda-simt",
  "elysian-geom",
+ "elysian-io",
  "elysian-model",
  "elysian-preview",
  "elysian-slicer",

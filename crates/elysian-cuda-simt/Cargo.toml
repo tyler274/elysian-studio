@@ -19,3 +19,7 @@ cuda = ["dep:cuda-core", "dep:cuda-device", "dep:cuda-host"]
 cuda-core = { workspace = true, optional = true }
 cuda-device = { workspace = true, optional = true }
 cuda-host = { workspace = true, optional = true }
+
+[dev-dependencies]
+elysian-slicer.workspace = true
+glam.workspace = true
