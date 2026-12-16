@@ -52,8 +52,12 @@ pub fn expand_change_filament_gcode(
     tc: &ToolchangeContext,
 ) -> String {
     let mut ctx = PlaceholderContext::new();
-    let prev_nozzle = settings.filament_extruder_index(tc.previous_filament.max(0) as usize) as i32;
-    let next_nozzle = settings.filament_extruder_index(tc.next_filament.max(0) as usize) as i32;
+    let prev_nozzle =
+        settings.effective_filament_extruder_index(tc.previous_filament.max(0) as usize) as i32;
+    let next_nozzle =
+        settings.effective_filament_extruder_index(tc.next_filament.max(0) as usize) as i32;
+    let prev_hotend = settings.filament_hotend_index(tc.previous_filament.max(0) as usize) as i32;
+    let next_hotend = settings.filament_hotend_index(tc.next_filament.max(0) as usize) as i32;
     ctx.set("previous_extruder", tc.previous_extruder);
     ctx.set("next_extruder", tc.next_extruder);
     ctx.set("current_extruder", tc.next_extruder);
@@ -62,8 +66,8 @@ pub fn expand_change_filament_gcode(
     ctx.set("next_filament", tc.next_filament);
     ctx.set("current_filament_id", tc.previous_filament);
     ctx.set("next_filament_id", tc.next_filament);
-    ctx.set("current_hotend", prev_nozzle);
-    ctx.set("next_hotend", next_nozzle);
+    ctx.set("current_hotend", prev_hotend);
+    ctx.set("next_hotend", next_hotend);
     ctx.set("current_nozzle_id", prev_nozzle);
     ctx.set("next_nozzle_id", next_nozzle);
     ctx.set("toolchange_count", tc.toolchange_count);
@@ -392,6 +396,8 @@ fn merge_objects_by_layer(objects: &[SliceResult], settings: &SliceSettings) -> 
                                 top: layer.top_surface.clone(),
                                 bottom: layer.bottom_surface.clone(),
                                 bridge: layer.bridge.clone(),
+                                top_region: layer.top_region.clone(),
+                                ironing: layer.ironing.clone(),
                             });
                         }
                     }
@@ -411,6 +417,8 @@ fn merge_objects_by_layer(objects: &[SliceResult], settings: &SliceSettings) -> 
                         top: layer.top_surface.clone(),
                         bottom: layer.bottom_surface.clone(),
                         bridge: layer.bridge.clone(),
+                        top_region: layer.top_region.clone(),
+                        ironing: layer.ironing.clone(),
                     });
                 }
             }
@@ -630,7 +638,14 @@ fn write_gcode_and_process_inner(
             w.retract()?;
         }
         if is_new_object {
-            if let Some(tpl) = options.between_objects_gcode.filter(|s| !s.is_empty()) {
+            let between_tpl = options
+                .between_objects_gcode
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let s = settings.printing_by_object_gcode.as_str();
+                    (!s.is_empty()).then_some(s)
+                });
+            if let Some(tpl) = between_tpl {
                 let mut b_ctx = PlaceholderContext::new();
                 b_ctx.set("layer_num", layer_i);
                 b_ctx.set("total_layer_count", sliced.layers.len());
@@ -1039,7 +1054,37 @@ fn write_gcode_and_process_inner(
                 }
             }
         }
-        if !layer.ironing.is_empty() {
+        if per_region_fills && layer.region_fills.iter().any(|rf| !rf.ironing.is_empty()) {
+            for (r, rf) in layer.region_fills.iter().enumerate() {
+                if rf.ironing.is_empty() {
+                    continue;
+                }
+                let cfg = &layer.region_settings[r];
+                if cfg.solid_infill_filament > 0 || w.state.current_tool.is_none() {
+                    w.emit_region_toolchange(cfg.solid_infill_filament)?;
+                }
+                w.set_print_role(PrintAccel::Default);
+                let iron_flow = Flow::for_ironing(cfg, layer.height_mm);
+                let factor = cfg.gcode_path_flow_factor(FlowRole::SolidInfill, first);
+                w.emit_feature("Ironing", iron_flow.width_mm)?;
+                w.emit_marked(
+                    cfg.ironing_fan_speed >= 0,
+                    ";_IRONING_FAN_START",
+                    ";_IRONING_FAN_END",
+                    |w| {
+                        w.emit_paths(Extrude {
+                            paths: &rf.ironing,
+                            closed: false,
+                            e_per_mm: iron_flow.e_per_mm() * factor,
+                            print_f: cfg.ironing_speed_mm_s * 60.0,
+                            mm3_per_mm: iron_flow.mm3_per_mm() * factor,
+                            width_mm: iron_flow.width_mm,
+                            arc_tolerance_mm: cfg.arc_fit_tolerance_mm(FlowRole::TopSolidInfill),
+                        })
+                    },
+                )?;
+            }
+        } else if !layer.ironing.is_empty() {
             if settings.solid_infill_filament > 0 || w.state.current_tool.is_none() {
                 w.emit_region_toolchange(settings.solid_infill_filament)?;
             }
@@ -1485,13 +1530,9 @@ impl Writer<'_> {
             writeln!(self.out, "M104 S{park}")?;
         }
         self.state.toolchange_count += 1;
-        let prev_ext = self
-            .settings
-            .filament_extruder_index((prev_fil - 1) as usize);
-        let next_ext = self
-            .settings
-            .filament_extruder_index((next_fil - 1) as usize);
-        let flush_volume_mm3 = if prev_ext == next_ext && prev_fil != next_fil {
+        let prev_hotend = self.settings.filament_hotend_index((prev_fil - 1) as usize);
+        let next_hotend = self.settings.filament_hotend_index((next_fil - 1) as usize);
+        let flush_volume_mm3 = if prev_hotend == next_hotend && prev_fil != next_fil {
             self.settings.flush_volume_mm3(prev_fil, next_fil)
         } else {
             0.0

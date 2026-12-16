@@ -1173,3 +1173,40 @@ fn svg_loader_extrudes_rect_circle_and_concave_path() {
             < 1e-4
     );
 }
+
+#[test]
+fn layer_heights_profile_txt_loads_and_roundtrips() {
+    let xml = cube_xml("millimeter", "");
+    let profile_txt =
+        "object_id=1|0.000000;0.200000;2.000000;0.240000;6.000000;0.180000;10.000000;0.120000\n";
+    let bytes = pack_files(&[
+        (MODEL_PATH, &xml),
+        ("Metadata/layer_heights_profile.txt", profile_txt),
+    ]);
+    let model = load_3mf_bytes(&bytes).unwrap();
+    let prof = model.objects[0]
+        .layer_height_profile()
+        .expect("Metadata/layer_heights_profile.txt must attach to object 0");
+    assert_eq!(prof.knots.len(), 4);
+    assert!((prof.knots[0].z_mm - 0.0).abs() < 1e-6);
+    assert!((prof.knots[0].height_mm - 0.20).abs() < 1e-6);
+    assert!((prof.knots[3].z_mm - 10.0).abs() < 1e-6);
+    assert!((prof.knots[3].height_mm - 0.12).abs() < 1e-6);
+
+    // Saving back to 3MF must emit canonical Metadata/layer_heights_profile.txt as well.
+    let saved = write_model_3mf_bytes(&model).unwrap();
+    {
+        let mut zip = ZipArchive::new(Cursor::new(saved.as_slice())).unwrap();
+        let mut file = zip.by_name("Metadata/layer_heights_profile.txt").unwrap();
+        let mut body = String::new();
+        file.read_to_string(&mut body).unwrap();
+        assert!(body.contains("object_id=1|"), "{body}");
+        assert!(body.contains("10.000000;0.120000"), "{body}");
+    }
+    let reloaded = load_3mf_bytes(&saved).unwrap();
+    let reloaded_prof = reloaded.objects[0]
+        .layer_height_profile()
+        .expect("reloaded layer_height_profile");
+    assert_eq!(reloaded_prof.knots.len(), 4);
+    assert!((reloaded_prof.knots[3].height_mm - 0.12).abs() < 1e-6);
+}

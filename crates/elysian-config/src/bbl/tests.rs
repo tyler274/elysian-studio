@@ -1833,3 +1833,31 @@ fn tool_command_initial_extruder_and_change_filament_gcode_parity() {
         flow_full.e_per_mm()
     );
 }
+
+#[test]
+fn printing_by_object_and_machine_toolchange_times_round_trip() {
+    let raw = r#"{
+        "printing_by_object_gcode": "; BETWEEN_OBJECTS_MARKER\nM400\n",
+        "machine_load_filament_time": "15",
+        "machine_unload_filament_time": "15",
+        "machine_switch_extruder_time": "5",
+        "machine_hotend_change_time": "3"
+    }"#;
+    let s = settings_from_json(raw).unwrap();
+    assert_eq!(
+        s.printing_by_object_gcode,
+        "; BETWEEN_OBJECTS_MARKER\nM400\n"
+    );
+    assert!((s.machine_load_filament_time_s - 15.0).abs() < 1e-9);
+    assert!((s.machine_unload_filament_time_s - 15.0).abs() < 1e-9);
+    assert!((s.machine_switch_extruder_time_s - 5.0).abs() < 1e-9);
+    assert!((s.machine_hotend_change_time_s - 3.0).abs() < 1e-9);
+
+    let json = project_settings_json(&s).unwrap();
+    let round = settings_from_json(&json).unwrap();
+    assert_eq!(round.printing_by_object_gcode, s.printing_by_object_gcode);
+    assert!((round.machine_load_filament_time_s - 15.0).abs() < 1e-9);
+    assert!((round.machine_unload_filament_time_s - 15.0).abs() < 1e-9);
+    assert!((round.machine_switch_extruder_time_s - 5.0).abs() < 1e-9);
+    assert!((round.machine_hotend_change_time_s - 3.0).abs() < 1e-9);
+}

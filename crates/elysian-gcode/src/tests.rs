@@ -726,6 +726,8 @@ fn cube_gcode_emits_prime_tower_with_two_filaments() {
     let settings = SliceSettings {
         enable_prime_tower: true,
         filament_count: 2,
+        wall_filament: 1,
+        sparse_infill_filament: 2,
         ..SliceSettings::default()
     };
     let sliced = slice_mesh(&mesh, &settings).unwrap();
@@ -3400,5 +3402,87 @@ fn tool_ordering_lookahead_and_flush_accounting_match_bambu_studio() {
         (tp_flush.summary.filament_mm - 32.0).abs() < 1e-6,
         "process_gcode_moves should match process_gcode: {}",
         tp_flush.summary.filament_mm
+    );
+}
+
+#[test]
+fn processor_counts_toolchange_load_unload_sync_and_vflush_vg1() {
+    let settings = SliceSettings {
+        filament_count: 3,
+        filament_map: vec![1, 2, 1], // fil 0 & 2 share ext 0; fil 1 is on ext 1
+        machine_load_filament_time_s: 15.0,
+        machine_unload_filament_time_s: 15.0,
+        machine_switch_extruder_time_s: 5.0,
+        ..SliceSettings::default()
+    };
+    let sample = "\
+M83
+; CHANGE_LAYER
+; Z_HEIGHT: 0.2
+; FILAMENT_ID: 1
+T0
+G1 X0 Y0 Z0.2 F6000
+G1 X10 Y0 E2.0 F1800
+; FILAMENT_ID: 3
+T2
+; VFLUSH_START
+;VG1 E40.0 F360
+SYNC T5
+; VFLUSH_END
+G1 X20 Y0 E2.0 F1800
+; FILAMENT_ID: 2
+T1
+G1 X30 Y0 E2.0 F1800
+; FILAMENT_ID: 3
+T2
+G1 X40 Y0 E2.0 F1800
+";
+    let simple = crate::process_gcode(sample, &settings);
+    let detailed = crate::process_gcode_moves(sample, &settings);
+    assert!(
+        (simple.time_s - detailed.summary.time_s).abs() < 1e-6,
+        "process_gcode ({}) and process_gcode_moves ({}) must agree on time",
+        simple.time_s,
+        detailed.summary.time_s
+    );
+    assert!(
+        (simple.filament_mm - 48.0).abs() < 1e-6,
+        "expected 8mm XY + 40mm ;VG1 VFLUSH = 48mm, got {}",
+        simple.filament_mm
+    );
+    assert!(
+        (detailed.summary.filament_mm - 48.0).abs() < 1e-6,
+        "detailed filament_mm should match 48mm, got {}",
+        detailed.summary.filament_mm
+    );
+    // Expected overhead:
+    // - T0 -> T2 (same ext 0): unload 15 + load 15 = 30s, plus ;VG1 E40 @ 6 mm/s (~6.7s) + SYNC T5 = 5s -> ~41.7s
+    // - T2 -> T1 (ext 0 -> ext 1 first load): switch 5 + load 15 = 20s
+    // - T1 -> T2 (ext 1 -> ext 0 where T2 is still loaded!): switch 5s only
+    // Total overhead ~66.7s + ~1.5s XY motion -> ~68s.
+    assert!(
+        simple.time_s > 65.0 && simple.time_s < 75.0,
+        "expected ~68s with H2C load/unload/switch + SYNC + VFLUSH, got {:.2}s",
+        simple.time_s
+    );
+}
+
+#[test]
+fn write_gcode_for_objects_uses_printing_by_object_gcode_automatically() {
+    let settings = SliceSettings {
+        print_sequence: "by object".into(),
+        printing_by_object_gcode: "; BETWEEN_OBJECTS_MARKER\nM400\n".into(),
+        ..SliceSettings::default()
+    };
+    let obj = slice_mesh(&TriangleMesh::cube(8.0), &settings).unwrap();
+    let gcode = write_gcode_for_objects(&settings, &[obj.clone(), obj.clone(), obj]).unwrap();
+    let exec = gcode
+        .split("; EXECUTABLE_BLOCK_START")
+        .nth(1)
+        .unwrap_or(&gcode);
+    let markers = exec.matches("; BETWEEN_OBJECTS_MARKER").count();
+    assert_eq!(
+        markers, 2,
+        "3 sequential objects must emit printing_by_object_gcode twice automatically, got {markers}"
     );
 }

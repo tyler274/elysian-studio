@@ -1272,6 +1272,41 @@ pub fn project_settings_json(settings: &SliceSettings) -> Result<String, ConfigE
             settings.change_filament_gcode.clone(),
         );
     }
+    if !settings.printing_by_object_gcode.is_empty() {
+        insert(
+            &mut map,
+            "printing_by_object_gcode",
+            settings.printing_by_object_gcode.clone(),
+        );
+    }
+    if settings.machine_load_filament_time_s > 0.0 {
+        insert(
+            &mut map,
+            "machine_load_filament_time",
+            num_str(settings.machine_load_filament_time_s),
+        );
+    }
+    if settings.machine_unload_filament_time_s > 0.0 {
+        insert(
+            &mut map,
+            "machine_unload_filament_time",
+            num_str(settings.machine_unload_filament_time_s),
+        );
+    }
+    if settings.machine_switch_extruder_time_s > 0.0 {
+        insert(
+            &mut map,
+            "machine_switch_extruder_time",
+            num_str(settings.machine_switch_extruder_time_s),
+        );
+    }
+    if settings.machine_hotend_change_time_s > 0.0 {
+        insert(
+            &mut map,
+            "machine_hotend_change_time",
+            num_str(settings.machine_hotend_change_time_s),
+        );
+    }
     if !settings.filament_start_gcode.is_empty() {
         insert(
             &mut map,
@@ -1397,6 +1432,18 @@ pub fn project_settings_json(settings: &SliceSettings) -> Result<String, ConfigE
             .collect::<Vec<_>>()
             .join(","),
     );
+    if !settings.printer_extruder_id.is_empty() {
+        map.insert(
+            "printer_extruder_id".into(),
+            Value::Array(
+                settings
+                    .printer_extruder_id
+                    .iter()
+                    .map(|id| Value::String(id.to_string()))
+                    .collect(),
+            ),
+        );
+    }
     insert(
         &mut map,
         "physical_extruder_map",
@@ -1715,7 +1762,17 @@ pub fn config_block_gcode(settings: &SliceSettings) -> Result<String, ConfigErro
     };
     let mut out = String::from("; CONFIG_BLOCK_START\n");
     for (k, v) in &map {
-        if matches!(k.as_str(), "version" | "name" | "from") {
+        if matches!(
+            k.as_str(),
+            "version"
+                | "name"
+                | "from"
+                | "machine_load_filament_time"
+                | "machine_unload_filament_time"
+                | "machine_switch_extruder_time"
+                | "machine_hotend_change_time"
+                | "printer_extruder_id"
+        ) {
             continue;
         }
         let Some(text) = config_comment_value(v) else {
