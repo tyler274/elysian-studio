@@ -137,8 +137,10 @@ pub struct SessionSnapshot {
 
 impl SessionSnapshot {
     fn new(serial: String, lan_ip: Option<String>) -> Self {
-        let mut machine = MachineState::default();
-        machine.serial = serial.clone();
+        let machine = MachineState {
+            serial: serial.clone(),
+            ..MachineState::default()
+        };
         Self {
             serial,
             machine,
@@ -155,6 +157,7 @@ impl SessionSnapshot {
 
 /// Discrete event stream broadcast to UI / CLI subscribers.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum SessionEvent {
     SnapshotUpdated(SessionSnapshot),
     ReportReceived {
@@ -283,7 +286,9 @@ impl MqttSession {
         let wait = async {
             loop {
                 if rx.changed().await.is_err() {
-                    return Err(MqttSessionError::Message("session closed before ConnAck".into()));
+                    return Err(MqttSessionError::Message(
+                        "session closed before ConnAck".into(),
+                    ));
                 }
                 let snap = rx.borrow();
                 if snap.lan_connected || snap.cloud_connected {
@@ -291,9 +296,9 @@ impl MqttSession {
                 }
             }
         };
-        tokio::time::timeout(timeout, wait)
-            .await
-            .map_err(|_| MqttSessionError::Message(format!("MQTT ConnAck timed out after {timeout:?}")))?
+        tokio::time::timeout(timeout, wait).await.map_err(|_| {
+            MqttSessionError::Message(format!("MQTT ConnAck timed out after {timeout:?}"))
+        })?
     }
 
     pub async fn request_pushall(&self) -> Result<(), MqttSessionError> {
@@ -741,9 +746,10 @@ fn backfill_ams_sns(ams: &mut AmsState, modules: &[ModuleVersionInfo]) {
         let n3f = format!("n3f/{}", unit.id);
         let ams_key = format!("ams/{}", unit.id);
         let n3s = format!("n3s/{}", unit.id);
-        if let Some(m) = modules.iter().find(|m| {
-            !m.sn.is_empty() && (m.name == n3f || m.name == ams_key || m.name == n3s)
-        }) {
+        if let Some(m) = modules
+            .iter()
+            .find(|m| !m.sn.is_empty() && (m.name == n3f || m.name == ams_key || m.name == n3s))
+        {
             unit.ams_sn = m.sn.clone();
         }
     }
@@ -879,7 +885,10 @@ mod tests {
         assert!(!fsm.should_suppress_cloud_report_subscribe());
 
         // First LAN report switches to LanPreferred and defer-closes cloud reports.
-        assert_eq!(fsm.on_lan_report(t0), FailbackAction::UnsubscribeCloudReports);
+        assert_eq!(
+            fsm.on_lan_report(t0),
+            FailbackAction::UnsubscribeCloudReports
+        );
         assert_eq!(fsm.mode(), TransportMode::LanPreferred);
         assert!(fsm.should_suppress_cloud_report_subscribe());
 
@@ -907,8 +916,14 @@ mod tests {
     fn lan_priority_fsm_immediate_failback_on_disconnect() {
         let t0 = Instant::now();
         let mut fsm = LanPriorityFsm::new(Duration::from_secs(6));
-        assert_eq!(fsm.on_lan_report(t0), FailbackAction::UnsubscribeCloudReports);
-        assert_eq!(fsm.on_lan_disconnect(), FailbackAction::SubscribeCloudReports);
+        assert_eq!(
+            fsm.on_lan_report(t0),
+            FailbackAction::UnsubscribeCloudReports
+        );
+        assert_eq!(
+            fsm.on_lan_disconnect(),
+            FailbackAction::SubscribeCloudReports
+        );
         assert_eq!(fsm.mode(), TransportMode::CloudSubscribed);
         // Second disconnect while already on cloud is a no-op.
         assert_eq!(fsm.on_lan_disconnect(), FailbackAction::None);
@@ -948,8 +963,9 @@ mod tests {
         );
 
         // 2. Cloud auto-refresh bind list
-        let devices = crate::cloud_api::CloudApi::run_with_refresh(&cfg_dir, |api| api.list_devices())
-            .expect("cloud list_devices with auto-refresh");
+        let devices =
+            crate::cloud_api::CloudApi::run_with_refresh(&cfg_dir, |api| api.list_devices())
+                .expect("cloud list_devices with auto-refresh");
         eprintln!("[live-cloud] bound devices={}", devices.len());
         let target = devices
             .iter()
@@ -1025,7 +1041,7 @@ mod tests {
                     res.long_error_code, labels, res.message
                 );
                 assert!(
-                    !labels.iter().any(|l| *l == "Action"),
+                    !labels.contains(&"Action"),
                     "unexpected fallback 'Action' label for live H2C HMS"
                 );
             }
@@ -1042,12 +1058,9 @@ mod tests {
         });
 
         // 4. :6000 storage path inference & filtering + mem:/26 probe
-        let mut t6 = crate::tunnel6000::TlsTunnel6000Client::connect(
-            &host,
-            &access_code,
-            Some(&serial),
-        )
-        .expect("connect :6000");
+        let mut t6 =
+            crate::tunnel6000::TlsTunnel6000Client::connect(&host, &access_code, Some(&serial))
+                .expect("connect :6000");
         let ab = t6.media_ability().expect("media_ability");
         eprintln!(
             "[live-6000] api={} storage={:?} upload_storage={:?}",

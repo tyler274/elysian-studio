@@ -410,8 +410,9 @@ impl ServerCertVerifier for LanPinnedVerifier {
 
         // 1. Always verify CN == expected_serial when a serial is known.
         if !self.expected_serial.is_empty() {
-            let cn = cert_common_name(end_entity.as_ref())
-                .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+            let cn = cert_common_name(end_entity.as_ref()).map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+            })?;
             if !cn.eq_ignore_ascii_case(&self.expected_serial) {
                 return Err(rustls::Error::InvalidCertificate(
                     rustls::CertificateError::NotValidForName,

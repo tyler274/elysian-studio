@@ -109,7 +109,7 @@ fn aes_encrypt_block(block: &[u8; 16], rk: &[[u8; 16]; 15]) -> [u8; 16] {
     for i in 0..16 {
         s[i] = block[i] ^ rk[0][i];
     }
-    for rnd in 1..15 {
+    for (rnd, rk_round) in rk.iter().enumerate().skip(1) {
         for x in &mut s {
             *x = SBOX[*x as usize];
         }
@@ -133,7 +133,7 @@ fn aes_encrypt_block(block: &[u8; 16], rk: &[[u8; 16]; 15]) -> [u8; 16] {
             }
         }
         for i in 0..16 {
-            s[i] ^= rk[rnd][i];
+            s[i] ^= rk_round[i];
         }
     }
     s
@@ -388,9 +388,10 @@ pub fn try_bootstrap_secret_files(dirs: &[std::path::PathBuf]) -> Option<(Vec<u8
 fn creds_from_appcert_json(body: &[u8]) -> Result<SlicerCredentials, CredentialError> {
     let v: serde_json::Value = serde_json::from_slice(body)
         .map_err(|err| CredentialError::Message(format!("app cert JSON: {err}")))?;
-    let code_ok = v.get("code").map_or(true, |c| {
-        c.as_i64() == Some(0) || c.as_u64() == Some(0) || c.as_str() == Some("0")
-    }) || v.get("message").and_then(|m| m.as_str()) == Some("success");
+    let code_ok = v
+        .get("code")
+        .is_none_or(|c| c.as_i64() == Some(0) || c.as_u64() == Some(0) || c.as_str() == Some("0"))
+        || v.get("message").and_then(|m| m.as_str()) == Some("success");
     if !code_ok {
         return Err(CredentialError::Message("app cert API error".into()));
     }
@@ -527,8 +528,8 @@ mod tests {
         let mut pt = vec![0u8; 704];
         pt[0..4].copy_from_slice(b"\x59\x45\x4b\x53");
         pt[4] = 1;
-        for i in 32..704 {
-            pt[i] = ((i * 7 + 3) & 0xff) as u8;
+        for (i, byte) in pt.iter_mut().enumerate().skip(32) {
+            *byte = ((i * 7 + 3) & 0xff) as u8;
         }
         let ct = ctr_xor(&APPCERT_KEY, &nonce, &pt);
         assert_ne!(ct, pt);

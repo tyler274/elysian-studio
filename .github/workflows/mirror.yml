@@ -1,0 +1,43 @@
+name: Mirror
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Push main, tags, and LFS to mirrors
+    if: github.repository == 'tyler274/elysian-studio'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          fetch-depth: 0
+          lfs: true
+          persist-credentials: false
+          submodules: false
+
+      - name: Push to mirrors
+        env:
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+        run: |
+          if [ -z "$MIRROR_SSH_KEY" ]; then
+            echo "::notice::MIRROR_SSH_KEY is not set; skipping mirror push."
+            exit 0
+          fi
+          key="$RUNNER_TEMP/mirror_ssh_key"
+          (umask 077 && printf '%s\n' "$MIRROR_SSH_KEY" > "$key")
+          export MIRROR_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$GITHUB_WORKSPACE/scripts/mirror_known_hosts -o StrictHostKeyChecking=yes"
+          git lfs install --local
+          scripts/mirror-push.sh
