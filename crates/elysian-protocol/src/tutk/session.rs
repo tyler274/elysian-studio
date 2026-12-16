@@ -20,7 +20,9 @@ use crate::camera::{
 use crate::cloud_api::CameraCreds;
 
 use super::fec;
-use super::iotc::{iotc_open_path_with_mode, IotcConn, IotcPath, RecvAppData, TutkPathMode, UID_LEN};
+use super::iotc::{
+    iotc_open_path_with_mode, IotcConn, IotcPath, RecvAppData, TutkPathMode, UID_LEN,
+};
 
 pub const AV_ACCOUNT: &str = "admin";
 pub const AV_VERSION: u16 = 0x000b;
@@ -69,7 +71,10 @@ pub struct TutkSessionParams {
 }
 
 impl TutkSessionParams {
-    pub fn from_creds(creds: &CameraCreds, lan_hint: Option<Ipv4Addr>) -> Result<Self, CameraError> {
+    pub fn from_creds(
+        creds: &CameraCreds,
+        lan_hint: Option<Ipv4Addr>,
+    ) -> Result<Self, CameraError> {
         let uid = creds.uid.trim().to_ascii_uppercase();
         if uid.len() != UID_LEN {
             return Err(CameraError::Message(format!(
@@ -464,24 +469,13 @@ struct FecGroup {
     closed: bool,
 }
 
+#[derive(Default)]
 pub struct FecReceiver {
     pub recovered: usize,
     pub lost: usize,
     groups: BTreeMap<u16, FecGroup>,
     newest: u16,
     have_newest: bool,
-}
-
-impl Default for FecReceiver {
-    fn default() -> Self {
-        Self {
-            recovered: 0,
-            lost: 0,
-            groups: BTreeMap::new(),
-            newest: 0,
-            have_newest: false,
-        }
-    }
 }
 
 impl FecReceiver {
@@ -591,7 +585,7 @@ impl FecReceiver {
                 g.closed = true;
                 self.lost += (g.k as usize) - g.data_have;
             }
-            if age > Self::KEEP_GROUPS || age < -Self::KEEP_GROUPS {
+            if !(-Self::KEEP_GROUPS..=Self::KEEP_GROUPS).contains(&age) {
                 to_remove.push(gid);
             }
         }
@@ -636,13 +630,16 @@ impl FrameQueue {
         if self.have_next && (h.frame_no.wrapping_sub(self.next) as i32) < 0 {
             return;
         }
-        let f = self.pending.entry(h.frame_no).or_insert_with(|| PendingFrame {
-            count: h.count,
-            info_len: 0,
-            kind: h.kind,
-            first: Instant::now(),
-            slices: BTreeMap::new(),
-        });
+        let f = self
+            .pending
+            .entry(h.frame_no)
+            .or_insert_with(|| PendingFrame {
+                count: h.count,
+                info_len: 0,
+                kind: h.kind,
+                first: Instant::now(),
+                slices: BTreeMap::new(),
+            });
         if h.count != f.count {
             return;
         }
@@ -1064,7 +1061,10 @@ impl TutkSession {
         put_av_header(&mut pkt, TYPE_PROBE, 0x08, &mut self.out_seq);
         put_le16(&mut pkt[8..10], self.link.now_ms16());
         put_le16(&mut pkt[10..12], self.link.rtt_ms);
-        put_le32(&mut pkt[12..16], if self.link.probe_first { 0x30 } else { 1 });
+        put_le32(
+            &mut pkt[12..16],
+            if self.link.probe_first { 0x30 } else { 1 },
+        );
         self.link.probe_first = false;
         self.conn.send_app_data(&pkt)
     }
@@ -1217,13 +1217,10 @@ impl TutkSession {
                     self.send_probe_ack(get_le16(&pkt[8..10]));
                 }
             }
-            TYPE_PROBE_ACK => {
-                if pkt.len() >= 10 {
-                    let rtt = self.link.now_ms16().wrapping_sub(get_le16(&pkt[8..10]));
-                    if rtt < 5000 {
-                        self.link.rtt_ms =
-                            ((self.link.rtt_ms as u32 * 7 + rtt as u32) / 8) as u16;
-                    }
+            TYPE_PROBE_ACK if pkt.len() >= 10 => {
+                let rtt = self.link.now_ms16().wrapping_sub(get_le16(&pkt[8..10]));
+                if rtt < 5000 {
+                    self.link.rtt_ms = ((self.link.rtt_ms as u32 * 7 + rtt as u32) / 8) as u16;
                 }
             }
             _ => {}
@@ -1345,10 +1342,12 @@ impl TutkSession {
             slice_len = pkt.len() - data_off;
         }
 
-        if !self
-            .legacy
-            .add(frame_no, slice_idx, slice_cnt, &pkt[data_off..data_off + slice_len])
-        {
+        if !self.legacy.add(
+            frame_no,
+            slice_idx,
+            slice_cnt,
+            &pkt[data_off..data_off + slice_len],
+        ) {
             return;
         }
         let frame = self.legacy.take();
@@ -1362,8 +1361,8 @@ impl TutkSession {
             (&frame[..], false)
         };
         if !key {
-            key = is_jpeg(payload)
-                || (starts_with_start_code(payload) && h264_is_keyframe(payload));
+            key =
+                is_jpeg(payload) || (starts_with_start_code(payload) && h264_is_keyframe(payload));
         }
         self.frames_delivered += 1;
         self.pending_frames.push_back(TutkFrame {
@@ -1526,9 +1525,7 @@ pub fn stream_tutk_frames_with_opts(
         .name("tutk-rx".into())
         .spawn(move || -> Result<(), CameraError> {
             let mut consecutive_timeouts = 0usize;
-            while !rx_stop_thread.load(Ordering::Relaxed)
-                && !rx_cancelled.load(Ordering::Relaxed)
-            {
+            while !rx_stop_thread.load(Ordering::Relaxed) && !rx_cancelled.load(Ordering::Relaxed) {
                 match session.next_frame(Duration::from_millis(500), &rx_stop_thread)? {
                     Some(raw) => {
                         consecutive_timeouts = 0;
@@ -1693,8 +1690,7 @@ mod tests {
 
         // Multi-slice payload (2500 bytes -> 3 slices: 1024 + 1024 + 456 including 4B io_type)
         let big = vec![0x5a; 2500];
-        let pkts2 =
-            build_ioctrl_packets(true, IO_TYPE_CTRL, &big, &mut out_seq, &mut slice_seq, 8);
+        let pkts2 = build_ioctrl_packets(true, IO_TYPE_CTRL, &big, &mut out_seq, &mut slice_seq, 8);
         assert_eq!(pkts2.len(), 3);
         assert_eq!(get_le16(&pkts2[0][16 + 4..16 + 6]), 3);
         assert_eq!(get_le16(&pkts2[0][16 + 6..16 + 8]), 0);
@@ -1807,18 +1803,15 @@ mod tests {
         );
 
         let mut polls = 0;
-        let ready = wait_for_tutk_ready(
-            Duration::from_millis(200),
-            Duration::from_millis(5),
-            || {
+        let ready =
+            wait_for_tutk_ready(Duration::from_millis(200), Duration::from_millis(5), || {
                 polls += 1;
                 if polls >= 2 {
                     TutkReadiness::Ready
                 } else {
                     TutkReadiness::Pending
                 }
-            },
-        );
+            });
         assert_eq!(ready, TutkReadiness::Ready);
         assert_eq!(polls, 2);
     }

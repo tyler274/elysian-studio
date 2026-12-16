@@ -119,7 +119,10 @@ impl HmsActionButton {
             41 => ("Proceed", HmsActionKind::Resume),
             43 => ("Lubricate Lead Screws", HmsActionKind::OpenAssistant),
             45 => ("Lubricate Linear Rails", HmsActionKind::OpenAssistant),
-            46 => ("Clean & Lubricate Hotend Latch", HmsActionKind::OpenAssistant),
+            46 => (
+                "Clean & Lubricate Hotend Latch",
+                HmsActionKind::OpenAssistant,
+            ),
             47 => ("Set Up Hotend Rack", HmsActionKind::OpenRack),
             48 => ("Replace Hotend Latch", HmsActionKind::OpenAssistant),
             49 => ("OK", HmsActionKind::OpenRack),
@@ -158,9 +161,11 @@ impl HmsActionButton {
             HmsActionKind::Ignore => Some(mqtt::hms_ignore(sequence_id, err_code, job_id)),
             HmsActionKind::IdleIgnore => Some(mqtt::hms_idle_ignore(sequence_id, err_code, 0)),
             HmsActionKind::Stop => Some(mqtt::hms_stop(sequence_id, err_code, job_id)),
-            HmsActionKind::CleanError => {
-                Some(mqtt::clean_print_error(sequence_id, subtask_id, print_error))
-            }
+            HmsActionKind::CleanError => Some(mqtt::clean_print_error(
+                sequence_id,
+                subtask_id,
+                print_error,
+            )),
             HmsActionKind::UiOpClose => {
                 let err_hex = if print_error != 0 {
                     format!("{print_error:08X}")
@@ -223,7 +228,11 @@ impl HmsCatalog {
     /// Load model-specific `hms_<lang>_<prefix>.json` and `hms_action_<prefix>.json`
     /// from `<config_dir>/hms/` and `~/.config/BambuStudio/hms/`, falling back to the
     /// generic `hms_<lang>.json` catalog if no per-model file is found.
-    pub fn load_for_device(config_dir: impl AsRef<Path>, serial_or_prefix: &str, lang: &str) -> Self {
+    pub fn load_for_device(
+        config_dir: impl AsRef<Path>,
+        serial_or_prefix: &str,
+        lang: &str,
+    ) -> Self {
         let lang = if lang.is_empty() { "en" } else { lang };
         let prefix = model_prefix_from_serial(serial_or_prefix)
             .unwrap_or("")
@@ -597,6 +606,38 @@ pub fn refresh_catalog(config_dir: impl AsRef<Path>, lang: &str) -> Result<Value
     Ok(catalog)
 }
 
+/// MQTT verification-failure HMS code filtered out of report frames by OBN (`hms_filter_test.cpp`).
+pub const HMS_CODE_MQTT_VERIFY_FAILED: i64 = 65543;
+
+/// Remove objects matching `code == 65543` from the top-level `"hms":[...]` array
+/// without disturbing unrelated fields, non-object entries, nested arrays, strings
+/// containing `]`, or malformed/unterminated JSON (OBN `hms_filter_test.cpp`, all 9 cases).
+pub fn strip_mqtt_verify_hms_json(json: &str) -> String {
+    try_filter_hms_code(json, HMS_CODE_MQTT_VERIFY_FAILED)
+}
+
+/// Remove objects whose integer `"code"` field equals `target_code` from the `"hms":[...]`
+/// array in a report frame. Returns the original input unchanged if malformed or unmatched.
+pub fn try_filter_hms_code(json: &str, target_code: i64) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(json) else {
+        return json.to_string();
+    };
+    let Some(arr) = root.get_mut("hms").and_then(Value::as_array_mut) else {
+        return json.to_string();
+    };
+    let before = arr.len();
+    arr.retain(|item| {
+        item.as_object()
+            .and_then(|obj| obj.get("code"))
+            .and_then(Value::as_i64)
+            != Some(target_code)
+    });
+    if arr.len() == before {
+        return json.to_string();
+    }
+    serde_json::to_string(&root).unwrap_or_else(|_| json.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,7 +830,8 @@ mod tests {
         if !model_catalog_path(&studio_hms, "en", "31B").exists() {
             return;
         }
-        let empty_cfg = std::env::temp_dir().join(format!("bambu-hms-empty-{}", std::process::id()));
+        let empty_cfg =
+            std::env::temp_dir().join(format!("bambu-hms-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty_cfg);
         let cat = HmsCatalog::load_for_device(&empty_cfg, "31B00A000000001", "en");
         assert!(cat.info.is_some());

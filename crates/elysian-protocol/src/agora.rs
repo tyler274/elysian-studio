@@ -488,15 +488,20 @@ pub fn stream_agora_frames_with_opts(
     );
     let session = RtcSession::prepare(&join)?;
     if crate::agora_ap::is_agora_token(&join.token) {
-        return crate::agora_ap::stream_vos_frames_cancellable(&join, &session, cancelled, |frame| {
-            on_frame(
-                frame,
-                CameraFrameStats {
-                    transport: Some(CameraTransport::Agora),
-                    ..CameraFrameStats::default()
-                },
-            )
-        });
+        return crate::agora_ap::stream_vos_frames_cancellable(
+            &join,
+            &session,
+            cancelled,
+            |frame| {
+                on_frame(
+                    frame,
+                    CameraFrameStats {
+                        transport: Some(CameraTransport::Agora),
+                        ..CameraFrameStats::default()
+                    },
+                )
+            },
+        );
     }
     let encrypt = u8::from(session.encryption.is_some());
     let _ = percent_encode_query(&join.channel);

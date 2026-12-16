@@ -1223,12 +1223,14 @@ mod tests {
 
     #[test]
     fn capability_helpers_decode_fun_and_fun2_bits() {
-        let mut st = MachineState::default();
-        st.fun = (1u64 << 29) | (1u64 << 31) | (1u64 << 32) | (1u64 << 38) | (1u64 << 60);
-        st.fun2 = 0x20_11FF; // H2C: bit 17 clear, bit 0/5 set
-        st.fun2_hex = "2011FF".into();
-        st.is_np = true;
-        st.aux = (1u64 << 12) | (1u64 << 29);
+        let mut st = MachineState {
+            fun: (1u64 << 29) | (1u64 << 31) | (1u64 << 32) | (1u64 << 38) | (1u64 << 60),
+            fun2: 0x20_11FF, // H2C: bit 17 clear, bit 0/5 set
+            fun2_hex: "2011FF".into(),
+            is_np: true,
+            aux: (1u64 << 12) | (1u64 << 29),
+            ..MachineState::default()
+        };
 
         assert!(st.is_secured());
         assert!(st.supports_brtc());
@@ -1267,10 +1269,12 @@ mod tests {
 
     #[test]
     fn rea_capability_bits_and_plate_helpers() {
-        let mut st = MachineState::default();
-        st.cfg = 1u64 << 42;
-        st.fun = (1u64 << 28) | (1u64 << 48) | (1u64 << 49);
-        st.fun2 = (1u64 << 19) | (2u64 << 21) | (1u64 << 23);
+        let mut st = MachineState {
+            cfg: 1u64 << 42,
+            fun: (1u64 << 28) | (1u64 << 48) | (1u64 << 49),
+            fun2: (1u64 << 19) | (2u64 << 21) | (1u64 << 23),
+            ..MachineState::default()
+        };
 
         assert!(st.supports_liveview_preview());
         assert!(st.supports_internal_timelapse());
