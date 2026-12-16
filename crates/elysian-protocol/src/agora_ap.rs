@@ -430,6 +430,18 @@ pub fn decrypt_gcm2_packet(enc: &EncryptionConfig, packet: &[u8]) -> Result<Vec<
         .map_err(|_| CameraError::Message("agora gcm2: authentication failed".into()))
 }
 
+/// Media bytes to decode from one VOS datagram. With encryption configured, packets that fail
+/// AES-256-GCM2 authentication are dropped (`None`) rather than decoded as plaintext.
+pub fn authenticated_media<'a>(
+    enc: Option<&EncryptionConfig>,
+    packet: &'a [u8],
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    match enc {
+        Some(enc) => decrypt_gcm2_packet(enc, packet).ok().map(Into::into),
+        None => Some(packet.into()),
+    }
+}
+
 /// Frame an RDT JSON handshake (`agora_rdt_hello` / `agora_rdt_ctrl_hello`) for VOS delivery.
 pub fn encode_rdt_frame(mtype: u32, json_body: &str) -> Vec<u8> {
     let payload = json_body.as_bytes();
@@ -480,18 +492,10 @@ fn subscribe_edge(
             Err(err) => return Err(err.into()),
         };
         saw = true;
-        let decrypted;
-        let media_slice = if let Some(enc) = session.encryption.as_ref() {
-            if let Ok(plain) = decrypt_gcm2_packet(enc, &buf[..n]) {
-                decrypted = plain;
-                decrypted.as_slice()
-            } else {
-                &buf[..n]
-            }
-        } else {
-            &buf[..n]
+        let Some(media) = authenticated_media(session.encryption.as_ref(), &buf[..n]) else {
+            continue;
         };
-        for nal in annexb_or_rtp(depay, media_slice) {
+        for nal in annexb_or_rtp(depay, &media) {
             if let Ok(Some(frame)) = on_encoded_video_frame(decoder, &nal) {
                 if !on_frame(frame) {
                     return Ok(());
@@ -684,6 +688,32 @@ mod tests {
         let join = AgoraJoin::from_creds(&creds).unwrap();
         let session = RtcSession::prepare(&join).unwrap();
         (join, session)
+    }
+
+    #[test]
+    fn encrypted_stream_drops_unauthenticated_packets() {
+        let enc = EncryptionConfig {
+            mode: crate::agora::ENCRYPTION_AES_256_GCM2,
+            key: "k".into(),
+            salt: vec![7; 32],
+        };
+        let nal = b"\x00\x00\x00\x01\x65frame";
+        let wire = encrypt_gcm2_packet(&enc, &[1; 12], nal).unwrap();
+        assert_eq!(
+            authenticated_media(Some(&enc), &wire).as_deref(),
+            Some(&nal[..])
+        );
+
+        let mut tampered = wire.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(authenticated_media(Some(&enc), &tampered), None);
+        assert_eq!(
+            authenticated_media(Some(&enc), nal),
+            None,
+            "plaintext spoof"
+        );
+
+        assert_eq!(authenticated_media(None, nal).as_deref(), Some(&nal[..]));
     }
 
     #[test]
