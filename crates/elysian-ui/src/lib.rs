@@ -9280,6 +9280,62 @@ mod device_sync {
         }
     }
 
+    /// Hardware: Slice All on two plates runs each CUDA kernel sequentially on
+    /// one job and yields the same per-plate G-code as Default's parallel batch.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_slice_all_matches_default_per_plate() {
+        fn slice_all_on_worker(app: &mut App) -> Vec<(usize, String, String)> {
+            app.sync_print_sequence_from_flag();
+            let plates = (0..app.plate_count())
+                .map(|i| app.build_plate_slice_input(i))
+                .collect();
+            let (job, title) = app
+                .prepare_async_slice(plates, "Slicing test plates".into())
+                .expect("slice job starts");
+            let (tx, rx) = iced::futures::channel::mpsc::channel(32);
+            let worker = std::thread::spawn(move || slice_worker(job, title, tx));
+            let messages: Vec<Message> =
+                iced::futures::executor::block_on(iced::futures::StreamExt::collect(rx));
+            worker.join().expect("slice worker");
+            let outputs = messages
+                .into_iter()
+                .rev()
+                .find_map(|m| match m {
+                    Message::SliceBatchDone { result, .. } => Some(result),
+                    _ => None,
+                })
+                .expect("batch result")
+                .expect("slice ok");
+            outputs
+                .into_iter()
+                .map(|o| (o.plate, o.gcode, o.status))
+                .collect()
+        }
+
+        let mut app = App::new_for_gui_test();
+        if let Some(model) = app.model.as_mut().map(Arc::make_mut) {
+            model.plates.push(elysian_model::PartPlate {
+                name: "Plate 2".into(),
+                object_indices: vec![0],
+                locked: false,
+            });
+        }
+        assert_eq!(app.plate_count(), 2);
+        let default: Vec<_> = slice_all_on_worker(&mut app);
+        assert_eq!(default.len(), 2);
+        for kernel in [CudaKernel::Simt, CudaKernel::Tile] {
+            let _ = app.update(Message::SliceCuda(Some(kernel)));
+            let got = slice_all_on_worker(&mut app);
+            assert_eq!(got.len(), 2, "{kernel}");
+            for ((plate, gcode, status), (want_plate, want_gcode, _)) in got.iter().zip(&default) {
+                assert_eq!(plate, want_plate);
+                assert!(status.ends_with(&format!("({kernel})")), "{status}");
+                assert!(gcode == want_gcode, "{kernel} plate {plate} gcode differs");
+            }
+        }
+    }
+
     #[test]
     fn slice_backend_is_not_persisted_to_prefs_profile_or_3mf() {
         let dir = std::env::temp_dir().join(format!("elysian-ui-cuda-{}", std::process::id()));
