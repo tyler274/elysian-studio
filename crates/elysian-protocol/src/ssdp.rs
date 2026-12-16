@@ -86,6 +86,21 @@ pub fn printer_from_headers(
     })
 }
 
+/// Emit OBN Studio-shaped device-info JSON directly from an SSDP header bag
+/// (OBN `obn::ssdp::to_device_info_json` / `ssdp_listener_test.cpp`).
+pub fn to_device_info_json(headers: &BTreeMap<String, String>) -> String {
+    let get = |k: &str| headers.get(k).map(String::as_str).unwrap_or("");
+    serde_json::json!({
+        "dev_id": get("usn"),
+        "dev_ip": get("location"),
+        "dev_type": get("devmodel.bambu.com"),
+        "dev_name": get("devname.bambu.com"),
+        "connect_type": get("devconnect.bambu.com"),
+        "bind_state": get("devbind.bambu.com"),
+    })
+    .to_string()
+}
+
 const MSEARCH: &str = "M-SEARCH * HTTP/1.1\r\n\
 Host: 239.255.255.250:1990\r\n\
 Man: \"ssdp:discover\"\r\n\
@@ -135,7 +150,10 @@ fn parse_proc_route_hex_ip(hex: &str) -> Option<Ipv4Addr> {
 fn linux_iface_is_active_lan(name: &str) -> bool {
     let base = format!("/sys/class/net/{name}");
     if let Ok(flags_s) = std::fs::read_to_string(format!("{base}/flags")) {
-        let trimmed = flags_s.trim().trim_start_matches("0x").trim_start_matches("0X");
+        let trimmed = flags_s
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
         if let Ok(flags) = u32::from_str_radix(trimmed, 16) {
             const IFF_UP: u32 = 0x1;
             const IFF_LOOPBACK: u32 = 0x8;
@@ -475,7 +493,9 @@ fn parse_proc_net_arp_neighbors(text: &str) -> Vec<Ipv4Addr> {
 
 fn looks_like_bambu_serial(cn: &str) -> bool {
     let s = cn.trim();
-    s.len() == 15 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    s.len() == 15
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 fn infer_model_from_serial(serial: &str) -> (&'static str, &'static str) {
@@ -542,7 +562,10 @@ fn probe_arp_neighbors_for_bambu(per_host_timeout: Duration) -> Vec<DiscoveredPr
     let mut found = Vec::new();
     for h in handles {
         if let Ok(Some(p)) = h.join() {
-            if !found.iter().any(|e: &DiscoveredPrinter| e.dev_id == p.dev_id) {
+            if !found
+                .iter()
+                .any(|e: &DiscoveredPrinter| e.dev_id == p.dev_id)
+            {
                 found.push(p);
             }
         }
@@ -675,10 +698,11 @@ impl SsdpRegistry {
             let prev = guard.by_serial.get(&printer.dev_id).cloned();
             let changed = prev.as_ref() != Some(&printer);
             if let Some(old) = &prev {
-                if !old.dev_ip.is_empty() && old.dev_ip != printer.dev_ip {
-                    if guard.ip_to_serial.get(&old.dev_ip) == Some(&old.dev_id) {
-                        guard.ip_to_serial.remove(&old.dev_ip);
-                    }
+                if !old.dev_ip.is_empty()
+                    && old.dev_ip != printer.dev_ip
+                    && guard.ip_to_serial.get(&old.dev_ip) == Some(&old.dev_id)
+                {
+                    guard.ip_to_serial.remove(&old.dev_ip);
                 }
             }
             if !printer.dev_ip.is_empty() {
@@ -871,9 +895,18 @@ DevBind.bambu.com: free\r\n\
             bind_state: "occupied".into(),
         };
         assert!(reg.upsert(p1.clone()));
-        assert!(!reg.upsert(p1.clone()), "unchanged upsert should return false");
-        assert_eq!(reg.serial_for_ip("192.168.1.10").as_deref(), Some("31B000000000001"));
-        assert_eq!(reg.ip_for_serial("31B000000000001").as_deref(), Some("192.168.1.10"));
+        assert!(
+            !reg.upsert(p1.clone()),
+            "unchanged upsert should return false"
+        );
+        assert_eq!(
+            reg.serial_for_ip("192.168.1.10").as_deref(),
+            Some("31B000000000001")
+        );
+        assert_eq!(
+            reg.ip_for_serial("31B000000000001").as_deref(),
+            Some("192.168.1.10")
+        );
         assert_eq!(rx.try_recv().unwrap().dev_ip, "192.168.1.10");
 
         // IP change updates reverse index and notifies subscribers.
@@ -881,7 +914,10 @@ DevBind.bambu.com: free\r\n\
         p2.dev_ip = "192.168.1.99".into();
         assert!(reg.upsert(p2));
         assert!(reg.serial_for_ip("192.168.1.10").is_none());
-        assert_eq!(reg.serial_for_ip("192.168.1.99").as_deref(), Some("31B000000000001"));
+        assert_eq!(
+            reg.serial_for_ip("192.168.1.99").as_deref(),
+            Some("31B000000000001")
+        );
         assert_eq!(rx.try_recv().unwrap().dev_ip, "192.168.1.99");
     }
 

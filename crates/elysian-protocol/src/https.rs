@@ -36,6 +36,64 @@ impl HttpsResponse {
     }
 }
 
+/// Redact secret HTTP headers (`Authorization`, `x-amz-security-token`,
+/// `x-oss-security-token`, `Cookie`, `Set-Cookie`, `x-bbl-device-security-sign`)
+/// before debug logging, preserving the scheme word on `Authorization` when followed
+/// by a space and value (matching OBN `http_redact_test.cpp`).
+pub fn redact_secret_headers(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let (line, eol, next) = if let Some(pos) = rest.find('\n') {
+            if pos > 0 && rest.as_bytes()[pos - 1] == b'\r' {
+                (&rest[..pos - 1], "\r\n", &rest[pos + 1..])
+            } else {
+                (&rest[..pos], "\n", &rest[pos + 1..])
+            }
+        } else {
+            (rest, "", "")
+        };
+        if let Some((name, raw_val)) = line.split_once(':') {
+            let trimmed_name = name.trim();
+            let val = raw_val.trim();
+            let is_auth = trimmed_name.eq_ignore_ascii_case("authorization");
+            let is_whole_secret = trimmed_name.eq_ignore_ascii_case("x-amz-security-token")
+                || trimmed_name.eq_ignore_ascii_case("x-oss-security-token")
+                || trimmed_name.eq_ignore_ascii_case("cookie")
+                || trimmed_name.eq_ignore_ascii_case("set-cookie")
+                || trimmed_name.eq_ignore_ascii_case("x-bbl-device-security-sign");
+            if is_auth && !val.is_empty() {
+                if let Some((scheme, secret)) = val.split_once(' ') {
+                    let secret_trimmed = secret.trim_start();
+                    if !secret_trimmed.is_empty() {
+                        out.push_str(&format!(
+                            "{name}: {scheme} <redacted {} bytes>{eol}",
+                            secret_trimmed.len()
+                        ));
+                    } else {
+                        out.push_str(&format!("{name}: <redacted {} bytes>{eol}", val.len()));
+                    }
+                } else {
+                    out.push_str(&format!("{name}: <redacted {} bytes>{eol}", val.len()));
+                }
+            } else if is_whole_secret && !val.is_empty() {
+                out.push_str(&format!("{name}: <redacted {} bytes>{eol}", val.len()));
+            } else {
+                out.push_str(line);
+                out.push_str(eol);
+            }
+        } else {
+            out.push_str(line);
+            out.push_str(eol);
+        }
+        rest = next;
+    }
+    out
+}
+
 pub fn parse_https_url(url: &str) -> Result<(String, String), HttpsError> {
     let rest = url
         .strip_prefix("https://")

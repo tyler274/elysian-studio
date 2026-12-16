@@ -134,3 +134,17 @@ nix build .#elysian-studio
 The flake takes [ElyMalloc](https://github.com/tyler274/ElyMalloc) and
 [ElyLD](https://github.com/tyler274/ElyLD) as GitHub inputs so Nix builds
 link with that linker and compile against that `elymalloc-core`.
+
+## Mirrors
+
+[GitHub](https://github.com/tyler274/elysian-studio) is canonical; open issues and PRs there.
+Read-only mirrors of `main` and tags:
+
+- [Codeberg](https://codeberg.org/tyler274/elysian-studio)
+- [CodeFloe](https://codefloe.com/tyler274/elysian-studio)
+- [Gitea](https://gitea.com/tyler274/elysian-studio)
+- [GitLab](https://gitlab.com/tp139/elysian-studio)
+- [GitCode / AtomGit](https://gitcode.com/lulucotrigger/elysian-studio) (China)
+- [RHost Forge](https://forge.rhost.rw/tyler274/elysian-studio) (Rwanda)
+
+`scripts/mirror-push.sh` and the Mirror workflow keep them in sync (targets in `scripts/mirrors.txt`).

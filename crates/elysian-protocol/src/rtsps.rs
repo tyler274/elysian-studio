@@ -234,7 +234,9 @@ impl RtcpTracker {
         self.last_rr = now;
         let ext_max = self.seq_cycles.wrapping_add(self.max_seq as u32);
         let expected = ext_max.wrapping_sub(self.base_seq as u32).wrapping_add(1);
-        let lost = expected.saturating_sub(self.packets_received).min(0x7f_ffff);
+        let lost = expected
+            .saturating_sub(self.packets_received)
+            .min(0x7f_ffff);
         let exp_interval = expected.saturating_sub(self.expected_prior);
         let rcv_interval = self.packets_received.saturating_sub(self.received_prior);
         self.expected_prior = expected;
@@ -424,18 +426,15 @@ pub(crate) fn stream_frames(
             }
             // If an IDR arrives before any in-band SPS and we haven't decoded a
             // frame yet, feed cached SDP sprop SPS/PPS immediately ahead of it.
-            let decoded = if nal_type == 5
-                && !seen_inband_sps
-                && !decoded_any
-                && !sprop_annexb.is_empty()
-            {
-                let mut au = Vec::with_capacity(sprop_annexb.len() + nal.len());
-                au.extend_from_slice(&sprop_annexb);
-                au.extend_from_slice(&nal);
-                decoder.decode(&au)
-            } else {
-                decoder.decode(&nal)
-            };
+            let decoded =
+                if nal_type == 5 && !seen_inband_sps && !decoded_any && !sprop_annexb.is_empty() {
+                    let mut au = Vec::with_capacity(sprop_annexb.len() + nal.len());
+                    au.extend_from_slice(&sprop_annexb);
+                    au.extend_from_slice(&nal);
+                    decoder.decode(&au)
+                } else {
+                    decoder.decode(&nal)
+                };
             match decoded {
                 Ok(Some(yuv)) => {
                     decoded_any = true;
@@ -846,7 +845,9 @@ fn decode_b64_nal(b64: &str) -> Option<Vec<u8>> {
     }
     base64::engine::general_purpose::STANDARD
         .decode(trimmed)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed.trim_end_matches('=')))
+        .or_else(|_| {
+            base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed.trim_end_matches('='))
+        })
         .ok()
         .filter(|v| !v.is_empty())
 }
@@ -1165,7 +1166,9 @@ a=control:trackID=0\r\n";
     #[test]
     fn sdp_parses_sprop_parameter_sets_with_annexb() {
         // Real H.264 baseline SPS/PPS base64 (includes trailing `=` padding)
-        let sps_raw: &[u8] = &[0x67, 0x42, 0xc0, 0x1f, 0x95, 0xa0, 0x14, 0x01, 0x6e, 0xc0, 0x44];
+        let sps_raw: &[u8] = &[
+            0x67, 0x42, 0xc0, 0x1f, 0x95, 0xa0, 0x14, 0x01, 0x6e, 0xc0, 0x44,
+        ];
         let pps_raw: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
         let sps_b64 = base64::engine::general_purpose::STANDARD.encode(sps_raw);
         let pps_b64 = base64::engine::general_purpose::STANDARD.encode(pps_raw);
@@ -1242,12 +1245,20 @@ a=control:trackID=0\r\n";
         let t0 = Instant::now();
         let mut rtcp = RtcpTracker::new(t0);
         // Before any RTP packet, no RR
-        assert!(rtcp.maybe_build_interleaved_rr(t0 + Duration::from_secs(10)).is_none());
+        assert!(rtcp
+            .maybe_build_interleaved_rr(t0 + Duration::from_secs(10))
+            .is_none());
         // Synthetic RTP packet: V=2, PT=96, seq=10, ssrc=0x11223344
-        let pkt = [0x80, 96, 0x00, 0x0a, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x65];
+        let pkt = [
+            0x80, 96, 0x00, 0x0a, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x65,
+        ];
         rtcp.note_rtp(&pkt);
-        assert!(rtcp.maybe_build_interleaved_rr(t0 + Duration::from_secs(2)).is_none());
-        let rr = rtcp.maybe_build_interleaved_rr(t0 + Duration::from_secs(6)).unwrap();
+        assert!(rtcp
+            .maybe_build_interleaved_rr(t0 + Duration::from_secs(2))
+            .is_none());
+        let rr = rtcp
+            .maybe_build_interleaved_rr(t0 + Duration::from_secs(6))
+            .unwrap();
         assert_eq!(rr[0], b'$');
         assert_eq!(rr[1], 1); // RTCP channel
         let payload_len = u16::from_be_bytes([rr[2], rr[3]]) as usize;
