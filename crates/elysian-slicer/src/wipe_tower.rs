@@ -12,7 +12,92 @@ use rayon::prelude::*;
 
 use crate::infill;
 use crate::skirt_brim;
-use crate::Layer;
+use crate::{Layer, SliceResult};
+
+/// Per-object filament/support configuration for [`support_material_on_wipe_tower`].
+#[derive(Debug, Clone, Default)]
+pub struct SupportWipeTowerObject {
+    /// 1-based body filament IDs used by this object (e.g. `[1]` or `[1, 2]`).
+    pub object_filaments_1based: Vec<i32>,
+    pub enable_support: bool,
+    /// 1-based support base filament (`0` = same as model body / default).
+    pub support_filament: i32,
+    /// 1-based support interface filament (`0` = same as model body / default).
+    pub support_interface_filament: i32,
+}
+
+/// Bambu Studio `Print::support_material_on_wipe_tower()` (`Print.cpp:3359`).
+///
+/// Returns `true` iff a wipe tower is active, at least one object has support
+/// enabled, and that object's explicit `support_filament` or
+/// `support_interface_filament` (1-based, `> 0`) differs from the object's body
+/// filament(s):
+/// - PLA model + Support-PLA interface → `true`
+/// - TPU model + PLA support → `true`
+/// - PLA / PETG cross-support interfaces → `true`
+/// - Default support filament (`0`) → `false`
+/// - Support filament same as model body → `false`
+pub fn support_material_on_wipe_tower(
+    settings: &SliceSettings,
+    objects: &[SupportWipeTowerObject],
+) -> bool {
+    if !settings.has_wipe_tower() {
+        return false;
+    }
+    let has_any_support = settings.enable_support || objects.iter().any(|o| o.enable_support);
+    if !has_any_support {
+        return false;
+    }
+    for obj in objects {
+        if !obj.enable_support {
+            continue;
+        }
+        let differs = |fil_1based: i32| -> bool {
+            if fil_1based <= 0 {
+                return false;
+            }
+            !obj.object_filaments_1based.contains(&fil_1based)
+        };
+        if differs(obj.support_filament) || differs(obj.support_interface_filament) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Convenience check against a single sliced object using `SliceSettings`.
+pub fn support_material_on_wipe_tower_for_slice(
+    settings: &SliceSettings,
+    sliced: &SliceResult,
+) -> bool {
+    if !settings.has_wipe_tower() || !settings.enable_support {
+        return false;
+    }
+    let mut body = std::collections::BTreeSet::new();
+    for layer in &sliced.layers {
+        if layer.region_settings.len() > 1 {
+            for cfg in &layer.region_settings {
+                body.insert(cfg.wall_filament.max(1));
+            }
+        } else if !layer.outer_walls.is_empty()
+            || !layer.inner_walls.is_empty()
+            || !layer.infill.is_empty()
+            || !layer.solid_infill.is_empty()
+        {
+            body.insert(settings.wall_filament.max(1));
+        }
+    }
+    if body.is_empty() {
+        body.insert(settings.wall_filament.max(1));
+    }
+    let obj = SupportWipeTowerObject {
+        object_filaments_1based: body.into_iter().collect(),
+        enable_support: settings.enable_support,
+        support_filament: settings.support_filament,
+        support_interface_filament: settings.support_interface_filament,
+    };
+    support_material_on_wipe_tower(settings, &[obj])
+}
 
 pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
     if !settings.has_wipe_tower() || layers.is_empty() {
@@ -43,7 +128,9 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
     }
     let flush_scale = (settings.max_flush_volume_mm3() / 800.0).max(1.0).sqrt();
     let prime_scale = if settings.filament_prime_volume > 1e-6 {
-        (settings.filament_prime_volume / 45.0).clamp(0.5, 4.0).sqrt()
+        (settings.filament_prime_volume / 45.0)
+            .clamp(0.5, 4.0)
+            .sqrt()
     } else {
         1.0
     };
@@ -243,10 +330,12 @@ mod tests {
 
     #[test]
     fn square_sits_at_wipe_tower_origin() {
-        let mut settings = SliceSettings::default();
-        settings.wipe_tower_x_mm = 15.0;
-        settings.wipe_tower_y_mm = 194.264;
-        settings.prime_tower_width_mm = 35.0;
+        let settings = SliceSettings {
+            wipe_tower_x_mm: 15.0,
+            wipe_tower_y_mm: 194.264,
+            prime_tower_width_mm: 35.0,
+            ..SliceSettings::default()
+        };
         let poly = &tower_square(&settings)[0];
         assert_eq!(poly[0], Point::from_mm(15.0, 194.264));
         assert_eq!(poly[2], Point::from_mm(50.0, 229.264));
@@ -297,12 +386,14 @@ mod tests {
 
     #[test]
     fn interface_ribs_and_ironing_add_paths() {
-        let mut settings = SliceSettings::default();
-        settings.enable_prime_tower = true;
-        settings.filament_count = 2;
-        settings.prime_tower_width_mm = 35.0;
-        settings.enable_tower_interface_features = false;
-        settings.prime_tower_flat_ironing = false;
+        let mut settings = SliceSettings {
+            enable_prime_tower: true,
+            filament_count: 2,
+            prime_tower_width_mm: 35.0,
+            enable_tower_interface_features: false,
+            prime_tower_flat_ironing: false,
+            ..SliceSettings::default()
+        };
         let mut off = dummy_layers(5);
         apply(&mut off, &settings);
         let sparse = off[2].prime_tower.len();
@@ -324,10 +415,12 @@ mod tests {
 
     #[test]
     fn flush_matrix_densifies_sparse_hatch() {
-        let mut settings = SliceSettings::default();
-        settings.enable_prime_tower = true;
-        settings.filament_count = 2;
-        settings.prime_tower_width_mm = 35.0;
+        let mut settings = SliceSettings {
+            enable_prime_tower: true,
+            filament_count: 2,
+            prime_tower_width_mm: 35.0,
+            ..SliceSettings::default()
+        };
         let mut sparse = dummy_layers(3);
         apply(&mut sparse, &settings);
         settings.flush_volumes_mm3 = vec![0.0, 3200.0, 3200.0, 0.0];

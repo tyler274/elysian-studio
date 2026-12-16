@@ -180,10 +180,10 @@ impl LayerHeightProfile {
                     let hi = (i + radius_bins).min(n_bins - 1);
                     let mut sum = 0.0;
                     let mut wsum = 0.0;
-                    for j in lo..=hi {
-                        let d = (j as f64) - (i as f64);
+                    for (offset, &raw_h) in raw_heights[lo..=hi].iter().enumerate() {
+                        let d = ((lo + offset) as f64) - (i as f64);
                         let w = (-(d * d) / two_s2).exp();
-                        sum += raw_heights[j] * w;
+                        sum += raw_h * w;
                         wsum += w;
                     }
                     (sum / wsum.max(1e-9)).clamp(min_h, max_h)
@@ -429,9 +429,11 @@ mod tests {
 
     #[test]
     fn thicker_first_layer_is_fixed_slab() {
-        let mut settings = SliceSettings::default();
-        settings.first_layer_height_mm = 0.3;
-        settings.layer_height_mm = 0.2;
+        let settings = SliceSettings {
+            first_layer_height_mm: 0.3,
+            layer_height_mm: 0.2,
+            ..SliceSettings::default()
+        };
         let plan = generate_object_layers(20.0, &settings);
         assert!((plan[0].height_mm - 0.3).abs() < 1e-9);
         assert!((plan[0].slice_z_mm - 0.15).abs() < 1e-9);
@@ -448,10 +450,12 @@ mod tests {
 
     #[test]
     fn raft_uses_normal_height_for_first_object_slab() {
-        let mut settings = SliceSettings::default();
-        settings.first_layer_height_mm = 0.28;
-        settings.layer_height_mm = 0.2;
-        settings.raft_layers = 2;
+        let settings = SliceSettings {
+            first_layer_height_mm: 0.28,
+            layer_height_mm: 0.2,
+            raft_layers: 2,
+            ..SliceSettings::default()
+        };
         let plan = generate_object_layers(20.0, &settings);
         assert!((plan[0].height_mm - 0.2).abs() < 1e-9);
         assert!((plan[0].print_z_mm - 0.2).abs() < 1e-9);
@@ -460,10 +464,12 @@ mod tests {
 
     #[test]
     fn precise_z_aligns_last_five_slabs() {
-        let mut settings = SliceSettings::default();
-        settings.first_layer_height_mm = 0.3;
-        settings.layer_height_mm = 0.2;
-        settings.precise_z_height = true;
+        let settings = SliceSettings {
+            first_layer_height_mm: 0.3,
+            layer_height_mm: 0.2,
+            precise_z_height: true,
+            ..SliceSettings::default()
+        };
         let plan = generate_object_layers(20.0, &settings);
         let last = plan.last().unwrap();
         assert!(
@@ -475,5 +481,87 @@ mod tests {
             assert!(spec.height_mm >= settings.min_layer_height_mm - EPSILON);
             assert!(spec.height_mm <= settings.max_layer_height_mm + EPSILON);
         }
+    }
+
+    #[test]
+    fn profile_sorts_interpolates_and_clamps_heights() {
+        let profile = LayerHeightProfile::from_knots(vec![
+            LayerHeightKnot {
+                z_mm: 10.0,
+                height_mm: 0.40,
+            },
+            LayerHeightKnot {
+                z_mm: 0.0,
+                height_mm: 0.02,
+            },
+        ]);
+        assert!(!profile.is_empty());
+        // Clamped to [0.08, 0.28]
+        assert!((profile.height_at(0.0, 0.08, 0.28, 0.20) - 0.08).abs() < 1e-9);
+        assert!((profile.height_at(10.0, 0.08, 0.28, 0.20) - 0.28).abs() < 1e-9);
+        // Midpoint raw linear interpolation: (0.02 + 0.40) / 2 = 0.21
+        assert!((profile.height_at(5.0, 0.08, 0.28, 0.20) - 0.21).abs() < 1e-9);
+
+        let settings = SliceSettings {
+            first_layer_height_mm: 0.20,
+            layer_height_mm: 0.20,
+            min_layer_height_mm: 0.08,
+            max_layer_height_mm: 0.28,
+            ..SliceSettings::default()
+        };
+        let plan = generate_object_layers_with_profile(10.0, &settings, &profile);
+        assert!(plan.len() > 20);
+        // Early layers (after fixed first layer) should be finer than upper layers.
+        assert!(
+            plan[1].height_mm < plan.last().unwrap().height_mm,
+            "expected finer lower layers than upper layers: h1={} h_last={}",
+            plan[1].height_mm,
+            plan.last().unwrap().height_mm
+        );
+    }
+
+    #[test]
+    fn adaptive_profile_refines_sloped_geometry_more_than_vertical_cube() {
+        let settings = SliceSettings {
+            min_layer_height_mm: 0.08,
+            max_layer_height_mm: 0.28,
+            layer_height_mm: 0.20,
+            ..SliceSettings::default()
+        };
+        let cube = TriangleMesh::cube(20.0);
+        let cube_prof = LayerHeightProfile::adaptive_for_mesh(&cube, &settings, 0.0, 0.0);
+        assert!(cube_prof
+            .knots
+            .iter()
+            .all(|k| (k.height_mm - 0.28).abs() < 1e-6));
+
+        // Build a simple sloped pyramid (45° faces -> nz = 1/sqrt(2)) where adaptive should drop below max_h.
+        let pyramid = TriangleMesh {
+            vertices: vec![
+                glam::Vec3::new(0.0, 0.0, 0.0),
+                glam::Vec3::new(20.0, 0.0, 0.0),
+                glam::Vec3::new(20.0, 20.0, 0.0),
+                glam::Vec3::new(0.0, 20.0, 0.0),
+                glam::Vec3::new(10.0, 10.0, 10.0),
+            ],
+            indices: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [0, 1, 4],
+                [1, 2, 4],
+                [2, 3, 4],
+                [3, 0, 4],
+            ],
+        };
+        let pyr_prof = LayerHeightProfile::adaptive_for_mesh(&pyramid, &settings, 0.0, 0.0);
+        let min_h = pyr_prof
+            .knots
+            .iter()
+            .map(|k| k.height_mm)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_h < 0.15,
+            "sloped pyramid should refine layer height below 0.15mm, got {min_h}"
+        );
     }
 }

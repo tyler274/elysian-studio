@@ -262,10 +262,11 @@ mod tests {
     }
 
     fn classic_settings() -> SliceSettings {
-        let mut settings = SliceSettings::default();
-        settings.fuzzy_skin_thickness_mm = 0.3;
-        settings.fuzzy_skin_point_distance_mm = 0.8;
-        settings
+        SliceSettings {
+            fuzzy_skin_thickness_mm: 0.3,
+            fuzzy_skin_point_distance_mm: 0.8,
+            ..SliceSettings::default()
+        }
     }
 
     #[test]

@@ -35,12 +35,9 @@ pub fn apply(layers: &mut [Layer], settings: &SliceSettings) {
                 spacing,
                 settings.nozzle_diameter_mm * elysian_config::LOOP_CLIPPING_OVER_NOZZLE,
             ),
-            IroningPattern::Rectilinear => infill::rectilinear_connected(
-                &inset_area,
-                spacing,
-                i,
-                settings.ironing_angle_deg(),
-            ),
+            IroningPattern::Rectilinear => {
+                infill::rectilinear_connected(&inset_area, spacing, i, settings.ironing_angle_deg())
+            }
         };
     });
 }
