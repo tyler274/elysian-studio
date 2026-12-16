@@ -286,6 +286,13 @@
               pkgs.git-lfs
               pkgs.pkg-config
               pkgs.elyld
+              # Mirror tooling (scripts/mirror-push.sh, .github/workflows/mirror.yml)
+              pkgs.jq
+              pkgs.bitwarden-cli
+              pkgs.openssh
+              pkgs.curl
+              pkgs.shellcheck
+              pkgs.actionlint
             ]
             ++ gpuLibs
             ++ [

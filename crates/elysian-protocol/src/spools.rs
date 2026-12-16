@@ -121,7 +121,84 @@ impl Default for FilamentSpool {
     }
 }
 
+/// Studio `FilamentColor::ColorType` enum (`EncodedFilament.hpp:75-80`).
+///
+/// Note that Studio's UI enum uses the opposite order from the Bambu Cloud
+/// swagger / AMS enum (`0=gradient, 1=multi, 2=single`):
+/// - `Single = 0` (`SINGLE_CLR`)
+/// - `Multi = 1` (`MULTI_CLR`)
+/// - `Gradient = 2` (`GRADIENT_CLR`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i32)]
+pub enum FilamentColorType {
+    #[default]
+    Single = 0,
+    Multi = 1,
+    Gradient = 2,
+}
+
+/// Bambu Cloud swagger / AMS `DevFilaColorType` (`0=gradient, 1=multi, 2=single`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i32)]
+pub enum AmsColorType {
+    Gradient = 0,
+    Multi = 1,
+    #[default]
+    Single = 2,
+}
+
+/// Convert swagger / `FilamentSpool::color_type` (`0=gradient, 1=multi, 2=single`)
+/// to Studio `FilamentColorType` (`Single=0, Multi=1, Gradient=2`). Unknown values
+/// defensively map to [`FilamentColorType::Single`].
+pub const fn swagger_to_filament_color_type(spool_color_type: i32) -> FilamentColorType {
+    match spool_color_type {
+        0 => FilamentColorType::Gradient,
+        1 => FilamentColorType::Multi,
+        _ => FilamentColorType::Single,
+    }
+}
+
+/// Convert Studio `FilamentColorType` (`Single=0, Multi=1, Gradient=2`) to swagger
+/// / `FilamentSpool::color_type` (`0=gradient, 1=multi, 2=single`).
+pub const fn filament_color_type_to_swagger(fc: FilamentColorType) -> i32 {
+    match fc {
+        FilamentColorType::Gradient => 0,
+        FilamentColorType::Multi => 1,
+        FilamentColorType::Single => 2,
+    }
+}
+
+/// Convert AMS `DevFilaColorType` (`0=gradient, 1=multi, 2=single`) to swagger
+/// `color_type`.
+pub const fn ams_to_swagger_color_type(ams: AmsColorType) -> i32 {
+    ams as i32
+}
+
 impl FilamentSpool {
+    /// Enforce the STUDIO-17977 / STUDIO-18355 color invariant:
+    /// when `colors` is non-empty, `color_code` must equal `colors[0]`.
+    pub fn normalize_color_invariant(&mut self) {
+        if let Some(first) = self.colors.first() {
+            if self.color_code != *first {
+                self.color_code = first.clone();
+            }
+        }
+    }
+
+    /// Deserialize a single spool JSON object (legacy- and forward-compatible)
+    /// while enforcing [`Self::normalize_color_invariant`].
+    pub fn from_json_value(value: &Value) -> Result<Self, serde_json::Error> {
+        let mut spool: Self = serde_json::from_value(value.clone())?;
+        spool.normalize_color_invariant();
+        Ok(spool)
+    }
+
+    /// Serialize to a local persistence JSON object (always includes `colors`
+    /// array and `color_type`).
+    pub fn to_json_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+
     pub fn label(&self) -> String {
         let name = if self.series.is_empty() {
             self.material_type.as_str()
@@ -146,6 +223,96 @@ impl FilamentSpool {
         } else {
             self.tag_uid.trim()
         }
+    }
+}
+
+/// In-memory spool store matching Studio's `wgtFilaManagerStore` (STUDIO-18340).
+///
+/// Sync weight/binding updates refresh sync-cared scalars while keeping
+/// user-facing display identity (`color_code`, `colors`, `color_type`) frozen.
+#[derive(Debug, Clone, Default)]
+pub struct FilamentSpoolStore {
+    spools: Vec<FilamentSpool>,
+    next_id: u64,
+}
+
+impl FilamentSpoolStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a spool, minting a new `spool_id` if empty, and returning its ID.
+    pub fn add_spool(&mut self, mut spool: FilamentSpool) -> String {
+        spool.normalize_color_invariant();
+        if spool.spool_id.is_empty() {
+            self.next_id += 1;
+            spool.spool_id = format!("S{}", self.next_id);
+        }
+        let id = spool.spool_id.clone();
+        self.spools.push(spool);
+        id
+    }
+
+    pub fn get_spool(&self, spool_id: &str) -> Option<&FilamentSpool> {
+        self.spools.iter().find(|s| s.spool_id == spool_id)
+    }
+
+    /// Look up by RFID `tag_uid` (or `tray_uuid`), rejecting empty and all-zero
+    /// placeholders (`"0000000000000000"`).
+    pub fn find_by_tag_uid(&self, uid: &str) -> Option<&FilamentSpool> {
+        let t = uid.trim();
+        if !is_valid_tag_uid(t) {
+            return None;
+        }
+        self.spools.iter().find(|s| {
+            (is_valid_tag_uid(&s.tag_uid) && s.tag_uid.eq_ignore_ascii_case(t))
+                || (is_valid_tag_uid(&s.tray_uuid) && s.tray_uuid.eq_ignore_ascii_case(t))
+        })
+    }
+
+    /// Apply an AMS/cloud sync update to an existing spool if and only if at
+    /// least one sync-cared field changed (STUDIO-18340).
+    ///
+    /// User-facing display identity (`color_code`, `colors`, `color_type`) stays
+    /// strictly local/frozen and never triggers a write on its own.
+    pub fn update_spool_if_changed(&mut self, incoming: &FilamentSpool) -> bool {
+        let Some(cur) = self
+            .spools
+            .iter_mut()
+            .find(|s| s.spool_id == incoming.spool_id)
+        else {
+            return false;
+        };
+        let weight_changed = (cur.net_weight - incoming.net_weight).abs() > 1e-6
+            || (cur.initial_weight - incoming.initial_weight).abs() > 1e-6
+            || (cur.spool_weight - incoming.spool_weight).abs() > 1e-6
+            || cur.remain_percent != incoming.remain_percent;
+        let binding_changed = cur.in_printer != incoming.in_printer
+            || cur.dev_id != incoming.dev_id
+            || cur.ams_id != incoming.ams_id
+            || cur.slot_id != incoming.slot_id
+            || cur.bound_dev_id != incoming.bound_dev_id
+            || cur.bound_ams_id != incoming.bound_ams_id
+            || cur.status != incoming.status
+            || cur.tray_id_name != incoming.tray_id_name
+            || cur.tray_uuid != incoming.tray_uuid;
+        if !weight_changed && !binding_changed {
+            return false;
+        }
+        cur.net_weight = incoming.net_weight;
+        cur.initial_weight = incoming.initial_weight;
+        cur.spool_weight = incoming.spool_weight;
+        cur.remain_percent = incoming.remain_percent;
+        cur.in_printer = incoming.in_printer;
+        cur.dev_id = incoming.dev_id.clone();
+        cur.ams_id = incoming.ams_id;
+        cur.slot_id = incoming.slot_id;
+        cur.bound_dev_id = incoming.bound_dev_id.clone();
+        cur.bound_ams_id = incoming.bound_ams_id.clone();
+        cur.status = incoming.status.clone();
+        cur.tray_id_name = incoming.tray_id_name.clone();
+        cur.tray_uuid = incoming.tray_uuid.clone();
+        true
     }
 }
 
@@ -181,13 +348,17 @@ pub fn save_spools(
 
 pub fn parse_spools_file(text: &str) -> Result<Vec<FilamentSpool>, serde_json::Error> {
     let value: Value = serde_json::from_str(text)?;
-    if let Ok(list) = serde_json::from_value::<Vec<FilamentSpool>>(value.clone()) {
-        return Ok(list);
+    let mut list = if let Ok(list) = serde_json::from_value::<Vec<FilamentSpool>>(value.clone()) {
+        list
+    } else if let Some(arr) = value.get("spools").cloned() {
+        serde_json::from_value::<Vec<FilamentSpool>>(arr)?
+    } else {
+        Vec::new()
+    };
+    for spool in &mut list {
+        spool.normalize_color_invariant();
     }
-    if let Some(arr) = value.get("spools").cloned() {
-        return serde_json::from_value(arr);
-    }
-    Ok(Vec::new())
+    Ok(list)
 }
 
 // ---------------------------------------------------------------------------
@@ -357,16 +528,70 @@ pub fn spool_from_cloud_json(v: &Value) -> Option<FilamentSpool> {
     s.ams_id = intish(v, &["amsId", "ams_id"]).unwrap_or(-1);
     s.slot_id = intish(v, &["slotId", "slot_id"]).unwrap_or(-1);
     s.cloud_synced = true;
+    // STUDIO-18355 (PULL): keep color_code aligned with colors[0] when colors is non-empty.
+    s.normalize_color_invariant();
     if s.spool_id.is_empty() && s.filament_id.is_empty() && s.brand.is_empty() {
         return None;
     }
     Some(s)
 }
 
+/// Apply STUDIO-18355 (PUT) color-field invariants to a cloud body object:
+/// - If `color` is non-empty and `colors` is absent/empty, promote to `[color]`.
+/// - If `colors` is a 1-element array disagreeing with `color`, realign to `[color]`.
+/// - Multi-element `colors` arrays (gradient / multicolor) are left untouched.
+fn enforce_cloud_put_colors_invariant(body: &mut Value) {
+    let primary = body
+        .get("color")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(primary) = primary else {
+        return;
+    };
+    let needs_align = match body.get("colors").and_then(Value::as_array) {
+        None => true,
+        Some(arr) if arr.is_empty() => true,
+        Some(arr) if arr.len() == 1 => arr[0].as_str().is_some_and(|first| first != primary),
+        Some(_) => false,
+    };
+    if needs_align {
+        body["colors"] = json!([primary]);
+    }
+}
+
+/// Build the colour-normalized cloud update patch body for `PUT /v1/design-user-service/my/filament/v2`
+/// matching Studio `wgtFilaManagerCloudSync::spool_to_cloud_update_patch` (STUDIO-18355).
+///
+/// Patches without `color_code` do not synthesize `color` or `colors`.
+pub fn spool_update_patch_to_cloud_json(patch: &Value) -> Value {
+    let mut j = json!({});
+    let Some(obj) = patch.as_object() else {
+        return j;
+    };
+    if let Some(c) = obj.get("color_code").and_then(Value::as_str) {
+        j["color"] = json!(c);
+    }
+    if let Some(colors) = obj.get("colors").filter(|v| v.is_array()) {
+        j["colors"] = colors.clone();
+    }
+    if let Some(ct) = obj.get("color_type").and_then(Value::as_i64) {
+        j["colorType"] = json!(ct);
+    }
+    if let Some(note) = obj.get("note").and_then(Value::as_str) {
+        j["note"] = json!(note);
+    }
+    if let Some(mat) = obj.get("material_type").and_then(Value::as_str) {
+        j["filamentType"] = json!(mat);
+    }
+    enforce_cloud_put_colors_invariant(&mut j);
+    j
+}
+
 /// Serialize a spool for Filament Manager v2 create/update.
 ///
 /// Emits `id` as JSON `i64` (per `design-user.api` schema) when `spool_id` parses as an integer,
-/// and prefers `tray_uuid` over `tag_uid` for `RFID`.
+/// prefers `tray_uuid` over `tag_uid` for `RFID`, and enforces STUDIO-18355 `colors[]` PUT invariants.
 pub fn spool_to_cloud_json(s: &FilamentSpool) -> Value {
     let rfid = s.cloud_rfid();
     let create_type = if is_valid_tag_uid(rfid) {
@@ -397,6 +622,7 @@ pub fn spool_to_cloud_json(s: &FilamentSpool) -> Value {
     if !s.colors.is_empty() {
         body["colors"] = json!(s.colors);
     }
+    enforce_cloud_put_colors_invariant(&mut body);
     if !s.note.is_empty() {
         body["note"] = json!(s.note);
     }
@@ -489,8 +715,79 @@ pub fn match_tray_to_spool<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// ABI 02.08.02 slot-mappings/sync & ABI 02.08.03 soft-match/pending
+// ABI 02.08.01 ams/sync, ABI 02.08.02 slot-mappings/sync & ABI 02.08.03 soft-match/pending
 // ---------------------------------------------------------------------------
+
+/// One tray payload for `POST /v1/design-user-service/my/filament/v2/ams/sync` (`02.08.01`+).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmsSyncItem {
+    pub rfid: String,
+    pub ams_id: i32,
+    pub ams_sn: String,
+    pub ams_type: i32,
+    pub color: String,
+    pub color_type: i32,
+    pub colors: Vec<String>,
+    pub create_new: bool,
+    pub filament_id: String,
+    pub filament_name: String,
+    pub filament_type: String,
+    pub filament_vendor: String,
+    pub is_support: bool,
+    pub net_weight: i64,
+    pub note: String,
+    pub slot_id: String,
+    pub total_net_weight: i64,
+    pub tray_id_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmsSyncParams {
+    pub dev_id: String,
+    pub items: Vec<AmsSyncItem>,
+}
+
+/// Local validation matching stock `02.08.01`+: reject empty `dev_id` or empty `items` (`-32`).
+pub fn ams_sync_valid(params: &AmsSyncParams) -> bool {
+    !params.dev_id.is_empty() && !params.items.is_empty()
+}
+
+/// Build `POST /v1/design-user-service/my/filament/v2/ams/sync` body.
+///
+/// Unlike `slot-mappings/sync`, empty strings and zero integers go out verbatim
+/// (never mapped to JSON `null`), matching OBN `filament_body_test.cpp`.
+pub fn ams_sync_body(params: &AmsSyncParams) -> Value {
+    let items: Vec<Value> = params
+        .items
+        .iter()
+        .map(|it| {
+            json!({
+                "RFID": it.rfid,
+                "amsId": it.ams_id,
+                "amsSn": it.ams_sn,
+                "amsType": it.ams_type,
+                "color": it.color,
+                "colorType": it.color_type,
+                "colors": it.colors,
+                "createNew": it.create_new,
+                "filamentId": it.filament_id,
+                "filamentName": it.filament_name,
+                "filamentType": it.filament_type,
+                "filamentVendor": it.filament_vendor,
+                "isSupport": it.is_support,
+                "netWeight": it.net_weight,
+                "note": it.note,
+                "slotId": it.slot_id,
+                "totalNetWeight": it.total_net_weight,
+                "trayIdName": it.tray_id_name,
+            })
+        })
+        .collect();
+    json!({
+        "devId": params.dev_id,
+        "items": items,
+    })
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlotMappingItem {
@@ -620,10 +917,7 @@ mod tests {
 
     #[test]
     fn filament_v2_paths_use_design_user_service_prefix() {
-        assert_eq!(
-            filament_v2_path(),
-            "/v1/design-user-service/my/filament/v2"
-        );
+        assert_eq!(filament_v2_path(), "/v1/design-user-service/my/filament/v2");
         assert_eq!(
             filament_v2_batch_path(),
             "/v1/design-user-service/my/filament/v2/batch"
@@ -731,16 +1025,20 @@ mod tests {
 
     #[test]
     fn tray_uuid_matching_prevents_fuzzy_overwrite() {
-        let mut rfid_spool = FilamentSpool::default();
-        rfid_spool.spool_id = "100".into();
-        rfid_spool.filament_id = "GFA00".into();
-        rfid_spool.color_code = "#FF0000".into();
-        rfid_spool.tag_uid = "C0150FF4913D492495F86923A61F8195".into();
+        let rfid_spool = FilamentSpool {
+            spool_id: "100".into(),
+            filament_id: "GFA00".into(),
+            color_code: "#FF0000".into(),
+            tag_uid: "C0150FF4913D492495F86923A61F8195".into(),
+            ..FilamentSpool::default()
+        };
 
-        let mut manual_spool = FilamentSpool::default();
-        manual_spool.spool_id = "101".into();
-        manual_spool.filament_id = "GFA00".into();
-        manual_spool.color_code = "#FF0000".into();
+        let manual_spool = FilamentSpool {
+            spool_id: "101".into(),
+            filament_id: "GFA00".into(),
+            color_code: "#FF0000".into(),
+            ..FilamentSpool::default()
+        };
 
         let spools = vec![rfid_spool, manual_spool];
         // Matches by tray_uuid
@@ -814,12 +1112,14 @@ mod tests {
     fn local_spools_json_roundtrip() {
         let dir = std::env::temp_dir().join(format!("bambu-rs-spools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut spool = FilamentSpool::default();
-        spool.spool_id = "local-1".into();
-        spool.filament_id = "GFA00".into();
-        spool.brand = "Bambu Lab".into();
-        spool.series = "PLA Basic".into();
-        save_spools(&dir, &[spool.clone()]).unwrap();
+        let spool = FilamentSpool {
+            spool_id: "local-1".into(),
+            filament_id: "GFA00".into(),
+            brand: "Bambu Lab".into(),
+            series: "PLA Basic".into(),
+            ..FilamentSpool::default()
+        };
+        save_spools(&dir, std::slice::from_ref(&spool)).unwrap();
         let loaded = load_spools(&dir).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].filament_id, "GFA00");

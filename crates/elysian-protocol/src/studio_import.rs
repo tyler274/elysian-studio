@@ -517,13 +517,12 @@ pub(crate) fn auto_import_from_studio_if_needed(
     if need_creds {
         let mut extract = ExtractReport::default();
         merge_studio_plugins(studio_dir, &mut extract);
-        if extract.credentials.cert_pem.is_some()
+        if (extract.credentials.cert_pem.is_some()
             || extract.credentials.key_pem.is_some()
-            || extract.credentials.crl_pem.is_some()
+            || extract.credentials.crl_pem.is_some())
+            && write_to_dir(config_dir, &extract.credentials).is_ok()
         {
-            if write_to_dir(config_dir, &extract.credentials).is_ok() {
-                changed = true;
-            }
+            changed = true;
         }
         summary.extract = extract;
     }
@@ -633,19 +632,18 @@ pub(crate) fn auto_import_from_studio_if_needed(
                         .extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    && std::fs::create_dir_all(&dest_hms).is_ok()
                 {
-                    if std::fs::create_dir_all(&dest_hms).is_ok() {
-                        let dst = dest_hms.join(entry.file_name());
-                        if !dst.exists() && std::fs::copy(&src, &dst).is_ok() {
-                            copied += 1;
-                        }
+                    let dst = dest_hms.join(entry.file_name());
+                    if !dst.exists() && std::fs::copy(&src, &dst).is_ok() {
+                        copied += 1;
                     }
                 }
             }
             if copied > 0 {
-                summary
-                    .notes
-                    .push(format!("copied {copied} HMS catalog file(s) from Bambu Studio"));
+                summary.notes.push(format!(
+                    "copied {copied} HMS catalog file(s) from Bambu Studio"
+                ));
                 changed = true;
             }
         }
@@ -997,7 +995,9 @@ mod tests {
         assert_eq!(healed.user_id, "999001");
         assert!(out.join("hms/hms_action_31B.json").is_file());
         assert_eq!(
-            load_lan_codes(&out).get("31B99X123456789").map(String::as_str),
+            load_lan_codes(&out)
+                .get("31B99X123456789")
+                .map(String::as_str),
             Some("11223344")
         );
 

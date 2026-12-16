@@ -13,8 +13,8 @@ impl Gf {
         let mut exp = [0u8; 512];
         let mut log = [0usize; 256];
         let mut x: usize = 1;
-        for i in 0..255 {
-            exp[i] = x as u8;
+        for (i, slot) in exp.iter_mut().take(255).enumerate() {
+            *slot = x as u8;
             log[x] = i;
             x <<= 1;
             if x & 0x100 != 0 {

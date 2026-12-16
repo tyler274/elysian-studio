@@ -881,16 +881,14 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, PlaceholderError> {
             let mut closed = false;
             while i < b.len() {
                 if b[i] == b'\\' && i + 1 < b.len() {
-                    let esc = match b[i + 1] {
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        other => other as char,
-                    };
-                    lit.push(esc);
-                    i += 2;
+                    let next = s[i + 1..].chars().next().unwrap();
+                    lit.push(match next {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        other => other,
+                    });
+                    i += 1 + next.len_utf8();
                     continue;
                 }
                 if b[i] == b'"' {
@@ -2094,6 +2092,17 @@ mod tests {
             expand_placeholders(template, &PlaceholderContext::new()),
             template
         );
+    }
+
+    #[test]
+    fn string_literal_escaped_non_ascii_does_not_panic() {
+        let ctx = PlaceholderContext::new();
+        assert_eq!(try_expand_placeholders("{\"\\é\"}", &ctx).unwrap(), "é");
+        assert_eq!(
+            try_expand_placeholders("{\"a\\温b\"}", &ctx).unwrap(),
+            "a温b"
+        );
+        assert_eq!(try_expand_placeholders("{\"\\n\"}", &ctx).unwrap(), "\n");
     }
 
     #[test]
