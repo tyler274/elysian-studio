@@ -310,6 +310,8 @@ pub fn bind_detect(dev_ip: &str, timeout: Duration) -> Result<DetectResult, Bind
     Err(BindError::Timeout("waiting for :3000 detect reply"))
 }
 
+pub type BindStageCallback<'a> = &'a mut dyn FnMut(BindJobStage, &str);
+
 /// Account-bind a LAN printer over TCP `:3000` + cloud device-ticket validation (`bambu_network_bind`).
 pub fn bind_lan_to_account(
     api: &CloudApi,
@@ -318,7 +320,7 @@ pub fn bind_lan_to_account(
     improved: bool,
     country_code: Option<&str>,
     timeout: Duration,
-    mut on_stage: Option<&mut dyn FnMut(BindJobStage, &str)>,
+    mut on_stage: Option<BindStageCallback<'_>>,
 ) -> Result<(), BindError> {
     let mut emit = |stage: BindJobStage, msg: &str| {
         if let Some(cb) = on_stage.as_deref_mut() {
@@ -549,8 +551,14 @@ mod tests {
         assert_eq!(v["login"]["e-improved"], true);
         assert_eq!(v["login"]["tutk"], "US");
 
-        assert_eq!(my_pincode_path("A3GK8R"), "/v1/user-service/my/pincode/A3GK8R");
-        assert_eq!(my_ticket_path("ANXWGM"), "/v1/user-service/my/ticket/ANXWGM");
+        assert_eq!(
+            my_pincode_path("A3GK8R"),
+            "/v1/user-service/my/pincode/A3GK8R"
+        );
+        assert_eq!(
+            my_ticket_path("ANXWGM"),
+            "/v1/user-service/my/ticket/ANXWGM"
+        );
         assert_eq!(
             user_bind_list_path(&["31B1", "31B2"]),
             "/v1/iot-service/api/user/bind_list?dev_ids=31B1,31B2"

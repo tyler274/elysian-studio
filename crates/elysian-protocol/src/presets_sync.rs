@@ -66,11 +66,19 @@ pub fn parse_iso_utc(s: &str) -> i64 {
     let (Some(hs), Some(mis), Some(ss)) = (t_it.next(), t_it.next(), t_it.next()) else {
         return 0;
     };
-    let Ok(year) = ys.parse::<i64>() else { return 0 };
-    let Ok(month) = ms.parse::<i64>() else { return 0 };
+    let Ok(year) = ys.parse::<i64>() else {
+        return 0;
+    };
+    let Ok(month) = ms.parse::<i64>() else {
+        return 0;
+    };
     let Ok(day) = ds.parse::<i64>() else { return 0 };
-    let Ok(hour) = hs.parse::<i64>() else { return 0 };
-    let Ok(min) = mis.parse::<i64>() else { return 0 };
+    let Ok(hour) = hs.parse::<i64>() else {
+        return 0;
+    };
+    let Ok(min) = mis.parse::<i64>() else {
+        return 0;
+    };
     let Ok(sec) = ss.split('.').next().unwrap_or("0").parse::<i64>() else {
         return 0;
     };

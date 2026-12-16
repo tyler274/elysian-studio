@@ -148,8 +148,10 @@ impl AmsSlotPair {
 
     pub fn from_linear_index(idx: i32) -> Self {
         match idx {
-            254 | 255 => Self::EXTERNAL,
-            n if n < 0 => Self::AUTO,
+            // OBN issue #48 / cloud_print_test.cpp:75: negative flat indices (-1)
+            // and 254/255 map to external-spool sentinel {amsId: 255, slotId: 0}
+            // (never slotId: 255). Explicit `AmsSlotPair::AUTO` stays distinct.
+            n if n < 0 || n == 254 || n == 255 => Self::EXTERNAL,
             n => Self {
                 ams_id: n / 4,
                 slot_id: n % 4,
@@ -543,6 +545,227 @@ pub fn build_ftp_url(remote_path: &str) -> String {
     format!("ftp://{}", remote_path.trim_start_matches('/'))
 }
 
+/// Build `brtc://emmc/<name>` URL for `:6000` eMMC cache print (OBN `print_url_test.cpp`).
+pub fn build_brtc_emmc_url(remote_path: &str) -> String {
+    format!("brtc://emmc/{}", remote_path.trim_start_matches('/'))
+}
+
+/// Normalize Studio's JSON-string `ams_mapping` / `ams_mapping2` fields into camelCase
+/// `amsMapping2` for `POST /v1/user-service/my/task` (OBN `cloud_print_test.cpp:69-143`).
+///
+/// - Converts snake_case `{"ams_id":..,"slot_id":..}` to camelCase `{"amsId":..,"slotId":..}`.
+/// - Passes camelCase through verbatim.
+/// - Empty `ams_mapping2` (`""` or `"[]"`) falls back to flat `ams_mapping`.
+pub fn ams_mapping2_from_json_strings(raw_flat: &str, raw_mapping2: &str) -> Vec<Value> {
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw_mapping2) {
+        if !arr.is_empty() {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let ams_id = item
+                    .get("amsId")
+                    .or_else(|| item.get("ams_id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(255) as i32;
+                let slot_id = item
+                    .get("slotId")
+                    .or_else(|| item.get("slot_id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32;
+                out.push(json!({ "amsId": ams_id, "slotId": slot_id }));
+            }
+            return out;
+        }
+    }
+    let flat: Vec<i32> = serde_json::from_str::<Value>(raw_flat)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_i64().map(|n| n as i32))
+                .collect()
+        })
+        .unwrap_or_default();
+    ams_mapping2_for_cloud(&flat, &[])
+}
+
+/// Destination name for `start_send_gcode_to_sdcard` (OBN `remote_name_test.cpp`).
+///
+/// Uses `project_name` verbatim except replacing `/` and `\` with `_`.
+pub fn dest_name_for_send_gcode(project_name: &str) -> String {
+    project_name.replace(['/', '\\'], "_")
+}
+
+/// Remote filename for `start_local_print` / cloud FTPS leg (OBN `remote_name_test.cpp`).
+///
+/// Preference: `project_name` → `task_name` → basename of `filename` → `"print.gcode.3mf"`.
+/// Appends `.gcode.3mf` if not already present.
+pub fn pick_remote_name(project_name: &str, task_name: &str, filename: &str) -> String {
+    let raw = if !project_name.is_empty() {
+        project_name.to_string()
+    } else if !task_name.is_empty() {
+        task_name.to_string()
+    } else if !filename.is_empty() {
+        filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        return "print.gcode.3mf".to_string();
+    };
+    let clean = raw.replace(['/', '\\'], "_");
+    if clean.is_empty() {
+        "print.gcode.3mf".to_string()
+    } else if clean.ends_with(".gcode.3mf") {
+        clean
+    } else {
+        format!("{clean}.gcode.3mf")
+    }
+}
+
+/// Combine optional `ftp_folder` with `remote_name` into a normalized `/[folder/]name` path
+/// (OBN `remote_name_test.cpp`).
+pub fn build_ftp_remote_path(ftp_folder: &str, remote_name: &str) -> String {
+    let folder = ftp_folder.trim_matches('/');
+    let name = remote_name.trim_start_matches('/');
+    if folder.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{folder}/{name}")
+    }
+}
+
+/// Format upload progress matching stock hybrid MITM (`"0.0K/1.1M"`, OBN `cloud_print_test.cpp`).
+pub fn format_upload_info(done: u64, total: u64) -> String {
+    fn fmt_size(bytes: u64) -> String {
+        const MIB: f64 = 1024.0 * 1024.0;
+        const KIB: f64 = 1024.0;
+        if bytes >= 100 * 1024 {
+            format!("{:.1}M", bytes as f64 / MIB)
+        } else {
+            format!("{:.1}K", bytes as f64 / KIB)
+        }
+    }
+    format!("{}/{}", fmt_size(done), fmt_size(total))
+}
+
+/// Uppercase hex MD5 of a file on disk (empty string if unreadable, matching OBN `cloud_print_test.cpp`).
+pub fn md5_file_hex_upper(path: &std::path::Path) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => md5_hex(&bytes).to_ascii_uppercase(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Extended OBN print-routing mode (preserves [`PrintTransportPolicy`] exhaustiveness).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudPrintRouteMode {
+    CloudOnly,
+    TryLanFirst,
+    LanOnly,
+    CloudForMakerWorldOnly,
+}
+
+impl From<PrintTransportPolicy> for CloudPrintRouteMode {
+    fn from(p: PrintTransportPolicy) -> Self {
+        match p {
+            PrintTransportPolicy::CloudOnly => Self::CloudOnly,
+            PrintTransportPolicy::TryLanFirst => Self::TryLanFirst,
+            PrintTransportPolicy::LanOnly => Self::LanOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintRouteEntry {
+    StartPrint,
+    WithRecord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintRoute {
+    Local,
+    LanRecord,
+    Cloud,
+}
+
+/// Studio passes empty `comments` when no LAN attempt has failed yet; non-empty strings
+/// (`no_ip`, `low_version`, `no_sdcard`, `no_password`, `upload_failed`, `failed(-1)`) disallow
+/// the LAN step on `start_print` (OBN `print_route_test.cpp`).
+pub fn lan_step_allowed(comments: &str) -> bool {
+    comments.is_empty()
+}
+
+/// Plan ordered print routes for `start_print` / `start_local_print_with_record`
+/// matching OBN `obn::print_route::routes` (`print_route_test.cpp`).
+pub fn plan_print_routes(
+    mode: CloudPrintRouteMode,
+    entry: PrintRouteEntry,
+    lan_allowed: bool,
+) -> Vec<PrintRoute> {
+    match entry {
+        PrintRouteEntry::WithRecord => match mode {
+            CloudPrintRouteMode::CloudOnly => vec![PrintRoute::LanRecord],
+            CloudPrintRouteMode::TryLanFirst
+            | CloudPrintRouteMode::LanOnly
+            | CloudPrintRouteMode::CloudForMakerWorldOnly => vec![PrintRoute::Local],
+        },
+        PrintRouteEntry::StartPrint => {
+            if lan_allowed {
+                match mode {
+                    CloudPrintRouteMode::CloudOnly => {
+                        vec![PrintRoute::LanRecord, PrintRoute::Cloud]
+                    }
+                    CloudPrintRouteMode::TryLanFirst => vec![PrintRoute::Local, PrintRoute::Cloud],
+                    CloudPrintRouteMode::LanOnly | CloudPrintRouteMode::CloudForMakerWorldOnly => {
+                        vec![PrintRoute::Local]
+                    }
+                }
+            } else {
+                match mode {
+                    CloudPrintRouteMode::CloudOnly | CloudPrintRouteMode::TryLanFirst => {
+                        vec![PrintRoute::Cloud]
+                    }
+                    CloudPrintRouteMode::LanOnly | CloudPrintRouteMode::CloudForMakerWorldOnly => {
+                        Vec::new()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Stock ABI error codes that stop LAN→cloud fallback immediately (OBN `print_route_test.cpp`).
+pub const ERR_CANCELED: i32 = -4020;
+pub const ERR_SIGNED_ERROR: i32 = -4030;
+pub const ERR_PRINT_WR_FILE_NOT_EXIST: i32 = -1001;
+pub const ERR_PRINT_SP_FILE_NOT_EXIST: i32 = -2001;
+pub const ERR_PRINT_WR_FILE_OVER_SIZE: i32 = -1002;
+pub const ERR_PRINT_SP_FILE_OVER_SIZE: i32 = -2002;
+pub const ERR_PRINT_LP_FILE_OVER_SIZE: i32 = -3002;
+
+pub fn stops_fallback(err_code: i32) -> bool {
+    matches!(
+        err_code,
+        ERR_CANCELED
+            | ERR_SIGNED_ERROR
+            | ERR_PRINT_WR_FILE_NOT_EXIST
+            | ERR_PRINT_SP_FILE_NOT_EXIST
+            | ERR_PRINT_WR_FILE_OVER_SIZE
+            | ERR_PRINT_SP_FILE_OVER_SIZE
+            | ERR_PRINT_LP_FILE_OVER_SIZE
+    )
+}
+
+/// True when a stage callback update represents a failure (`PrintingStageERROR` or out-of-range
+/// upload progress, OBN `print_route_test.cpp`).
+pub fn is_error_stage_update(stage: CloudPrintStage, progress: i32) -> bool {
+    matches!(stage, CloudPrintStage::Error)
+        || (matches!(stage, CloudPrintStage::Upload) && !(0..=100).contains(&progress))
+}
+
+pub type StageCallback<'a> = &'a mut dyn FnMut(CloudPrintStage, u8, &str);
+
 /// Build a full stock-parity MQTT `project_file` JSON payload for LAN / BRTC / SD-card prints.
 pub fn build_project_file_payload(
     sequence_id: u64,
@@ -555,7 +778,10 @@ pub fn build_project_file_payload(
     let mut print = serde_json::Map::new();
     print.insert("sequence_id".into(), json!(sequence_id.to_string()));
     print.insert("command".into(), json!("project_file"));
-    print.insert("param".into(), json!(format!("Metadata/plate_{plate}.gcode")));
+    print.insert(
+        "param".into(),
+        json!(format!("Metadata/plate_{plate}.gcode")),
+    );
     print.insert("project_id".into(), json!("0"));
     print.insert("profile_id".into(), json!("0"));
     print.insert("task_id".into(), json!("0"));
@@ -640,7 +866,7 @@ pub fn execute_cloud_print(
     params: &CloudPrintParams,
     main_3mf: &[u8],
     config_3mf: Option<&[u8]>,
-    mut on_stage: Option<&mut dyn FnMut(CloudPrintStage, u8, &str)>,
+    mut on_stage: Option<StageCallback<'_>>,
     cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<CloudPrintOutcome, CloudApiError> {
     if main_3mf.is_empty() {
@@ -722,10 +948,7 @@ pub fn execute_cloud_print(
         for _ in 0..20 {
             check_cancel()?;
             if let Ok(resp) = api.send_json("GET", &poll_path, None) {
-                let msg = resp
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let msg = resp.get("message").and_then(Value::as_str).unwrap_or("");
                 if msg == "success" {
                     settled = true;
                     break;
@@ -904,8 +1127,13 @@ async fn run_lan_print(
 
     let (used_transport, url) = match transport {
         LanUploadTransport::Brtc6000 => {
-            match upload_via_tunnel6000(&lan.host, &lan.access_code, &lan.serial, &remote_name, main_3mf)
-            {
+            match upload_via_tunnel6000(
+                &lan.host,
+                &lan.access_code,
+                &lan.serial,
+                &remote_name,
+                main_3mf,
+            ) {
                 Ok(brtc_url) => (LanUploadTransport::Brtc6000, brtc_url),
                 Err(err) => {
                     tracing::warn!(
@@ -1009,9 +1237,10 @@ async fn ensure_app_cert_if_secured(lan: &LanBackend, secured: bool) -> Result<(
 
 fn load_or_peek_device_cert(lan: &LanBackend) -> Option<String> {
     if !lan.serial.is_empty() {
-        if let Ok(Some(pem)) =
-            crate::credentials::load_device_cert(crate::credentials::default_config_dir(), &lan.serial)
-        {
+        if let Ok(Some(pem)) = crate::credentials::load_device_cert(
+            crate::credentials::default_config_dir(),
+            &lan.serial,
+        ) {
             return Some(pem);
         }
     }
@@ -1061,19 +1290,21 @@ mod tests {
 
     #[test]
     fn create_task_body_matches_stock_cloud_and_lan_modes() {
-        let mut p = CloudPrintParams::default();
-        p.dev_id = "31B800000000001".into();
-        p.project_name = "Benchy".into();
-        p.plate_index = 1;
-        p.use_ams = true;
-        p.ams_mapping = vec![0, 254, -1, 5];
-        p.nozzle_mapping = vec![0, 1];
-        p.bed_type = "textured_plate".into();
-        p.ext_change_assist = true;
-        p.timelapse_use_internal = true;
-        p.extrude_cali_manual_mode = Some(1);
-        p.queue_plate_id = Some(9_988_776_655);
-        p.svc_context = "ctx-abc".into();
+        let p = CloudPrintParams {
+            dev_id: "31B800000000001".into(),
+            project_name: "Benchy".into(),
+            plate_index: 1,
+            use_ams: true,
+            ams_mapping: vec![0, 254, -1, 5],
+            nozzle_mapping: vec![0, 1],
+            bed_type: "textured_plate".into(),
+            ext_change_assist: true,
+            timelapse_use_internal: true,
+            extrude_cali_manual_mode: Some(1),
+            queue_plate_id: Some(9_988_776_655),
+            svc_context: "ctx-abc".into(),
+            ..CloudPrintParams::default()
+        };
 
         let info = ProjectInfo {
             project_id: "111".into(),
@@ -1099,15 +1330,17 @@ mod tests {
             json!([
                 {"amsId": 0, "slotId": 0},
                 {"amsId": 255, "slotId": 0},
-                {"amsId": 255, "slotId": 255},
+                {"amsId": 255, "slotId": 0},
                 {"amsId": 1, "slotId": 1},
             ])
         );
 
         // LAN mode omits amsMapping/amsMapping2 when empty
-        let mut lan_p = CloudPrintParams::default();
-        lan_p.dev_id = "31B800000000001".into();
-        lan_p.use_lan_channel = true;
+        let lan_p = CloudPrintParams {
+            dev_id: "31B800000000001".into(),
+            use_lan_channel: true,
+            ..CloudPrintParams::default()
+        };
         let lan_body = build_create_task_body(&lan_p, &info);
         assert_eq!(lan_body["mode"], "lan_file");
         assert!(lan_body.get("amsMapping").is_none());
@@ -1127,11 +1360,13 @@ mod tests {
             "file:///nonexistent_dryrun.gcode.3mf"
         );
 
-        let mut p = CloudPrintParams::default();
-        p.project_name = "dryrun".into();
-        p.plate_index = 2;
-        p.use_ams = true;
-        p.ams_mapping = vec![0, 254, -1];
+        let p = CloudPrintParams {
+            project_name: "dryrun".into(),
+            plate_index: 2,
+            use_ams: true,
+            ams_mapping: vec![0, 254, -1],
+            ..CloudPrintParams::default()
+        };
         let payload = build_sdcard_print_payload(20005, &p, "/nonexistent_dryrun.gcode.3mf");
         let v: Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(v["print"]["command"], "project_file");
@@ -1143,7 +1378,7 @@ mod tests {
             json!([
                 {"ams_id": 0, "slot_id": 0},
                 {"ams_id": 255, "slot_id": 0},
-                {"ams_id": 255, "slot_id": 255}
+                {"ams_id": 255, "slot_id": 0}
             ])
         );
 
@@ -1161,8 +1396,17 @@ mod tests {
             LanUploadTransport::Ftps990
         );
 
-        assert_eq!(PrintTransportPolicy::parse("lan_only"), PrintTransportPolicy::LanOnly);
-        assert_eq!(PrintTransportPolicy::parse("cloud_only"), PrintTransportPolicy::CloudOnly);
-        assert_eq!(PrintTransportPolicy::parse("try_lan_first"), PrintTransportPolicy::TryLanFirst);
+        assert_eq!(
+            PrintTransportPolicy::parse("lan_only"),
+            PrintTransportPolicy::LanOnly
+        );
+        assert_eq!(
+            PrintTransportPolicy::parse("cloud_only"),
+            PrintTransportPolicy::CloudOnly
+        );
+        assert_eq!(
+            PrintTransportPolicy::parse("try_lan_first"),
+            PrintTransportPolicy::TryLanFirst
+        );
     }
 }

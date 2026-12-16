@@ -324,7 +324,7 @@ fn scan_key_from_prime_limbs(data: &[u8], want: &rsa::RsaPublicKey) -> Option<St
     let n = want.n();
     let e = want.e();
     let half_bits = n.bits().saturating_add(1) / 2;
-    let p_len = ((half_bits + 7) / 8) as usize;
+    let p_len = half_bits.div_ceil(8);
     if p_len < 32 || data.len() < p_len {
         return None;
     }
@@ -368,7 +368,7 @@ fn try_prime_windows(
             BigUint::from_bytes_be(raw)
         };
         if p.bits() >= min_bits
-            && &p > &BigUint::from(2u32)
+            && p > BigUint::from(2u32)
             && p != *n
             && n % &p == BigUint::from(0u32)
         {

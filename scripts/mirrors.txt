@@ -1,0 +1,15 @@
+# Mirror targets for scripts/mirror-push.sh: `name url` per line.
+# GitHub (tyler274/elysian-studio) is canonical; only main and tags are mirrored.
+codeberg  git@codeberg.org:tyler274/elysian-studio.git
+gitea     git@gitea.com:tyler274/elysian-studio.git
+atomgit   git@gitcode.com:lulucotrigger/elysian-studio.git
+gitlab    git@gitlab.com:tp139/elysian-studio.git
+codefloe  git@codefloe.com:tyler274/elysian-studio.git
+rhost     ssh://git@forge.rhost.rw:2222/tyler274/elysian-studio.git
+
+# Tentative: accounts/repos not confirmed yet. Before enabling one, confirm the
+# URL and add its host key to scripts/mirror_known_hosts.
+# mih       ssh://git@git-ssh.mzansi-innovation-hub.co.za:222/tyler274/elysian-studio.git  # Forgejo, ZA; self-hosted, spam-heavy
+# bolha     git@bolha.dev:tyler274/elysian-studio.git
+# bitbucket git@ssh.bitbucket.org:tyler274/elysian-studio.git  # needs Bitbucket workspace tyler274 (user must accept Atlassian Customer Agreement)
+# framagit  git@framagit.org:tyler274/elysian-studio.git  # unreachable from dev machine as of 2026-12

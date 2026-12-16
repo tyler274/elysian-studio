@@ -171,9 +171,10 @@ pub fn merge_push_status_json(acc: &mut Map<String, Value>, incoming: &Value) ->
     if cmd.is_some() && cmd != Some("push_status") {
         return None;
     }
-    let msg_kind = print
-        .get("msg")
-        .and_then(|m| m.as_u64().or_else(|| m.as_str().and_then(|s| s.parse().ok())));
+    let msg_kind = print.get("msg").and_then(|m| {
+        m.as_u64()
+            .or_else(|| m.as_str().and_then(|s| s.parse().ok()))
+    });
     let is_full = msg_kind == Some(0)
         || (msg_kind.is_none()
             && print.contains_key("gcode_state")
@@ -551,7 +552,12 @@ pub async fn publish_raw_with_tls(
         .map_err(|err| MqttSessionError::Message(err.to_string()))?;
 
     let flush_only = wait_report.is_zero();
-    let deadline = Instant::now() + if flush_only { Duration::from_secs(2) } else { wait_report };
+    let deadline = Instant::now()
+        + if flush_only {
+            Duration::from_secs(2)
+        } else {
+            wait_report
+        };
     let mut last_reply = None;
     let res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
         loop {
@@ -585,7 +591,9 @@ pub async fn publish_raw_with_tls(
 
 pub(crate) fn extract_sequence_id(payload: &str) -> Option<String> {
     let v: Value = serde_json::from_str(payload).ok()?;
-    for key in ["print", "upgrade", "liveview", "security", "system", "info", "pushing", "camera", "xcam"] {
+    for key in [
+        "print", "upgrade", "liveview", "security", "system", "info", "pushing", "camera", "xcam",
+    ] {
         if let Some(seq) = v.get(key).and_then(|o| o.get("sequence_id")) {
             if let Some(s) = seq.as_str() {
                 if !s.is_empty() {
@@ -601,8 +609,14 @@ pub(crate) fn extract_sequence_id(payload: &str) -> Option<String> {
 
 pub(crate) fn extract_command_name(payload: &str) -> Option<String> {
     let v: Value = serde_json::from_str(payload).ok()?;
-    for key in ["print", "upgrade", "liveview", "security", "system", "info", "pushing", "camera", "xcam"] {
-        if let Some(cmd) = v.get(key).and_then(|o| o.get("command")).and_then(Value::as_str) {
+    for key in [
+        "print", "upgrade", "liveview", "security", "system", "info", "pushing", "camera", "xcam",
+    ] {
+        if let Some(cmd) = v
+            .get(key)
+            .and_then(|o| o.get("command"))
+            .and_then(Value::as_str)
+        {
             if !cmd.is_empty() {
                 return Some(cmd.to_string());
             }
@@ -613,18 +627,11 @@ pub(crate) fn extract_command_name(payload: &str) -> Option<String> {
 
 /// True when `body` is a command ack/error matching `sent_seq`/`sent_cmd` (never an
 /// ambient `push_status` telemetry frame, which carries `"print_error": 0`).
-pub(crate) fn is_command_reply(
-    body: &str,
-    sent_seq: Option<&str>,
-    sent_cmd: Option<&str>,
-) -> bool {
+pub(crate) fn is_command_reply(body: &str, sent_seq: Option<&str>, sent_cmd: Option<&str>) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return false;
     };
-    let is_push_status = v
-        .pointer("/print/command")
-        .and_then(Value::as_str)
-        == Some("push_status");
+    let is_push_status = v.pointer("/print/command").and_then(Value::as_str) == Some("push_status");
     if is_push_status {
         return sent_cmd == Some("pushall");
     }
@@ -664,13 +671,20 @@ mod tests {
         assert!(!report_needs_cert_install(unsigned));
 
         let no_cert = r#"{"print":{"command":"pause","err_code":84033545,"reason":"need reset device pub key","sequence_id":"20002"}}"#;
-        assert_eq!(report_error_code(no_cert), Some(MQTT_ERR_CERT_NOT_INSTALLED));
+        assert_eq!(
+            report_error_code(no_cert),
+            Some(MQTT_ERR_CERT_NOT_INSTALLED)
+        );
         assert!(report_rejected(no_cert));
         assert!(report_needs_cert_install(no_cert));
 
         let push = r#"{"print":{"command":"push_status","print_error":0,"gcode_state":"IDLE"}}"#;
         assert!(!report_rejected(push));
-        assert!(!is_command_reply(push, Some("20001"), Some("app_cert_install")));
+        assert!(!is_command_reply(
+            push,
+            Some("20001"),
+            Some("app_cert_install")
+        ));
     }
 
     #[test]
@@ -721,6 +735,10 @@ mod tests {
         assert!(is_command_reply(ack, Some("20010"), Some("pause")));
 
         let cert = r#"{"security":{"command":"app_cert_install","printer_cert":"-----BEGIN CERTIFICATE-----\n...","result":"SUCCESS","sequence_id":"20011"}}"#;
-        assert!(is_command_reply(cert, Some("20011"), Some("app_cert_install")));
+        assert!(is_command_reply(
+            cert,
+            Some("20011"),
+            Some("app_cert_install")
+        ));
     }
 }

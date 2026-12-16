@@ -274,11 +274,8 @@ pub fn stream_ttcode_frames_with_opts(
         }
         CameraProto::Tutk => {
             if let Some(hook) = readiness_hook {
-                let status = wait_for_tutk_ready(
-                    Duration::from_secs(5),
-                    Duration::from_millis(100),
-                    hook,
-                );
+                let status =
+                    wait_for_tutk_ready(Duration::from_secs(5), Duration::from_millis(100), hook);
                 tracing::debug!(
                     target: "elysian_protocol::tutk",
                     readiness = ?status,
@@ -478,10 +475,7 @@ fn connect_tutk_ctrl_ready(
     }
     let params = TutkSessionParams::from_creds(creds, lan_hint)?;
     let mut sess = TutkSession::connect(params, TutkMode::Ctrl, cancelled)?;
-    while !sess.is_ready()
-        && Instant::now() < deadline
-        && !cancelled.load(Ordering::Relaxed)
-    {
+    while !sess.is_ready() && Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
         let step = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(100));
@@ -616,8 +610,13 @@ pub fn tutk_request_media_ability(
     let seq = 1u32;
     let payload = wrap_ctrl_json(&build_media_ability_req(seq, 3));
     sess.send_ctrl(&payload)?;
-    let (reply, _) =
-        recv_tutk_ctrl_matching(&mut sess, CMD_REQUEST_MEDIA_ABILITY, seq, deadline, &cancelled)?;
+    let (reply, _) = recv_tutk_ctrl_matching(
+        &mut sess,
+        CMD_REQUEST_MEDIA_ABILITY,
+        seq,
+        deadline,
+        &cancelled,
+    )?;
     parse_media_ability_reply(&reply).map_err(|e| CameraError::Message(e.to_string()))
 }
 
@@ -636,8 +635,7 @@ pub fn tutk_list_files(
     let seq = 1u32;
     let payload = wrap_ctrl_json(&build_list_info_req(seq, file_type, storage));
     sess.send_ctrl(&payload)?;
-    let (reply, _) =
-        recv_tutk_ctrl_matching(&mut sess, CMD_LIST_INFO, seq, deadline, &cancelled)?;
+    let (reply, _) = recv_tutk_ctrl_matching(&mut sess, CMD_LIST_INFO, seq, deadline, &cancelled)?;
     let entries =
         parse_list_info_reply(&reply, storage).map_err(|e| CameraError::Message(e.to_string()))?;
     Ok(filter_entries_by_storage(entries, storage))
@@ -663,13 +661,7 @@ pub fn tutk_download_file(
     } else {
         None
     };
-    let req = build_file_download_req(
-        seq,
-        path_or_name,
-        0,
-        None,
-        mem_param.as_ref().map(Vec::len),
-    );
+    let req = build_file_download_req(seq, path_or_name, 0, None, mem_param.as_ref().map(Vec::len));
     let payload = match mem_param.as_deref() {
         Some(p) => wrap_ctrl_json_with_binary(&req, p),
         None => wrap_ctrl_json(&req),
@@ -705,13 +697,7 @@ pub fn tutk_download_project_file(
     let mut sess = connect_tutk_ctrl_ready(creds, lan_hint, deadline, &cancelled)?;
     let seq = 1u32;
     let mem_param = build_mem_download_param(seq, file_rel_path);
-    let req = build_file_download_req(
-        seq,
-        PROJECT_FILE_MEM_PATH,
-        0,
-        None,
-        Some(mem_param.len()),
-    );
+    let req = build_file_download_req(seq, PROJECT_FILE_MEM_PATH, 0, None, Some(mem_param.len()));
     let payload = wrap_ctrl_json_with_binary(&req, &mem_param);
     sess.send_ctrl(&payload)?;
 
@@ -761,9 +747,7 @@ mod tests {
         assert!(iotc_masters("cn")
             .iter()
             .any(|h| h.contains("kalay.net.cn")));
-        assert!(iotc_masters("us")
-            .iter()
-            .any(|h| *h == "m1.iotcplatform.com"));
+        assert!(iotc_masters("us").contains(&"m1.iotcplatform.com"));
     }
 
     #[test]
@@ -874,7 +858,10 @@ mod tests {
             "result": RESULT_CONTINUE,
             "reply": {"mem_dl_param_size": 12, "total": body.len(), "size": 0}
         });
-        assert!(matches!(acc.feed(&f1, br#"{"result":0}"#).unwrap(), DownloadStep::Continue));
+        assert!(matches!(
+            acc.feed(&f1, br#"{"result":0}"#).unwrap(),
+            DownloadStep::Continue
+        ));
 
         let f2 = serde_json::json!({
             "cmdtype": CMD_FILE_DOWNLOAD,
@@ -882,7 +869,10 @@ mod tests {
             "result": RESULT_CONTINUE,
             "reply": {"offset": 0, "size": 10, "total": body.len()}
         });
-        assert!(matches!(acc.feed(&f2, &body[..10]).unwrap(), DownloadStep::Continue));
+        assert!(matches!(
+            acc.feed(&f2, &body[..10]).unwrap(),
+            DownloadStep::Continue
+        ));
 
         let f3 = serde_json::json!({
             "cmdtype": CMD_FILE_DOWNLOAD,
@@ -958,8 +948,12 @@ mod tests {
 
         let dir = default_config_dir();
         let session = load_cloud_session(&dir).expect("load cloud session");
-        let mut api = CloudApi::new(&session.region, &session.access_token, &session.refresh_token)
-            .with_user_id(&session.user_id);
+        let mut api = CloudApi::new(
+            &session.region,
+            &session.access_token,
+            &session.refresh_token,
+        )
+        .with_user_id(&session.user_id);
         let devs = api.with_retry(|a| a.list_devices()).expect("list_devices");
         let serial = camera_serial_from_bind(&session.serial, &devs);
         let fw = devs
@@ -978,7 +972,11 @@ mod tests {
             .with_retry(|a| {
                 a.mint_camera_creds_with(
                     &serial,
-                    if fw.is_empty() { None } else { Some(fw.as_str()) },
+                    if fw.is_empty() {
+                        None
+                    } else {
+                        Some(fw.as_str())
+                    },
                 )
             })
             .expect("mint_camera_creds_with");
@@ -995,8 +993,14 @@ mod tests {
 
         for (label, mode) in [
             ("TEST 1: Auto (LAN+Cloud race)", TutkPathMode::Auto),
-            ("TEST 2: Forced Pure Cloud (CloudOnly, no LAN :32761)", TutkPathMode::CloudOnly),
-            ("TEST 3: Forced Pure Cloud Relay (RelayOnly, :3478 only)", TutkPathMode::RelayOnly),
+            (
+                "TEST 2: Forced Pure Cloud (CloudOnly, no LAN :32761)",
+                TutkPathMode::CloudOnly,
+            ),
+            (
+                "TEST 3: Forced Pure Cloud Relay (RelayOnly, :3478 only)",
+                TutkPathMode::RelayOnly,
+            ),
         ] {
             eprintln!("\n=== {label} (5s continuous) ===");
             let t0 = Instant::now();
@@ -1028,7 +1032,10 @@ mod tests {
                 last_stats.frames_dropped,
             );
             assert!(res.is_ok(), "{label} failed: {res:?}");
-            assert!(decoded >= 30, "{label} delivered only {decoded} frames (need >= 30)");
+            assert!(
+                decoded >= 30,
+                "{label} delivered only {decoded} frames (need >= 30)"
+            );
             if mode == TutkPathMode::RelayOnly {
                 assert_eq!(
                     last_stats.transport,
@@ -1040,7 +1047,10 @@ mod tests {
                 assert!(
                     matches!(
                         last_stats.transport,
-                        Some(crate::camera::CameraTransport::TutkP2p | crate::camera::CameraTransport::TutkRelay)
+                        Some(
+                            crate::camera::CameraTransport::TutkP2p
+                                | crate::camera::CameraTransport::TutkRelay
+                        )
                     ),
                     "CloudOnly must not use LAN broadcast"
                 );

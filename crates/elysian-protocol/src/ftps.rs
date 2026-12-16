@@ -92,18 +92,191 @@ fn strip_code(line: &str) -> String {
     }
 }
 
-/// Parse `227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)` and return the data port.
-pub fn parse_pasv_port(body: &str) -> Option<u16> {
+/// Parsed FTPS `LIST` directory entry (OBN `ftps_parse.hpp` / `ftps_parse_test.cpp`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FtpsEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+fn parse_strict_u8(raw: &str) -> Option<u8> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 3 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Reject leading-zero octal-like forms such as "0255" (allow "0" itself).
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<u8>().ok()
+}
+
+/// Parse `227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)` strictly (OBN `ftps_parse_test.cpp`).
+///
+/// Rejects out-of-range octets, negative values, octal-like leading zeros, wrong tuple length,
+/// reversed parentheses, and port `0`.
+pub fn parse_pasv_reply(body: &str) -> Option<([u8; 4], u16)> {
     let start = body.find('(')?;
     let end = body[start + 1..].find(')')? + start + 1;
     let inner = &body[start + 1..end];
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    let parts: Vec<&str> = inner.split(',').collect();
     if parts.len() != 6 {
         return None;
     }
-    let p1: u16 = parts[4].parse().ok()?;
-    let p2: u16 = parts[5].parse().ok()?;
-    Some(p1 * 256 + p2)
+    let h = [
+        parse_strict_u8(parts[0])?,
+        parse_strict_u8(parts[1])?,
+        parse_strict_u8(parts[2])?,
+        parse_strict_u8(parts[3])?,
+    ];
+    let p1 = u16::from(parse_strict_u8(parts[4])?);
+    let p2 = u16::from(parse_strict_u8(parts[5])?);
+    let port = p1 * 256 + p2;
+    if port == 0 {
+        return None;
+    }
+    Some((h, port))
+}
+
+/// Parse `227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)` and return the data port.
+pub fn parse_pasv_port(body: &str) -> Option<u16> {
+    parse_pasv_reply(body).map(|(_, port)| port)
+}
+
+fn month_from_abbr(m: &str) -> Option<u32> {
+    match m {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Howard Hinnant's civil-date-to-days-since-1970-01-01 (pure arithmetic, UTC).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn utc_timestamp(year: i64, month: u32, day: u32, hour: u32, min: u32) -> u64 {
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(min) * 60;
+    secs.max(0) as u64
+}
+
+/// Parse one Unix-style FTPS `LIST` line (`Mon DD YYYY` or `Mon DD HH:MM`) deterministically
+/// relative to `now_utc` (OBN `ftps_parse_test.cpp`).
+pub fn parse_ls_line(line: &str, now_utc: i64) -> Option<FtpsEntry> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let first_ch = line.chars().next()?;
+    if !matches!(first_ch, '-' | 'd' | 'l' | 'b' | 'c' | 'p' | 's') {
+        return None;
+    }
+    let is_dir = first_ch == 'd';
+    let is_symlink = first_ch == 'l';
+
+    // Walk 8 whitespace-delimited fields: perms, links, uid, gid, size, mon, day, year_or_hhmm.
+    // The filename begins immediately after the single whitespace run following field 8.
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut fields: [&str; 8] = [""; 8];
+    for slot in &mut fields {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        *slot = &line[start..i];
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+
+    let size: u64 = fields[4].parse().ok()?;
+    let month = month_from_abbr(fields[5])?;
+    let day: u32 = fields[6].parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let mtime = if let Some((hh, mm)) = fields[7].split_once(':') {
+        let hour: u32 = hh.parse().ok()?;
+        let min: u32 = mm.parse().ok()?;
+        if hour > 23 || min > 59 {
+            return None;
+        }
+        let (now_year, _, _) = civil_from_days(now_utc.div_euclid(86_400));
+        let mut ts = utc_timestamp(now_year, month, day, hour, min) as i64;
+        // Standard Unix `ls` rule: timestamps > ~6 months in the future belong to last year.
+        const SIX_MONTHS_SECS: i64 = 183 * 86_400;
+        if ts - now_utc > SIX_MONTHS_SECS {
+            ts = utc_timestamp(now_year - 1, month, day, hour, min) as i64;
+        }
+        ts.max(0) as u64
+    } else {
+        let year: i64 = fields[7].parse().ok()?;
+        if !(1970..=9999).contains(&year) {
+            return None;
+        }
+        utc_timestamp(year, month, day, 0, 0)
+    };
+
+    let raw_name = &line[i..];
+    let name = if is_symlink {
+        raw_name
+            .split_once(" -> ")
+            .map(|(n, _)| n)
+            .unwrap_or(raw_name)
+    } else {
+        raw_name
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(FtpsEntry {
+        name: name.to_string(),
+        is_dir,
+        size,
+        mtime,
+    })
 }
 
 fn connect_tls(
