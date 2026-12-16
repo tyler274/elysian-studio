@@ -60,9 +60,11 @@
             ./Cargo.lock
             ./.cargo
             ./crates
+            ./vendor
             ./scripts
             ./resources
             ./tests
+            ./deny.toml
             ./rust-toolchain.toml
             ./LICENSE
             ./README.md
@@ -73,9 +75,7 @@
         cp -a "${elymalloc}/rust" "$NIX_BUILD_TOP/mimalloc/rust"
         chmod -R u+w "$NIX_BUILD_TOP/mimalloc"
       '';
-    in
-    {
-      packages = forAllSystems (
+      mkBuildEnv =
         system:
         let
           pkgs = pkgsFor system;
@@ -94,6 +94,8 @@
             libxi
             libxrandr
           ];
+          # Include libstdc++.so.6 for native C++ deps (e.g. openh264 in elysian-protocol).
+          runtimeLibs = gpuLibs ++ [ pkgs.stdenv.cc.cc.lib ];
           common = {
             pname = "elysian-studio";
             version = "0.1.0";
@@ -115,7 +117,38 @@
               PKG_CONFIG_PATH = "${pkgs.vulkan-loader.dev}/lib/pkgconfig";
             };
             postUnpack = placeMimalloc;
+            preCheck = ''
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              # Work around #31: ElyLD currently misaligns .rodata.cst32 on x86_64 AVX2
+              # (crc32fast::calculate_avx2 / sha2::sha512_compress_x86_64_avx2).
+              export ELYSIAN_USE_SYSTEM_LD=1
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            '';
           };
+        in
+        {
+          inherit
+            pkgs
+            rust
+            rustPlatform
+            gpuLibs
+            runtimeLibs
+            common
+            ;
+        };
+    in
+    {
+      packages = forAllSystems (
+        system:
+        let
+          env = mkBuildEnv system;
+          inherit (env)
+            pkgs
+            rustPlatform
+            runtimeLibs
+            common
+            ;
           wrapVulkan =
             drv:
             drv.overrideAttrs (old: {
@@ -124,7 +157,7 @@
                   wrapProgram "$bin" \
                     --set WGPU_BACKEND vulkan \
                     --set LIB_VULKAN_PATH ${pkgs.vulkan-loader}/lib \
-                    --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath gpuLibs} \
+                    --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs} \
                     --prefix LD_LIBRARY_PATH : /run/opengl-driver/lib \
                     --prefix XDG_DATA_DIRS : /run/opengl-driver/share \
                     --prefix XDG_DATA_DIRS : "$out/share"
@@ -145,12 +178,7 @@
                   "elysian-vmp-dump"
                 ];
                 cargoTestFlags = [
-                  "-p"
-                  "elysian-cli"
-                  "-p"
-                  "elysian-geom"
-                  "-p"
-                  "elysian-slicer"
+                  "--workspace"
                 ];
                 doCheck = true;
               }
@@ -181,22 +209,68 @@
         }
       );
 
+      checks = forAllSystems (
+        system:
+        let
+          env = mkBuildEnv system;
+          inherit (env)
+            pkgs
+            rust
+            rustPlatform
+            common
+            ;
+        in
+        {
+          workspace-tests = rustPlatform.buildRustPackage (
+            common
+            // {
+              pname = "elysian-studio-workspace-tests";
+              dontBuild = true;
+              doCheck = true;
+              cargoTestFlags = [
+                "--workspace"
+              ];
+              installPhase = ''
+                touch "$out"
+              '';
+              dontFixup = true;
+            }
+          );
+
+          clippy = rustPlatform.buildRustPackage (
+            common
+            // {
+              pname = "elysian-studio-clippy";
+              doCheck = false;
+              buildPhase = ''
+                runHook preBuild
+                cargo clippy --workspace --all-targets --offline -- -D warnings
+                runHook postBuild
+              '';
+              installPhase = ''
+                touch "$out"
+              '';
+              dontFixup = true;
+            }
+          );
+
+          fmt = pkgs.runCommand "elysian-studio-fmt" { nativeBuildInputs = [ rust ]; } ''
+            find ${srcFor pkgs}/crates -name '*.rs' -print0 \
+              | xargs -0 rustfmt --edition 2021 --check
+            touch "$out"
+          '';
+        }
+      );
+
       devShells = forAllSystems (
         system:
         let
-          pkgs = pkgsFor system;
-          rust = rustFor pkgs;
-          gpuLibs = with pkgs; [
-            vulkan-loader
-            wayland
-            libxkbcommon
-            libGL
-            libx11
-            libxcursor
-            libxi
-            libxrandr
-            pkg-config
-            openssl
+          env = mkBuildEnv system;
+          inherit (env) pkgs rust gpuLibs;
+          devLibs = gpuLibs ++ [
+            pkgs.pkg-config
+            pkgs.openssl
+            pkgs.stdenv.cc.cc.lib
           ];
         in
         {
@@ -215,11 +289,14 @@
               pkgs.shellcheck
               pkgs.actionlint
             ]
-            ++ gpuLibs;
+            ++ gpuLibs
+            ++ [
+              pkgs.openssl
+            ];
             WGPU_BACKEND = "vulkan";
             LIB_VULKAN_PATH = "${pkgs.vulkan-loader}/lib";
             PKG_CONFIG_PATH = "${pkgs.vulkan-loader.dev}/lib/pkgconfig";
-            LD_LIBRARY_PATH = "${pkgs.lib.makeLibraryPath gpuLibs}:/run/opengl-driver/lib";
+            LD_LIBRARY_PATH = "${pkgs.lib.makeLibraryPath devLibs}:/run/opengl-driver/lib";
             # Prefer the proprietary ICD when the host has it (NixOS NVIDIA).
             # Mesa nouveau/lvp JSONs sit in the same directory otherwise.
             VK_ICD_FILENAMES = "/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json";

@@ -1,6 +1,15 @@
-# Link with ElyLD (github.com/tyler274/ElyLD on PATH, sibling, or nix develop).
-# rustc 1.90+ defaults to rust-lld on this target; disable it so cc's -B path
-# is used. GCC 15 has no -fuse-ld=elyld; -B makes cc exec scripts/wild-bin/ld.
+# Link with ElyLD (github.com/tyler274/ElyLD on PATH, sibling, or nix develop)
+# when available; scripts/wild-bin/ld falls back gracefully to system lld/ld
+# on CI runners (e.g. ubuntu-latest) and hosts where ElyLD is not installed.
+#
+# rustc 1.90+ defaults to rust-lld on Linux; disable it so cc's -B path
+# invokes scripts/wild-bin/ld. GCC 15 has no -fuse-ld=elyld, so -B is used.
+#
+# Known issue (#31): ElyLD currently misaligns `.rodata.cst32` sections on
+# x86_64 AVX2 codepaths (e.g. `crc32fast::calculate_avx2`,
+# `sha2::sha512_compress_x86_64_avx2`), causing SIGSEGV on `vmovaps`.
+# Set `ELYSIAN_USE_SYSTEM_LD=1` (or `ELYSIAN_LINKER=lld` / `bfd`) to bypass
+# ElyLD and link with the system linker without overriding rustflags.
 [target.x86_64-unknown-linux-gnu]
 linker = "cc"
 rustflags = [

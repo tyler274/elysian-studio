@@ -1,0 +1,183 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: Format check (crates/)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check workspace formatting (scoped to crates/, excluding ../mimalloc)
+        run: |
+          find crates -name '*.rs' -print0 \
+            | xargs -0 rustfmt --edition 2021 --check
+
+  deny:
+    name: Cargo deny (licenses, bans, sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: elysian-studio
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          path: elysian-studio
+          persist-credentials: false
+          submodules: false
+
+      - name: Checkout sibling ElyMalloc (../mimalloc)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: tyler274/ElyMalloc
+          path: mimalloc
+          persist-credentials: false
+          submodules: false
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      # Advisories are tracked in deny.toml for a follow-up Cargo.toml/Cargo.lock PR;
+      # enforce licenses, bans, and sources with zero warnings today.
+      - name: Run cargo deny check
+        run: cargo deny check -D warnings licenses bans sources
+
+  clippy-and-test:
+    name: Clippy, workspace tests & headless UI parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: elysian-studio
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          path: elysian-studio
+          persist-credentials: false
+          submodules: false
+
+      - name: Checkout sibling ElyMalloc (../mimalloc)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: tyler274/ElyMalloc
+          path: mimalloc
+          persist-credentials: false
+          submodules: false
+
+      - name: Fetch LFS fixture used by oracle_harness
+        run: git lfs pull --include "tests/eous/*.3mf"
+
+      - name: Checkout upstream BambuStudio profiles (pinned)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: bambulab/BambuStudio
+          ref: 79df7ae309be398ed30c9f397c13c9911c2edc57
+          path: BambuStudio
+          persist-credentials: false
+          submodules: false
+          sparse-checkout: resources/profiles
+          sparse-checkout-cone-mode: true
+
+      - name: Install system & Mesa lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libgl-dev \
+            lld \
+            nasm \
+            mesa-vulkan-drivers
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "elysian-studio -> target"
+
+      - name: Clippy (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace unit, doc & CLI binary tests (clean HOME)
+        run: |
+          export HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          cargo test --workspace --lib
+          cargo test --workspace --doc
+          cargo test -p elysian-cli --bins
+
+      - name: Oracle harness & upstream / OBN conformance suites (clean HOME)
+        run: |
+          export HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          cargo test -p elysian-cli --test oracle_harness
+          cargo test -p elysian-geom --test upstream_geom
+          cargo test -p elysian-config --test upstream_config
+          cargo test -p elysian-io --test upstream_io
+          cargo test -p elysian-model --test upstream_model
+          cargo test -p elysian-slicer --test upstream_fff --test upstream_filament_group
+          cargo test -p elysian-gcode --test upstream_gcode
+          cargo test -p elysian-protocol \
+            --test conformance_fila_manager \
+            --test conformance_obn_cloud \
+            --test conformance_obn_transport
+
+      - name: Headless UI parity suites (Mesa lavapipe + clean HOME)
+        run: |
+          LVP_ICD="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)"
+          if [ -z "$LVP_ICD" ]; then
+            echo "Mesa lavapipe ICD not found under /usr/share/vulkan/icd.d/" >&2
+            exit 1
+          fi
+          export WGPU_BACKEND=vulkan
+          export VK_ICD_FILENAMES="$LVP_ICD"
+          export VK_DRIVER_FILES="$LVP_ICD"
+          export HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          cargo test -p elysian-ui --test ux_parity_exercise --test ux_device_e2e
