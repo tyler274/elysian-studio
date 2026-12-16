@@ -168,7 +168,7 @@ jobs:
 
       - name: Headless UI parity suites (Mesa lavapipe + clean HOME)
         run: |
-          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json | head -n 1)"
+          LVP_ICD="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)"
           if [ -z "$LVP_ICD" ]; then
             echo "Mesa lavapipe ICD not found under /usr/share/vulkan/icd.d/" >&2
             exit 1
