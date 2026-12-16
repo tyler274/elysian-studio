@@ -102,8 +102,9 @@ Rust implementations from [NVIDIA cuda-rust](https://github.com/NVIDIA/cuda-rust
 Both reproduce the CPU slicer's f64 math bit for bit (FMA contraction off via
 `.cargo/cuda-oxide.toml`); stitching, Clipper unions, walls and infill stay on
 the CPU. An explicit CUDA request runs that kernel or fails with the reason; it
-never falls back. Default builds, `nix build`, CI and `cargo deny` pull no
-NVIDIA crates.
+never falls back. Default builds, `nix build` and CI compile no NVIDIA
+crates and need no CUDA toolkit; the lockfile pins the cuda-rust git rev, so
+`nix build` vendors its source and `cargo deny` audits it.
 
 Requirements: an NVIDIA driver, Nix, Rust 1.99.1 via rustup, and `cargo-oxide`
 at the same rev (one-time setup in `scripts/cuda-env.sh`). The dev shell in
@@ -131,6 +132,37 @@ scripts/cuda-compare.sh 5
 
 `--cuda` cannot be combined with `--cpu` or `--gpu` (Vulkan). A build without
 the `cuda` feature rejects `--cuda` with a rebuild hint.
+
+Measured on an RTX 4090 and a 32-thread CPU (`scripts/cuda-compare.sh 7`,
+release, 7 alternating processes per backend, 3 warm runs each; median
+[range]). Every CUDA run matched the CPU contours on every layer:
+
+| Model (triangles, layers) | Backend | Cold init ms | Warm contours ms | Toolpaths ms |
+|---|---|---|---|---|
+| 3D+Printer+Test (38414, 143) | CPU | 0.04 | 17.0 [12.0–22.6] | 3393 [3305–3447] |
+| | CUDA SIMT | 258 [215–297] | 17.3 [13.4–22.3] | 3406 [3333–3623] |
+| | CUDA Tile | 968 [847–1037] | 19.6 [16.3–23.6] | 3511 [3410–4158] |
+| | Vulkan | 128 [112–135] | 84.3 [61.0–146.7] | 3199 [3077–3466] |
+| arachne_thin_walls (488, 60) | CPU | 0.00 | 0.91 [0.62–1.43] | 158 [151–176] |
+| | CUDA SIMT | 188 [175–251] | 1.62 [1.25–2.42] | 160 [155–180] |
+| | CUDA Tile | 916 [889–1214] | 1.62 [1.15–2.19] | 166 [155–184] |
+
+CUDA does not beat the CPU here. On the largest model the kernel and
+transfers take 4.0 ms of SIMT's 17.3 ms; the rest is host loop stitching and
+Clipper unions (10.9 ms) and Z culling (1.6 ms), the same CPU work the CPU
+path does. The whole contour pass is under 1% of the slice; toolpaths
+dominate. Tile's cold start includes the `tileiras` JIT. Vulkan's f32 pass
+matched the CPU contours on the cube only (on 3D+Printer+Test, 2972 of
+3003 layer comparisons across 21 runs differed).
+
+On NixOS, after a driver update without a reboot, `/run/opengl-driver` holds
+userspace newer than the loaded kernel module: plain `nvidia-smi` fails with
+an NVML mismatch and Vulkan finds no NVIDIA adapter. Use
+`/run/booted-system/sw/bin/nvidia-smi`; `scripts/cuda-compare.sh` points the
+Vulkan loader at the booted driver's ICD by itself. CUDA inside
+`scripts/cuda-env.sh` loads `/run/opengl-driver/lib/libcuda.so`; with a
+615.78 kernel module and 620.85 userspace both kernels still launched and
+matched the CPU.
 
 ## Printer network (open-bamboo-networking)
 
