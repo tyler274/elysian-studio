@@ -4,6 +4,9 @@
 
 mod camera;
 mod compute;
+#[cfg(feature = "cuda")]
+pub mod cuda;
+mod cuda_job;
 mod label;
 mod meshlet;
 mod rt;
@@ -12,6 +15,10 @@ mod slice_accel;
 mod toolpath_mesh;
 
 pub use compute::VulkanSliceAccel;
+pub use cuda_job::{
+    Candidate, ContourKernel, CpuReferenceKernel, CudaContourJob, CudaError, CudaKernel, JobStats,
+    SliceRequest, DEFAULT_BATCH,
+};
 pub use elysian_preview::{
     ColorLegend, ColorScheme, DiscreteLegendEntry, ExternalSummaryOverrides, ExtrusionRole,
     FeatureStats, FilamentMeta, FilamentUsage, LegendStop, NozzleStats, PreviewVisibility,
@@ -24,7 +31,8 @@ pub use scene::{
     SceneSolid, ShadedSolids, SolidKind, SolidStyle, ViewportEvent, ViewportScene, BED_MM,
 };
 pub use slice_accel::{
-    slice_on_vulkan, slice_volumes_with_gpu_or_cpu, slice_with_gpu_or_cpu, SliceBackend,
+    slice_mesh_on_cuda, slice_on_vulkan, slice_volumes_on_cuda, slice_volumes_with_gpu_or_cpu,
+    slice_with_gpu_or_cpu, SliceBackend,
 };
 pub use toolpath_mesh::{ToolpathDrawRanges, ToolpathGpuMesh};
 

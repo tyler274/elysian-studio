@@ -54,7 +54,7 @@ pub use elephant_foot::{
 };
 pub use filament_group::{apply_filament_group, compute_filament_map, GroupSlot, GroupTray};
 pub use infill::rectilinear as fill_rectilinear;
-pub use slice_plane::{loops_from_segments, point_from_xy_mm, slice_at_z};
+pub use slice_plane::{loops_from_segments, point_from_xy_mm, slice_at_z, triangle_plane_segment};
 pub use slicing::{
     generate_object_layers, generate_object_layers_with_profile, layer_plan,
     layer_plan_with_profile, layer_z_values, LayerHeightKnot, LayerHeightProfile, LayerSpec,
@@ -107,6 +107,49 @@ pub enum SlicerError {
     ObjectConflict,
     #[error("slice cancelled")]
     Cancelled,
+    #[error("contour source returned {got} layers for {expected} slice planes")]
+    ContourLayerCount { expected: usize, got: usize },
+    #[error("contour backend failed: {0}")]
+    ContourBackend(String),
+}
+
+/// Contours for each requested slice Z of one mesh, in request order. A source
+/// returns exactly `zs.len()` entries (empty layers included) or an error; the
+/// slicer never substitutes another source.
+pub type PlaneContours = Vec<Vec<Polygon>>;
+
+/// CPU triangle–plane contours, one unioned entry per Z.
+pub fn cpu_plane_contours(
+    mesh: &TriangleMesh,
+    zs: &[f64],
+    cancel: Option<&AtomicBool>,
+) -> Result<PlaneContours, SlicerError> {
+    zs.par_iter()
+        .map(|&z| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(SlicerError::Cancelled);
+            }
+            Ok(union_polygons(&slice_at_z(mesh, z as f32)))
+        })
+        .collect()
+}
+
+fn checked_plane<F>(
+    plane: &mut F,
+    mesh: &TriangleMesh,
+    zs: &[f64],
+) -> Result<PlaneContours, SlicerError>
+where
+    F: FnMut(&TriangleMesh, &[f64]) -> Result<PlaneContours, SlicerError>,
+{
+    let layers = plane(mesh, zs)?;
+    if layers.len() != zs.len() {
+        return Err(SlicerError::ContourLayerCount {
+            expected: zs.len(),
+            got: layers.len(),
+        });
+    }
+    Ok(layers)
 }
 
 /// Conservative XY/Z AABB overlap (C++ `ConflictCheck`).
@@ -587,7 +630,55 @@ pub fn slice_with_progress(
     cancel: &AtomicBool,
     progress: &(dyn Fn(SliceProgress) + Send + Sync),
 ) -> Result<SliceResult, SlicerError> {
-    if cancel.load(Ordering::Relaxed) {
+    slice_mesh_with_planes(
+        mesh,
+        settings,
+        profile,
+        Some(cancel),
+        progress,
+        |mesh, zs| {
+            let total = zs.len();
+            let done = AtomicUsize::new(0);
+            let step = (total / 20).max(1);
+            zs.par_iter()
+                .map(|&z| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(SlicerError::Cancelled);
+                    }
+                    let contours = union_polygons(&slice_at_z(mesh, z as f32));
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if finished.is_multiple_of(step) || finished == total {
+                        let frac = 0.02 + 0.23 * (finished as f32 / total.max(1) as f32);
+                        progress(SliceProgress {
+                            stage: SliceStage::Contours,
+                            current: finished,
+                            total,
+                            fraction: frac.clamp(0.0, 0.25),
+                        });
+                    }
+                    Ok(contours)
+                })
+                .collect()
+        },
+    )
+}
+
+/// Slice one mesh with contours from `plane` (one entry per slice Z, in order).
+/// Applies filament XY shrink before `plane` sees the mesh, honors an adaptive
+/// `profile`, and reports a wrong layer count as [`SlicerError::ContourLayerCount`].
+pub fn slice_mesh_with_planes<P, F>(
+    mesh: &TriangleMesh,
+    settings: &SliceSettings,
+    profile: Option<&LayerHeightProfile>,
+    cancel: Option<&AtomicBool>,
+    on_progress: P,
+    mut plane: F,
+) -> Result<SliceResult, SlicerError>
+where
+    P: Fn(SliceProgress) + Send + Sync,
+    F: FnMut(&TriangleMesh, &[f64]) -> Result<PlaneContours, SlicerError>,
+{
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(SlicerError::Cancelled);
     }
     let scaled;
@@ -609,48 +700,38 @@ pub fn slice_with_progress(
         None => layer_plan(mesh, settings)?,
     };
     let total = plan.len();
-    progress(SliceProgress {
+    on_progress(SliceProgress {
         stage: SliceStage::Contours,
         current: 0,
         total,
         fraction: 0.02,
     });
+    let zs: Vec<f64> = plan.iter().map(|s| s.slice_z_mm).collect();
+    let contours = checked_plane(&mut plane, mesh, &zs)?;
+    on_progress(SliceProgress {
+        stage: SliceStage::Contours,
+        current: total,
+        total,
+        fraction: 0.25,
+    });
     let mut grouped = settings.clone();
     apply_filament_group(&mut grouped, &[], &[]);
     let settings = &grouped;
-    let done = AtomicUsize::new(0);
-    let step = (total / 20).max(1);
-    let layers: Result<Vec<PreparedContours>, SlicerError> = plan
-        .par_iter()
-        .copied()
-        .map(|spec| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(SlicerError::Cancelled);
-            }
-            let contours = union_polygons(&slice_at_z(mesh, spec.slice_z_mm as f32));
-            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if finished.is_multiple_of(step) || finished == total {
-                let frac = 0.02 + 0.23 * (finished as f32 / total.max(1) as f32);
-                progress(SliceProgress {
-                    stage: SliceStage::Contours,
-                    current: finished,
-                    total,
-                    fraction: frac.clamp(0.0, 0.25),
-                });
-            }
-            Ok(PreparedContours {
-                spec,
-                contours,
-                enforcers: Vec::new(),
-                blockers: Vec::new(),
-                regions: Vec::new(),
-                region_settings: Vec::new(),
-                seam_paint: None,
-                fuzzy_paint: false,
-            })
+    let layers = plan
+        .into_iter()
+        .zip(contours)
+        .map(|(spec, contours)| PreparedContours {
+            spec,
+            contours,
+            enforcers: Vec::new(),
+            blockers: Vec::new(),
+            regions: Vec::new(),
+            region_settings: Vec::new(),
+            seam_paint: None,
+            fuzzy_paint: false,
         })
         .collect();
-    slice_prepared_cancellable(layers?, settings, Some(mesh), None, Some(cancel), &progress)
+    slice_prepared_cancellable(layers, settings, Some(mesh), None, cancel, &on_progress)
 }
 
 /// Slice model volumes with optional adaptive [`LayerHeightProfile`],
@@ -662,23 +743,13 @@ pub fn slice_volumes_with_progress(
     cancel: &AtomicBool,
     progress: &(dyn Fn(SliceProgress) + Send + Sync),
 ) -> Result<SliceResult, SlicerError> {
-    slice_volumes_with_planes_and_profile(
+    slice_volumes_with_planes(
         volumes,
         settings,
         profile,
         Some(cancel),
         progress,
-        |mesh, zs| {
-            zs.par_iter()
-                .map(|&z| {
-                    if cancel.load(Ordering::Relaxed) {
-                        Vec::new()
-                    } else {
-                        union_polygons(&slice_at_z(mesh, z as f32))
-                    }
-                })
-                .collect()
-        },
+        |mesh, zs| cpu_plane_contours(mesh, zs, Some(cancel)),
     )
 }
 
@@ -784,35 +855,14 @@ fn slice_mesh_impl(
     settings: &SliceSettings,
     profile: Option<&LayerHeightProfile>,
 ) -> Result<SliceResult, SlicerError> {
-    let scaled;
-    let mesh = {
-        let scale = settings.filament_xy_shrink_scale();
-        if (scale - 1.0).abs() < 1e-9 {
-            mesh
-        } else {
-            scaled = {
-                let mut copy = mesh.clone();
-                copy.scale_xy(scale);
-                copy
-            };
-            &scaled
-        }
-    };
-    let plan = match profile {
-        Some(p) => layer_plan_with_profile(mesh, settings, p)?,
-        None => layer_plan(mesh, settings)?,
-    };
-    let contours = plan
-        .par_iter()
-        .copied()
-        .map(|spec| {
-            (
-                spec,
-                union_polygons(&slice_at_z(mesh, spec.slice_z_mm as f32)),
-            )
-        })
-        .collect();
-    Ok(slice_from_contours(contours, settings, Some(mesh)))
+    slice_mesh_with_planes(
+        mesh,
+        settings,
+        profile,
+        None,
+        |_| {},
+        |mesh, zs| cpu_plane_contours(mesh, zs, None),
+    )
 }
 
 /// Slice volumes using a variable / adaptive [`LayerHeightProfile`].
@@ -821,17 +871,13 @@ pub fn slice_volumes_with_profile(
     settings: &SliceSettings,
     profile: &LayerHeightProfile,
 ) -> Result<SliceResult, SlicerError> {
-    slice_volumes_with_planes_and_profile(
+    slice_volumes_with_planes(
         volumes,
         settings,
         Some(profile),
         None,
         |_| {},
-        |mesh, zs| {
-            zs.par_iter()
-                .map(|&z| union_polygons(&slice_at_z(mesh, z as f32)))
-                .collect()
-        },
+        |mesh, zs| cpu_plane_contours(mesh, zs, None),
     )
 }
 
@@ -845,17 +891,13 @@ pub fn slice_volumes_cancellable<P>(
 where
     P: Fn(SliceProgress) + Send + Sync,
 {
-    slice_volumes_with_planes_and_profile(
+    slice_volumes_with_planes(
         volumes,
         settings,
         None,
         Some(cancel),
         on_progress,
-        |mesh, zs| {
-            zs.par_iter()
-                .map(|&z| union_polygons(&slice_at_z(mesh, z as f32)))
-                .collect()
-        },
+        |mesh, zs| cpu_plane_contours(mesh, zs, Some(cancel)),
     )
 }
 
@@ -886,17 +928,13 @@ where
             if cancel.load(Ordering::Relaxed) {
                 return Err(SlicerError::Cancelled);
             }
-            let res = slice_volumes_with_planes_and_profile(
+            let res = slice_volumes_with_planes(
                 vols,
                 settings,
                 None,
                 Some(cancel),
                 |_| {},
-                |mesh, zs| {
-                    zs.par_iter()
-                        .map(|&z| union_polygons(&slice_at_z(mesh, z as f32)))
-                        .collect()
-                },
+                |mesh, zs| cpu_plane_contours(mesh, zs, Some(cancel)),
             )?;
             let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
             on_progress(SliceProgress {
@@ -949,26 +987,21 @@ pub fn slice_volumes(
     volumes: &[ModelVolume],
     settings: &SliceSettings,
 ) -> Result<SliceResult, SlicerError> {
-    slice_volumes_with_planes(volumes, settings, |mesh, zs| {
-        zs.par_iter()
-            .map(|&z| union_polygons(&slice_at_z(mesh, z as f32)))
-            .collect()
-    })
+    slice_volumes_with_planes(
+        volumes,
+        settings,
+        None,
+        None,
+        |_| {},
+        |mesh, zs| cpu_plane_contours(mesh, zs, None),
+    )
 }
 
-/// Same Clipper volume pipeline, with a pluggable triangle–plane source (CPU or GPU).
-pub fn slice_volumes_with_planes<F>(
-    volumes: &[ModelVolume],
-    settings: &SliceSettings,
-    plane: F,
-) -> Result<SliceResult, SlicerError>
-where
-    F: FnMut(&TriangleMesh, &[f64]) -> Vec<Vec<Polygon>>,
-{
-    slice_volumes_with_planes_and_profile(volumes, settings, None, None, |_| {}, plane)
-}
-
-fn slice_volumes_with_planes_and_profile<P, F>(
+/// Volume pipeline with a pluggable triangle–plane source. `plane` is called
+/// once per distinct mesh (parts, negatives, enforcers, blockers, modifiers) and
+/// must return one contour entry per slice Z; every contour the slicer uses
+/// comes from it, including the single-part path.
+pub fn slice_volumes_with_planes<P, F>(
     volumes: &[ModelVolume],
     settings: &SliceSettings,
     profile: Option<&LayerHeightProfile>,
@@ -978,7 +1011,7 @@ fn slice_volumes_with_planes_and_profile<P, F>(
 ) -> Result<SliceResult, SlicerError>
 where
     P: Fn(SliceProgress) + Send + Sync,
-    F: FnMut(&TriangleMesh, &[f64]) -> Vec<Vec<Polygon>>,
+    F: FnMut(&TriangleMesh, &[f64]) -> Result<PlaneContours, SlicerError>,
 {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(SlicerError::Cancelled);
@@ -1046,7 +1079,8 @@ where
         && !volumes.iter().any(ModelVolume::needs_volume_slice)
         && cancel.is_none()
     {
-        let mut res = slice_mesh_impl(parts[0], settings, profile)?;
+        let mut res =
+            slice_mesh_with_planes(parts[0], settings, profile, None, on_progress, plane)?;
         if filament_override_differs {
             attach_single_region_filament(&mut res, settings);
         }
@@ -1084,7 +1118,7 @@ where
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(SlicerError::Cancelled);
         }
-        ingest_plane(&mut cache, &mut plane, mesh, &zs);
+        ingest_plane(&mut cache, &mut plane, mesh, &zs)?;
     }
     let done_contours = AtomicUsize::new(0);
     let step_contours = (n_layers / 20).max(1);
@@ -1211,26 +1245,19 @@ fn attach_single_region_filament(res: &mut SliceResult, settings: &SliceSettings
 }
 
 fn ingest_plane<F>(
-    cache: &mut HashMap<usize, Vec<Vec<Polygon>>>,
+    cache: &mut HashMap<usize, PlaneContours>,
     plane: &mut F,
     mesh: &TriangleMesh,
     zs: &[f64],
-) where
-    F: FnMut(&TriangleMesh, &[f64]) -> Vec<Vec<Polygon>>,
+) -> Result<(), SlicerError>
+where
+    F: FnMut(&TriangleMesh, &[f64]) -> Result<PlaneContours, SlicerError>,
 {
     let key = mesh as *const TriangleMesh as usize;
-    if cache.contains_key(&key) {
-        return;
+    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
+        e.insert(checked_plane(plane, mesh, zs)?);
     }
-    let layers = plane(mesh, zs);
-    let layers = if layers.len() == zs.len() {
-        layers
-    } else {
-        zs.par_iter()
-            .map(|&z| union_polygons(&slice_at_z(mesh, z as f32)))
-            .collect()
-    };
-    cache.insert(key, layers);
+    Ok(())
 }
 
 fn union_cached(
@@ -6003,6 +6030,149 @@ mod tests {
         );
         assert_eq!(mid_over.region_settings.len(), 1);
         assert_eq!(mid_over.region_settings[0].wall_filament, 2);
+    }
+
+    fn layer_contours(res: &SliceResult) -> Vec<Vec<Polygon>> {
+        res.layers.iter().map(|l| l.contours.clone()).collect()
+    }
+
+    #[test]
+    fn single_part_volume_slice_uses_plane_source() {
+        let vols = vec![elysian_model::ModelVolume::model_part(
+            "c",
+            TriangleMesh::cube(10.0),
+            1,
+        )];
+        let settings = SliceSettings::default();
+        let mut calls = 0;
+        let res = slice_volumes_with_planes(
+            &vols,
+            &settings,
+            None,
+            None,
+            |_| {},
+            |mesh, zs| {
+                calls += 1;
+                cpu_plane_contours(mesh, zs, None)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls, 1,
+            "single-part shortcut must not bypass the plane source"
+        );
+        let cpu = slice_volumes(&vols, &settings).unwrap();
+        assert_eq!(layer_contours(&res), layer_contours(&cpu));
+    }
+
+    #[test]
+    fn plane_source_wrong_layer_count_is_an_error() {
+        let settings = SliceSettings::default();
+        let short = |_: &TriangleMesh, zs: &[f64]| Ok(vec![Vec::new(); zs.len() - 1]);
+        let single = vec![elysian_model::ModelVolume::model_part(
+            "c",
+            TriangleMesh::cube(10.0),
+            1,
+        )];
+        let err =
+            slice_volumes_with_planes(&single, &settings, None, None, |_| {}, short).unwrap_err();
+        assert!(
+            matches!(err, SlicerError::ContourLayerCount { .. }),
+            "{err}"
+        );
+
+        let mut negative =
+            elysian_model::ModelVolume::model_part("hole", TriangleMesh::cube(4.0), 2);
+        negative.volume_type = elysian_model::VolumeType::Negative;
+        let multi = vec![single[0].clone(), negative];
+        let err =
+            slice_volumes_with_planes(&multi, &settings, None, None, |_| {}, short).unwrap_err();
+        assert!(
+            matches!(err, SlicerError::ContourLayerCount { .. }),
+            "volume path must not silently recompute bad output: {err}"
+        );
+
+        let err = slice_mesh_with_planes(
+            &TriangleMesh::cube(10.0),
+            &settings,
+            None,
+            None,
+            |_| {},
+            short,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SlicerError::ContourLayerCount { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn plane_source_error_fails_volume_slice() {
+        let settings = SliceSettings::default();
+        let mut negative =
+            elysian_model::ModelVolume::model_part("hole", TriangleMesh::cube(4.0), 2);
+        negative.volume_type = elysian_model::VolumeType::Negative;
+        let vols = vec![
+            elysian_model::ModelVolume::model_part("c", TriangleMesh::cube(10.0), 1),
+            negative,
+        ];
+        let mut calls = 0;
+        let err = slice_volumes_with_planes(
+            &vols,
+            &settings,
+            None,
+            None,
+            |_| {},
+            |mesh, zs| {
+                calls += 1;
+                if calls == 2 {
+                    Err(SlicerError::ContourBackend("negative failed".into()))
+                } else {
+                    cpu_plane_contours(mesh, zs, None)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, SlicerError::ContourBackend(_)), "{err}");
+    }
+
+    #[test]
+    fn plane_source_sees_shrink_and_adaptive_planes() {
+        let settings = SliceSettings {
+            filament_shrink_percent: 98.0,
+            ..SliceSettings::default()
+        };
+        let mesh = TriangleMesh::cube(10.0);
+        let profile = LayerHeightProfile::adaptive_for_mesh(&mesh, &settings, 0.5, 5.0);
+        let mut seen = (0usize, 0.0f32);
+        let res = slice_mesh_with_planes(
+            &mesh,
+            &settings,
+            Some(&profile),
+            None,
+            |_| {},
+            |m, zs| {
+                seen = (zs.len(), m.vertices.iter().map(|v| v.x).fold(0.0, f32::max));
+                cpu_plane_contours(m, zs, None)
+            },
+        )
+        .unwrap();
+        let cpu = slice_mesh_with_profile(&mesh, &settings, &profile).unwrap();
+        assert_eq!(seen.0, cpu.layers.len());
+        assert!(
+            seen.1 > 10.0,
+            "plane source must get the shrink-compensated mesh"
+        );
+        assert_eq!(layer_contours(&res), layer_contours(&cpu));
+    }
+
+    #[test]
+    fn cpu_plane_contours_honors_cancel() {
+        let cancel = AtomicBool::new(true);
+        let err =
+            cpu_plane_contours(&TriangleMesh::cube(10.0), &[1.0, 2.0], Some(&cancel)).unwrap_err();
+        assert!(matches!(err, SlicerError::Cancelled));
     }
 
     #[test]

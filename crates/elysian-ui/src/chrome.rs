@@ -15,7 +15,7 @@ use crate::{
     format_eta, theme, CalibrationKind, CalibrationMsg, ContextAction, Message, ProjectMsg,
     Workspace,
 };
-use elysian_gpu::CameraView;
+use elysian_gpu::{CameraView, CudaKernel};
 
 const PROJECT_LICENSES: &[&str] = &[
     "CC BY 4.0",
@@ -132,14 +132,7 @@ impl crate::App {
         } else if self.help_menu_open {
             (self.help_dropdown(), false, 148.0)
         } else if self.slice_menu_open {
-            (
-                self.split_dropdown(&[
-                    ("Slice plate", Message::SliceAll(false)),
-                    ("Slice all", Message::SliceAll(true)),
-                ]),
-                true,
-                0.0,
-            )
+            (self.slice_dropdown(), true, 0.0)
         } else if self.print_menu_open {
             (
                 self.split_dropdown(&[
@@ -339,6 +332,34 @@ impl crate::App {
         container(menu)
             .padding(4)
             .width(210)
+            .style(|_| theme::dropdown())
+            .into()
+    }
+
+    fn slice_dropdown(&self) -> Element<'_, Message> {
+        let muted = theme::text_muted_color();
+        let mut menu = column![
+            dropdown_item("Slice plate", Message::SliceAll(false)),
+            dropdown_item("Slice all", Message::SliceAll(true)),
+            menu_divider(),
+            container(text("Backend (this session)").size(10).color(muted)).padding([2, 10]),
+        ]
+        .spacing(2);
+        for choice in [None, Some(CudaKernel::Simt), Some(CudaKernel::Tile)] {
+            let check = if self.slice_cuda == choice {
+                "✓ "
+            } else {
+                "  "
+            };
+            let label = choice.map_or("Default", CudaKernel::label);
+            menu = menu.push(dropdown_item(
+                format!("{check}{label}"),
+                Message::SliceCuda(choice),
+            ));
+        }
+        container(menu)
+            .padding(4)
+            .width(220)
             .style(|_| theme::dropdown())
             .into()
     }

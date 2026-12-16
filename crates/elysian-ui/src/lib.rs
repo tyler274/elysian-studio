@@ -45,7 +45,8 @@ use elysian_gcode::{
     write_gcode_for_objects, GcodeOptions, MoveRole, ProcessedToolpath,
 };
 use elysian_gpu::{
-    force_vulkan_env, paint_overlay_color, probe_vulkan, screen_axis_len, AxisGizmo, CameraView,
+    force_vulkan_env, paint_overlay_color, probe_vulkan, screen_axis_len, slice_mesh_on_cuda,
+    slice_volumes_on_cuda, AxisGizmo, CameraView, CudaContourJob, CudaError, CudaKernel,
     ExtrusionRole, FilamentMeta, Meshlet, PaintStrokePhase, PlaterTool, ShadedSolids, SolidKind,
     SolidStyle, ToolpathBuffer, ViewportEvent, ViewportScene,
 };
@@ -311,6 +312,9 @@ pub struct App {
     clipboard_object: Option<elysian_model::ModelObject>,
     calibration_layer_gcode: Option<String>,
     slice_all: bool,
+    /// Session-only CUDA kernel for live slicing; `None` is the default
+    /// backend. Never persisted to prefs, print profiles, or 3MF.
+    slice_cuda: Option<CudaKernel>,
     print_export: bool,
     export_scope: ExportPlatesScope,
     recent_models: Vec<PathBuf>,
@@ -395,6 +399,7 @@ pub enum Message {
     Slice,
     ToggleSliceMenu,
     SliceAll(bool),
+    SliceCuda(Option<CudaKernel>),
     TogglePrintMenu,
     PrintExport(bool),
     Sliced(Result<Box<SliceOutcome>, String>),
@@ -940,6 +945,7 @@ struct AsyncSliceJob {
     layer_height_profile: Option<LayerHeightProfile>,
     slice_threads: usize,
     layer_change_gcode: Option<String>,
+    cuda: Option<CudaKernel>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -1289,6 +1295,7 @@ impl App {
             clipboard_object: None,
             calibration_layer_gcode: None,
             slice_all: false,
+            slice_cuda: None,
             print_export: false,
             export_scope: ExportPlatesScope::CurrentPlate,
             recent_models: Vec::new(),
@@ -2319,6 +2326,12 @@ impl App {
                 self.slice_all = all;
                 self.slice_menu_open = false;
             }
+            Message::SliceCuda(choice) => {
+                self.slice_menu_open = false;
+                if self.slice_cuda != choice {
+                    self.set_slice_cuda(choice);
+                }
+            }
             Message::TogglePrintMenu => {
                 let next = !self.print_menu_open;
                 self.close_all_menus();
@@ -2395,7 +2408,10 @@ impl App {
                             }
                         }
                         if count > 1 {
-                            self.push_toast(format!("Sliced {count} plates in parallel."));
+                            self.push_toast(match self.slice_cuda {
+                                None => format!("Sliced {count} plates in parallel."),
+                                Some(k) => format!("Sliced {count} plates ({}).", k.as_str()),
+                            });
                         }
                         self.workspace = Workspace::Preview;
                         self.sync_keep_solid();
@@ -3798,6 +3814,26 @@ impl App {
         self.plate_dirty_gens.clear();
     }
 
+    /// Switch the session slice backend. Every plate result from the previous
+    /// backend goes stale, the shown slice is dropped, and an in-flight slice
+    /// is cancelled so its result can never land under the new label.
+    fn set_slice_cuda(&mut self, choice: Option<CudaKernel>) {
+        if let Some(cancel) = self.slice_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.slice_gen = self.slice_gen.wrapping_add(1);
+            self.slice_progress = None;
+            self.slice_all_next = None;
+            self.busy = false;
+        }
+        self.slice_cuda = choice;
+        self.mark_slice_dirty();
+        self.last_gcode = None;
+        self.estimated_seconds = None;
+        self.preview_pane.set_gcode_source("");
+        self.scene.set_toolpaths(ToolpathBuffer::default());
+        self.status = format!("slice backend: {} (needs slice)", backend_label(choice));
+    }
+
     fn apply_cached_plate_slice(&mut self, plate: usize) -> bool {
         let expected_gen = self.plate_dirty_gen(plate);
         let Some(cached) = self.plate_slice_cache.get(&plate).cloned() else {
@@ -3964,8 +4000,29 @@ impl App {
     }
 
     fn start_async_slice(&mut self, plates: Vec<PlateSliceInput>, title: String) -> Task<Message> {
-        if !self.begin_work("slicing…") {
-            return Task::none();
+        match self.prepare_async_slice(plates, title) {
+            Some((job, title)) => Task::run(slice_stream(job, title), |m| m),
+            None => Task::none(),
+        }
+    }
+
+    /// Enter the busy state and snapshot everything the worker needs,
+    /// including the session backend.
+    fn prepare_async_slice(
+        &mut self,
+        plates: Vec<PlateSliceInput>,
+        title: String,
+    ) -> Option<(AsyncSliceJob, String)> {
+        let cuda = self.slice_cuda;
+        let (started, title) = match cuda {
+            None => (self.begin_work("slicing…"), title),
+            Some(kernel) => (
+                self.begin_work(&format!("slicing ({})…", kernel.label())),
+                format!("{title} ({})", kernel.label()),
+            ),
+        };
+        if !started {
+            return None;
         }
         if let Some(prev) = self.slice_cancel.take() {
             prev.store(true, Ordering::Relaxed);
@@ -3977,7 +4034,10 @@ impl App {
         self.slice_cancel = Some(Arc::clone(&cancel));
         self.slice_progress = Some(SliceProgressUi {
             title: title.clone(),
-            label: "Preparing parallel slice workers…".into(),
+            label: match cuda {
+                None => "Preparing parallel slice workers…".into(),
+                Some(kernel) => format!("Preparing {}…", kernel.label()),
+            },
             fraction: 0.05,
         });
         let job = AsyncSliceJob {
@@ -3992,9 +4052,10 @@ impl App {
             ),
             slice_threads: self.prefs_state.prefs.effective_slice_threads(),
             layer_change_gcode: self.calibration_layer_gcode.clone(),
+            cuda,
             cancel,
         };
-        Task::run(slice_stream(job, title), |m| m)
+        Some((job, title))
     }
 
     fn slice_current(&mut self) -> Task<Message> {
@@ -4012,7 +4073,11 @@ impl App {
         let plates: Vec<PlateSliceInput> = (0..count)
             .map(|i| self.build_plate_slice_input(i))
             .collect();
-        let title = format!("Slicing {count} plates in parallel");
+        let title = if self.slice_cuda.is_some() {
+            format!("Slicing {count} plates")
+        } else {
+            format!("Slicing {count} plates in parallel")
+        };
         self.slice_all = false;
         self.slice_all_next = None;
         self.start_async_slice(plates, title)
@@ -8186,13 +8251,24 @@ fn slice_worker(
         }
     };
 
+    let tag = backend_tag(job.cuda);
     let result: Result<Vec<PlateSliceOutput>, String> = run_with_threads(slice_threads, || {
         if cancel.load(Ordering::Relaxed) {
             return Err("slice cancelled".into());
         }
+        // One CUDA context for the whole job, reused sequentially across every
+        // object and plate. An explicit request never falls back to the CPU.
+        let mut cuda_job = job
+            .cuda
+            .map(|kind| {
+                emit_prog(format!("Starting {}…", kind.label()), 0.02);
+                CudaContourJob::new(kind).map_err(|e| cuda_unavailable(kind, &e))
+            })
+            .transpose()?;
 
         // Fast parallel path when slicing multiple standard plates via `slice_plates_parallel`
-        let can_batch_parallel = job.plates.len() > 1
+        let can_batch_parallel = cuda_job.is_none()
+            && job.plates.len() > 1
             && layer_height_profile.is_none()
             && job.plates.iter().all(|p| p.objects.is_none());
 
@@ -8269,16 +8345,8 @@ fn slice_worker(
             let span = 1.0 / total_plates as f32;
 
             if let Some(objects) = p_in.objects {
-                emit_prog(
-                    format!(
-                        "Plate {}: slicing {} objects in parallel…",
-                        p_in.plate + 1,
-                        objects.len()
-                    ),
-                    base + span * 0.10,
-                );
                 let plate_no = p_in.plate + 1;
-                let results = slice_objects_parallel(&objects, &settings, &cancel, |p| {
+                let on_progress = |p: elysian_slicer::SliceProgress| {
                     let frac = base + span * (0.10 + 0.50 * p.fraction);
                     emit_prog(
                         format!(
@@ -8289,7 +8357,23 @@ fn slice_worker(
                         ),
                         frac,
                     );
-                })
+                };
+                let results = if let Some(cuda) = cuda_job.as_mut() {
+                    emit_prog(
+                        format!("Plate {plate_no}: slicing {} objects…", objects.len()),
+                        base + span * 0.10,
+                    );
+                    slice_objects_on_cuda(cuda, &objects, &settings, &cancel, on_progress)
+                } else {
+                    emit_prog(
+                        format!(
+                            "Plate {plate_no}: slicing {} objects in parallel…",
+                            objects.len()
+                        ),
+                        base + span * 0.10,
+                    );
+                    slice_objects_parallel(&objects, &settings, &cancel, on_progress)
+                }
                 .map_err(|e| e.to_string())?;
                 check_print_path_conflicts(&results).map_err(|e| e.to_string())?;
                 if cancel.load(Ordering::Relaxed) {
@@ -8312,11 +8396,18 @@ fn slice_worker(
                 let toolpaths =
                     preview_pane::toolpath_from_processed(&processed, filaments.clone());
                 let total_layers: usize = results.iter().map(|r| r.layers.len()).sum();
-                let status = format!(
-                    "sliced {} objects · {} layers (by object, parallel)",
-                    results.len(),
-                    total_layers
-                );
+                let status = match job.cuda {
+                    None => format!(
+                        "sliced {} objects · {} layers (by object, parallel)",
+                        results.len(),
+                        total_layers
+                    ),
+                    Some(kind) => format!(
+                        "sliced {} objects · {} layers (by object, {kind})",
+                        results.len(),
+                        total_layers
+                    ),
+                };
                 outputs.push(PlateSliceOutput {
                     plate: p_in.plate,
                     dirty_gen: p_in.dirty_gen,
@@ -8343,25 +8434,36 @@ fn slice_worker(
                         frac,
                     );
                 };
-                let res = if let Some(vols) = p_in.volumes {
-                    slice_volumes_with_progress(
+                let profile = layer_height_profile.as_ref();
+                let res = match (cuda_job.as_mut(), p_in.volumes) {
+                    (Some(cuda), Some(vols)) => slice_volumes_on_cuda(
+                        cuda,
                         &vols,
                         &settings,
-                        layer_height_profile.as_ref(),
-                        &cancel,
-                        &on_progress,
-                    )
-                    .map_err(|e| e.to_string())?
-                } else {
-                    slice_with_progress(
+                        profile,
+                        Some(&cancel),
+                        on_progress,
+                    ),
+                    (Some(cuda), None) => slice_mesh_on_cuda(
+                        cuda,
                         &p_in.mesh,
                         &settings,
-                        layer_height_profile.as_ref(),
+                        profile,
+                        Some(&cancel),
+                        on_progress,
+                    ),
+                    (None, Some(vols)) => slice_volumes_with_progress(
+                        &vols,
+                        &settings,
+                        profile,
                         &cancel,
                         &on_progress,
-                    )
-                    .map_err(|e| e.to_string())?
-                };
+                    ),
+                    (None, None) => {
+                        slice_with_progress(&p_in.mesh, &settings, profile, &cancel, &on_progress)
+                    }
+                }
+                .map_err(|e| e.to_string())?;
                 if cancel.load(Ordering::Relaxed) {
                     return Err("slice cancelled".into());
                 }
@@ -8392,7 +8494,7 @@ fn slice_worker(
                     ""
                 };
                 let status = format!(
-                    "sliced {} layers @ {}mm (skirt {} · support {}{adaptive_tag})",
+                    "sliced {} layers @ {}mm (skirt {} · support {}{adaptive_tag}){tag}",
                     res.layers.len(),
                     settings.layer_height_mm,
                     res.layers.first().map(|l| l.skirt.len()).unwrap_or(0),
@@ -8411,10 +8513,68 @@ fn slice_worker(
         emit_prog("Slice complete".into(), 1.0);
         Ok(outputs)
     });
+    let result = match (result, job.cuda) {
+        (Err(err), Some(kind)) if !err.contains("cancelled") && !err.contains(kind.label()) => {
+            Err(format!("{}: {err}", kind.label()))
+        }
+        (result, _) => result,
+    };
 
     if let Ok(mut guard) = tx.lock() {
         emit_block(&mut guard, Message::SliceBatchDone { gen, result });
     };
+}
+
+/// Sequential by-object slicing on one [`CudaContourJob`]: same contract as
+/// `slice_objects_parallel` (no layer-height profile, per-object progress).
+fn slice_objects_on_cuda(
+    cuda: &mut CudaContourJob,
+    objects: &[Vec<elysian_model::ModelVolume>],
+    settings: &SliceSettings,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(elysian_slicer::SliceProgress),
+) -> Result<Vec<elysian_slicer::SliceResult>, elysian_slicer::SlicerError> {
+    let total = objects.len();
+    let mut results = Vec::with_capacity(total);
+    for (i, vols) in objects.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(elysian_slicer::SlicerError::Cancelled);
+        }
+        results.push(slice_volumes_on_cuda(
+            cuda,
+            vols,
+            settings,
+            None,
+            Some(cancel),
+            |_| {},
+        )?);
+        on_progress(elysian_slicer::SliceProgress {
+            stage: if i + 1 == total {
+                elysian_slicer::SliceStage::Complete
+            } else {
+                elysian_slicer::SliceStage::Infill
+            },
+            current: i + 1,
+            total,
+            fraction: (i + 1) as f32 / total as f32,
+        });
+    }
+    Ok(results)
+}
+
+fn cuda_unavailable(kind: CudaKernel, err: &CudaError) -> String {
+    format!("{} unavailable: {err}", kind.label())
+}
+
+/// Human label for the session backend selection.
+fn backend_label(cuda: Option<CudaKernel>) -> &'static str {
+    cuda.map_or("Default", CudaKernel::label)
+}
+
+/// Suffix for completed-slice status; empty on the default path so its
+/// status text is unchanged.
+fn backend_tag(cuda: Option<CudaKernel>) -> String {
+    cuda.map(|k| format!(" ({k})")).unwrap_or_default()
 }
 
 #[allow(dead_code)]
@@ -8954,6 +9114,252 @@ mod device_sync {
         assert_eq!(app.estimated_seconds, Some(240.0));
         let _ = app.update(Message::Plate(0));
         assert_eq!(app.last_gcode.as_deref(), Some("; plate 1"));
+    }
+
+    /// Run the real slice worker on the job `Message::Slice` would start for
+    /// the current plate, and feed its final message back through `update`.
+    fn slice_current_plate_on_worker(app: &mut App) -> Vec<Message> {
+        app.sync_print_sequence_from_flag();
+        let input = app.build_plate_slice_input(app.plate);
+        let (job, title) = app
+            .prepare_async_slice(vec![input], "Slicing test plate".into())
+            .expect("slice job starts");
+        let (tx, rx) = iced::futures::channel::mpsc::channel(32);
+        let worker = std::thread::spawn(move || slice_worker(job, title, tx));
+        let messages: Vec<Message> =
+            iced::futures::executor::block_on(iced::futures::StreamExt::collect(rx));
+        worker.join().expect("slice worker");
+        for m in &messages {
+            let _ = app.update(m.clone());
+        }
+        messages
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn cuda_selection_without_cuda_build_fails_with_rebuild_hint_and_no_result() {
+        for (kernel, label) in [
+            (CudaKernel::Simt, "CUDA SIMT"),
+            (CudaKernel::Tile, "CUDA Tile"),
+        ] {
+            let mut app = App::new_for_gui_test();
+            let _ = app.update(Message::ToggleSliceMenu);
+            let _ = app.update(Message::SliceCuda(Some(kernel)));
+            assert!(!app.slice_menu_open);
+
+            let messages = slice_current_plate_on_worker(&mut app);
+            let done = messages.iter().rev().find_map(|m| match m {
+                Message::SliceBatchDone { result, .. } => Some(result),
+                _ => None,
+            });
+            assert!(
+                matches!(done, Some(Err(_))),
+                "{label} must fail, not fall back"
+            );
+            assert!(!app.busy);
+            assert!(
+                app.status.contains(label) && app.status.contains("--features cuda"),
+                "status must name the kernel and the rebuild hint: {}",
+                app.status
+            );
+            assert!(app.last_gcode.is_none(), "no slice result may be shown");
+            assert!(app.plate_slice_cache.is_empty());
+            assert!(!app.plate_is_fresh(0));
+        }
+    }
+
+    #[test]
+    fn cuda_selection_labels_slice_progress() {
+        let mut app = App::new_for_gui_test();
+        let _ = app.update(Message::SliceCuda(Some(CudaKernel::Tile)));
+        let _ = app.update(Message::Slice);
+        assert!(app.busy);
+        assert_eq!(app.status, "slicing (CUDA Tile)…");
+        let title = &app.slice_progress.as_ref().expect("progress").title;
+        assert!(title.ends_with("(CUDA Tile)"), "{title}");
+    }
+
+    #[test]
+    fn switching_slice_backend_marks_plate_results_stale() {
+        let mut app = App::new_for_gui_test();
+        let _ = slice_current_plate_on_worker(&mut app);
+        assert!(app.plate_is_fresh(0));
+        assert!(app.last_gcode.is_some());
+
+        let _ = app.update(Message::SliceCuda(Some(CudaKernel::Simt)));
+        assert!(
+            !app.plate_is_fresh(0),
+            "default-backend result must go stale"
+        );
+        assert!(app.last_gcode.is_none());
+        assert!(!app.apply_cached_plate_slice(0));
+        let _ = app.update(Message::Plate(0));
+        assert!(app.last_gcode.is_none(), "stale result must not reappear");
+
+        let _ = app.update(Message::SliceCuda(None));
+        assert!(!app.plate_is_fresh(0));
+    }
+
+    #[test]
+    fn switching_slice_backend_cancels_in_flight_slice() {
+        let mut app = App::new_for_gui_test();
+        let _ = app.update(Message::Slice);
+        let flag = app.slice_cancel.clone().expect("cancel flag");
+        let gen = app.slice_gen;
+        let dirty = app.plate_dirty_gen(0);
+        let _ = app.update(Message::SliceCuda(Some(CudaKernel::Tile)));
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(!app.busy);
+        let _ = app.update(Message::SliceBatchDone {
+            gen,
+            result: Ok(vec![PlateSliceOutput {
+                plate: 0,
+                dirty_gen: dirty,
+                gcode: "; default backend".into(),
+                estimated_seconds: None,
+                toolpaths: ToolpathBuffer::default(),
+                status: "sliced".into(),
+            }]),
+        });
+        assert!(
+            app.last_gcode.is_none(),
+            "old-backend result must be dropped"
+        );
+        assert!(app.plate_slice_cache.is_empty());
+    }
+
+    #[test]
+    fn default_backend_slice_is_unchanged() {
+        let mut app = App::new_for_gui_test();
+        let _ = app.update(Message::SliceCuda(None));
+        assert_eq!(
+            app.status, "20mm cube on bed",
+            "re-selecting Default is a no-op"
+        );
+        let _ = app.update(Message::Slice);
+        assert_eq!(app.status, "slicing…");
+        assert_eq!(
+            app.slice_progress.as_ref().map(|p| p.title.as_str()),
+            Some("Slicing Plate 1")
+        );
+        let _ = app.update(Message::CancelSlice);
+
+        let _ = slice_current_plate_on_worker(&mut app);
+        assert!(app.plate_is_fresh(0));
+        assert!(app.status.starts_with("sliced "), "{}", app.status);
+        assert!(!app.status.contains("cuda"), "{}", app.status);
+    }
+
+    /// Hardware: the real menu message and slice worker run each CUDA kernel
+    /// and produce the same G-code as the Default (CPU/Vulkan) path.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_menu_selection_slices_on_gpu_and_matches_default() {
+        let mut app = App::new_for_gui_test();
+        let _ = slice_current_plate_on_worker(&mut app);
+        let default_gcode = app.last_gcode.clone().expect("default slice gcode");
+        for kernel in [CudaKernel::Simt, CudaKernel::Tile] {
+            let _ = app.update(Message::ToggleSliceMenu);
+            let _ = app.update(Message::SliceCuda(Some(kernel)));
+            assert!(
+                app.last_gcode.is_none(),
+                "switching backend clears stale gcode"
+            );
+            let _ = slice_current_plate_on_worker(&mut app);
+            assert!(
+                app.status.ends_with(&format!("({kernel})")),
+                "{kernel}: {}",
+                app.status
+            );
+            assert!(app.plate_is_fresh(0));
+            assert_eq!(
+                app.last_gcode.as_deref(),
+                Some(default_gcode.as_str()),
+                "{kernel} gcode differs from Default"
+            );
+        }
+    }
+
+    /// Hardware: Slice All on two plates runs each CUDA kernel sequentially on
+    /// one job and yields the same per-plate G-code as Default's parallel batch.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_slice_all_matches_default_per_plate() {
+        fn slice_all_on_worker(app: &mut App) -> Vec<(usize, String, String)> {
+            app.sync_print_sequence_from_flag();
+            let plates = (0..app.plate_count())
+                .map(|i| app.build_plate_slice_input(i))
+                .collect();
+            let (job, title) = app
+                .prepare_async_slice(plates, "Slicing test plates".into())
+                .expect("slice job starts");
+            let (tx, rx) = iced::futures::channel::mpsc::channel(32);
+            let worker = std::thread::spawn(move || slice_worker(job, title, tx));
+            let messages: Vec<Message> =
+                iced::futures::executor::block_on(iced::futures::StreamExt::collect(rx));
+            worker.join().expect("slice worker");
+            let outputs = messages
+                .into_iter()
+                .rev()
+                .find_map(|m| match m {
+                    Message::SliceBatchDone { result, .. } => Some(result),
+                    _ => None,
+                })
+                .expect("batch result")
+                .expect("slice ok");
+            outputs
+                .into_iter()
+                .map(|o| (o.plate, o.gcode, o.status))
+                .collect()
+        }
+
+        let mut app = App::new_for_gui_test();
+        if let Some(model) = app.model.as_mut().map(Arc::make_mut) {
+            model.plates.push(elysian_model::PartPlate {
+                name: "Plate 2".into(),
+                object_indices: vec![0],
+                locked: false,
+            });
+        }
+        assert_eq!(app.plate_count(), 2);
+        let default: Vec<_> = slice_all_on_worker(&mut app);
+        assert_eq!(default.len(), 2);
+        for kernel in [CudaKernel::Simt, CudaKernel::Tile] {
+            let _ = app.update(Message::SliceCuda(Some(kernel)));
+            let got = slice_all_on_worker(&mut app);
+            assert_eq!(got.len(), 2, "{kernel}");
+            for ((plate, gcode, status), (want_plate, want_gcode, _)) in got.iter().zip(&default) {
+                assert_eq!(plate, want_plate);
+                assert!(status.ends_with(&format!("({kernel})")), "{status}");
+                assert!(gcode == want_gcode, "{kernel} plate {plate} gcode differs");
+            }
+        }
+    }
+
+    #[test]
+    fn slice_backend_is_not_persisted_to_prefs_profile_or_3mf() {
+        let dir = std::env::temp_dir().join(format!("elysian-ui-cuda-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new_for_gui_test();
+        let default_3mf = dir.join("default.3mf");
+        app.write_project_blocking(&default_3mf).unwrap();
+        let default_prefs = serde_json::to_string(&app.prefs_state.prefs).unwrap();
+        let default_settings = app.settings.clone();
+
+        let _ = app.update(Message::SliceCuda(Some(CudaKernel::Tile)));
+        let cuda_3mf = dir.join("cuda.3mf");
+        app.write_project_blocking(&cuda_3mf).unwrap();
+        assert_eq!(
+            std::fs::read(&default_3mf).unwrap(),
+            std::fs::read(&cuda_3mf).unwrap(),
+            "3MF project must not record the session backend"
+        );
+        assert_eq!(
+            serde_json::to_string(&app.prefs_state.prefs).unwrap(),
+            default_prefs
+        );
+        assert_eq!(app.settings, default_settings);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

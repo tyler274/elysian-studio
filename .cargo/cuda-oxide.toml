@@ -1,0 +1,7 @@
+# cargo-oxide project defaults (read only by `cargo oxide`).
+#
+# Keep f64 multiply and add separate on the GPU. The CPU slicer never fuses
+# them, and with contraction on, tests/cuda_selftest.rs measured 265 of 1000
+# SIMT results differing in the last bit. Same as `--no-fmad`.
+[env]
+CUDA_OXIDE_NO_FMA = "1"

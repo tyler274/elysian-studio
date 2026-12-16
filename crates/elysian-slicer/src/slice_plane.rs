@@ -124,7 +124,10 @@ fn triangles_overlap_z4(tris: [[Vec3; 3]; 4], z: f32) -> [bool; 4] {
     ]
 }
 
-fn triangle_plane_segment(a: Vec3, b: Vec3, c: Vec3, z: f32) -> Option<(Point, Point)> {
+/// The segment where triangle `abc` crosses plane `z`, exactly as the CPU
+/// slicer computes it: f32 inputs widened to f64, AB/BC/CA hit order, snapped
+/// points, first two distinct hits. GPU backends must match it bit for bit.
+pub fn triangle_plane_segment(a: Vec3, b: Vec3, c: Vec3, z: f32) -> Option<(Point, Point)> {
     let z = z as f64;
     let a = dvec(a);
     let b = dvec(b);

@@ -29,7 +29,12 @@ Vulkan backend on Linux: the plater viewport, G-code preview overlay, and the
 triangle–plane contour pass. Clipper union, walls, infill, top/bottom shells, ironing, skirt, brim, and
 classic supports stay on the CPU for integer determinism. `elysian-cli slice` and the UI **Slice** button use
 Vulkan compute when an adapter is present and fall back to CPU otherwise
-(`--cpu` / `--gpu` to force). Layering follows Bambu / PrusaSlicer 3.0
+(`--cpu` / `--gpu` to force). Two opt-in exceptions to the unsafe rule:
+`elysian-wgpu-exp` owns the wgpu experimental-features token, and
+`elysian-cuda-simt` (built only with the `cuda` feature) has
+`deny(unsafe_code)` with exactly one `#[allow(unsafe_code)]` loader, because
+cuda-oxide's generated module loader is `unsafe fn`; a unit test pins that
+count. The CUDA Tile kernels in `elysian-gpu` are fully safe. Layering follows Bambu / PrusaSlicer 3.0
 `generate_object_layers`: contours at mid-slab `slice_z`, G-code at `print_z`, first layer height from `initial_layer_print_height`. Bambu `precise_z_height` (`--precise-z`) retunes the last five slabs to the object top. First-layer `elefant_foot_compensation` insets layer 0 (`--elephant-foot`).
 
 ## Build
@@ -82,6 +87,82 @@ cargo run -p elysian-cli -- slice tests/golden/cube_20mm.stl -o /tmp/cube.gcode 
 ```
 
 `cargo test -p elysian-cli --test golden_cube` slices the 20 mm cube with that profile in Rust **and** with the upstream `bambu-studio --slice=0` CLI, then compares `CHANGE_LAYER` count, `FEATURE` roles, and the C++ `; CONFIG_BLOCK` values. `cargo test -p elysian-cli --test golden_tower` does the same for `tests/multicolor/Multifilament+advanced+full+test+tower.3mf` (embedded P1P 0.28 mm settings, no `--load-settings` overlay). `golden_remielle`, `golden_eous`, and `golden_calibration` load `tests/remielle` / `tests/eous` / `tests/calibration_block` (H2C lithophane, figurine plates, and a 13-body torture block). Remielle, the Eous figurine, and the calibration-block C++ compares are `#[ignore]` (mesh size, or C++ CLI wipe-tower path conflicts); chassis plate 2 stays in the default suite. The C++ binary is taken from `BAMBU_STUDIO` or `PATH`. Profiles come from `BAMBU_STUDIO_RESOURCES` or `../BambuStudio/resources`. Set `BAMBU_STUDIO_REQUIRE_ORACLE=1` to fail if the C++ CLI is missing.
+
+## CUDA Rust contour backends (opt-in)
+
+The triangle–plane contour pass can also run on NVIDIA GPUs through two CUDA
+Rust implementations from [NVIDIA cuda-rust](https://github.com/NVIDIA/cuda-rust)
+(pinned rev `6450374d`):
+
+- **CUDA SIMT** (`cuda-oxide`, crate `elysian-cuda-simt`): one thread per
+  (triangle, layer) candidate.
+- **CUDA Tile** (`cutile-rs`, `elysian-gpu/src/cuda`): masked tiles of
+  candidates, JIT-compiled through `tileiras` on first launch.
+
+Both reproduce the CPU slicer's f64 math bit for bit (FMA contraction off via
+`.cargo/cuda-oxide.toml`); stitching, Clipper unions, walls and infill stay on
+the CPU. An explicit CUDA request runs that kernel or fails with the reason; it
+never falls back. Default builds, `nix build` and CI compile no NVIDIA
+crates and need no CUDA toolkit; the lockfile pins the cuda-rust git rev, so
+`nix build` vendors its source and `cargo deny` audits it.
+
+Requirements: an NVIDIA driver, Nix, Rust 1.99.1 via rustup, and `cargo-oxide`
+at the same rev (one-time setup in `scripts/cuda-env.sh`). The dev shell in
+`nix/cuda` provides CUDA 13.4 (nvcc, libNVVM, nvJitLink, tileiras) and clang 21.
+
+```bash
+# Build and run the CLI with CUDA (bare --cuda means SIMT):
+scripts/cuda-env.sh cargo oxide build --device-codegen-crate elysian_cuda_simt -- \
+  --release -p elysian-cli --features cuda
+scripts/cuda-env.sh target/cuda/release/elysian-cli slice tests/golden/cube_20mm.stl -o /tmp/cube.gcode --cuda=simt
+scripts/cuda-env.sh target/cuda/release/elysian-cli slice tests/golden/cube_20mm.stl -o /tmp/cube.gcode --cuda=tile
+
+# Studio: Slice menu -> Backend -> CUDA SIMT / CUDA Tile (session only).
+scripts/cuda-env.sh cargo oxide build --device-codegen-crate elysian_cuda_simt -- \
+  --release -p elysian-ui --features cuda
+scripts/cuda-env.sh target/cuda/release/elysian-studio
+
+# Hardware parity tests (fail, never skip, without a GPU):
+scripts/cuda-env.sh cargo oxide test --device-codegen-crate elysian_cuda_simt -- \
+  -p elysian-gpu --features cuda --test cuda_simt_parity --test cuda_tile_parity
+
+# CPU vs Vulkan vs SIMT vs Tile on the fixtures (checks parity, then times):
+scripts/cuda-compare.sh 5
+```
+
+`--cuda` cannot be combined with `--cpu` or `--gpu` (Vulkan). A build without
+the `cuda` feature rejects `--cuda` with a rebuild hint.
+
+Measured on an RTX 4090 and a 32-thread CPU (`scripts/cuda-compare.sh 7`,
+release, 7 alternating processes per backend, 3 warm runs each; median
+[range]). Every CUDA run matched the CPU contours on every layer:
+
+| Model (triangles, layers) | Backend | Cold init ms | Warm contours ms | Toolpaths ms |
+|---|---|---|---|---|
+| 3D+Printer+Test (38414, 143) | CPU | 0.04 | 17.0 [12.0–22.6] | 3393 [3305–3447] |
+| | CUDA SIMT | 258 [215–297] | 17.3 [13.4–22.3] | 3406 [3333–3623] |
+| | CUDA Tile | 968 [847–1037] | 19.6 [16.3–23.6] | 3511 [3410–4158] |
+| | Vulkan | 128 [112–135] | 84.3 [61.0–146.7] | 3199 [3077–3466] |
+| arachne_thin_walls (488, 60) | CPU | 0.00 | 0.91 [0.62–1.43] | 158 [151–176] |
+| | CUDA SIMT | 188 [175–251] | 1.62 [1.25–2.42] | 160 [155–180] |
+| | CUDA Tile | 916 [889–1214] | 1.62 [1.15–2.19] | 166 [155–184] |
+
+CUDA does not beat the CPU here. On the largest model the kernel and
+transfers take 4.0 ms of SIMT's 17.3 ms; the rest is host loop stitching and
+Clipper unions (10.9 ms) and Z culling (1.6 ms), the same CPU work the CPU
+path does. The whole contour pass is under 1% of the slice; toolpaths
+dominate. Tile's cold start includes the `tileiras` JIT. Vulkan's f32 pass
+matched the CPU contours on the cube only (on 3D+Printer+Test, 2972 of
+3003 layer comparisons across 21 runs differed).
+
+On NixOS, after a driver update without a reboot, `/run/opengl-driver` holds
+userspace newer than the loaded kernel module: plain `nvidia-smi` fails with
+an NVML mismatch and Vulkan finds no NVIDIA adapter. Use
+`/run/booted-system/sw/bin/nvidia-smi`; `scripts/cuda-compare.sh` points the
+Vulkan loader at the booted driver's ICD by itself. CUDA inside
+`scripts/cuda-env.sh` loads `/run/opengl-driver/lib/libcuda.so`; with a
+615.78 kernel module and 620.85 userspace both kernels still launched and
+matched the CPU.
 
 ## Printer network (open-bamboo-networking)
 

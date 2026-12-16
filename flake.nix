@@ -100,7 +100,12 @@
             pname = "elysian-studio";
             version = "0.1.0";
             src = srcFor pkgs;
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              # NVIDIA cuda-rust (opt-in `cuda` feature). One checkout serves
+              # every crate from that rev; bump this hash with the rev.
+              outputHashes."cuda-core-0.5.0" = "sha256-Trb53IiJGdUPNtEtbOaJM3IXIbV7JoDHuUMt4cCqY98=";
+            };
             auditable = false;
             nativeBuildInputs = [
               pkgs.pkg-config

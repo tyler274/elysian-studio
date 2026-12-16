@@ -46,3 +46,8 @@ obn.state.json
 *.vmp.dump
 bambu-vmp-dump-*.bin
 elysian-vmp-dump-*.bin
+
+# cargo oxide (CUDA) side outputs written to the workspace root
+/*.ptx
+/*.ll
+/.*.oxide-pipeline.lock

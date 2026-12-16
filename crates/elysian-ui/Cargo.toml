@@ -13,6 +13,11 @@ workspace = true
 name = "elysian-studio"
 path = "src/main.rs"
 
+[features]
+default = []
+# NVIDIA CUDA Rust backends; see crates/elysian-cuda-simt.
+cuda = ["elysian-gpu/cuda"]
+
 [dependencies]
 elysian-alloc.workspace = true
 elysian-config.workspace = true

@@ -2,23 +2,29 @@
 //!
 //! Clipper / walls / infill remain CPU. Only the mesh/plane step is GPU.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 
 use elysian_config::SliceSettings;
 use elysian_geom::TriangleMesh;
 use elysian_model::ModelVolume;
+
 use elysian_slicer::{
-    layer_plan, slice_from_contours_with_assist, slice_mesh, slice_volumes,
-    slice_volumes_with_planes, zip_plan_contours, GpuAssist, SliceResult, SlicerError,
+    cpu_plane_contours, layer_plan, slice_from_contours_with_assist, slice_mesh,
+    slice_mesh_with_planes, slice_volumes, slice_volumes_with_planes, zip_plan_contours, GpuAssist,
+    LayerHeightProfile, SliceProgress, SliceResult, SlicerError,
 };
 
 use crate::compute::VulkanSliceAccel;
+use crate::cuda_job::{CudaContourJob, CudaKernel};
 use crate::GpuError;
 
+/// The contour backend that actually ran (see [`SliceRequest`] for what was asked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceBackend {
     VulkanCompute,
     Cpu,
+    Cuda(CudaKernel),
 }
 
 impl SliceBackend {
@@ -26,6 +32,7 @@ impl SliceBackend {
         match self {
             Self::VulkanCompute => "vulkan-compute",
             Self::Cpu => "cpu",
+            Self::Cuda(k) => k.as_str(),
         }
     }
 }
@@ -105,22 +112,23 @@ pub fn slice_volumes_with_gpu_or_cpu(
         return Ok((slice_volumes(volumes, settings)?, SliceBackend::Cpu));
     };
     let mut used_gpu = false;
-    let result = slice_volumes_with_planes(volumes, settings, |mesh, zs| {
-        match accel.contours_for_layers(mesh, zs) {
+    let result = slice_volumes_with_planes(
+        volumes,
+        settings,
+        None,
+        None,
+        |_| {},
+        |mesh, zs| match accel.contours_for_layers(mesh, zs) {
             Ok(layers) => {
                 used_gpu = true;
-                layers.into_iter().map(|(_, p)| p).collect()
+                Ok(layers.into_iter().map(|(_, p)| p).collect())
             }
             Err(err) => {
                 tracing::warn!("Vulkan volume plane failed ({err}); CPU plane for one mesh");
-                zs.iter()
-                    .map(|&z| {
-                        elysian_geom::union_polygons(&elysian_slicer::slice_at_z(mesh, z as f32))
-                    })
-                    .collect()
+                cpu_plane_contours(mesh, zs, None)
             }
-        }
-    })?;
+        },
+    )?;
     let backend = if used_gpu {
         SliceBackend::VulkanCompute
     } else {
@@ -145,6 +153,36 @@ pub fn slice_on_vulkan(
         Some(mesh),
         Some(&assist),
     ))
+}
+
+/// Slice one mesh with every contour from `job`. No fallback: a kernel or
+/// driver failure fails the slice.
+pub fn slice_mesh_on_cuda(
+    job: &mut CudaContourJob,
+    mesh: &TriangleMesh,
+    settings: &SliceSettings,
+    profile: Option<&LayerHeightProfile>,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(SliceProgress) + Send + Sync,
+) -> Result<SliceResult, SlicerError> {
+    slice_mesh_with_planes(mesh, settings, profile, cancel, on_progress, |m, zs| {
+        job.plane_contours(m, zs, cancel)
+    })
+}
+
+/// Volume pipeline (parts, negatives, modifiers, supports) with every contour
+/// from `job`. No fallback.
+pub fn slice_volumes_on_cuda(
+    job: &mut CudaContourJob,
+    volumes: &[ModelVolume],
+    settings: &SliceSettings,
+    profile: Option<&LayerHeightProfile>,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl Fn(SliceProgress) + Send + Sync,
+) -> Result<SliceResult, SlicerError> {
+    slice_volumes_with_planes(volumes, settings, profile, cancel, on_progress, |m, zs| {
+        job.plane_contours(m, zs, cancel)
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]

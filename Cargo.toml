@@ -27,6 +27,7 @@ elysian-device = { path = "crates/elysian-device" }
 elysian-protocol = { path = "crates/elysian-protocol" }
 elysian-alloc = { path = "crates/elysian-alloc" }
 elysian-wgpu-exp = { path = "crates/elysian-wgpu-exp" }
+elysian-cuda-simt = { path = "crates/elysian-cuda-simt" }
 # Sibling checkout of the mimalloc Rust rewrite (`../mimalloc`).
 mimalloc-core = { path = "../mimalloc/rust/crates/elymalloc-core", package = "elymalloc-core" }
 
@@ -59,6 +60,12 @@ wgpu = "30.0.1"
 x509-parser = "0.16"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 ab_glyph = "0.2"
+# NVIDIA CUDA Rust (cuda-oxide SIMT + cutile-rs Tile). Optional everywhere,
+# behind default-off `cuda` features; builds need `cargo oxide` (see nix/cuda).
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+cuda-host = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+cutile = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
 
 [patch.crates-io]
 # iced 0.14 compositor + cryoglyph, ported to wgpu 30.0.1.
