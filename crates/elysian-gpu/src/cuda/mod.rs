@@ -96,6 +96,8 @@ pub fn tile_edge_cross_x(
 mod simt;
 mod tile;
 
+pub use simt::simt_kernel;
+
 /// The requested contour kernel on CUDA device 0. Never substitutes another.
 pub(crate) fn new_kernel(
     kind: crate::CudaKernel,
