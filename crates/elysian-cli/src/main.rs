@@ -19,7 +19,9 @@ use elysian_gcode::{
     write_gcode_for_objects, GcodeOptions, MoveRole, ProcessedToolpath,
 };
 use elysian_gpu::{
-    clusterize, slice_on_vulkan, slice_volumes_with_gpu_or_cpu, slice_with_gpu_or_cpu, SliceBackend,
+    clusterize, slice_mesh_on_cuda, slice_on_vulkan, slice_volumes_on_cuda,
+    slice_volumes_with_gpu_or_cpu, slice_with_gpu_or_cpu, CudaContourJob, SliceBackend,
+    SliceRequest,
 };
 use elysian_io::{load_3mf_timed, load_model, read_3mf_thumbnail};
 use elysian_protocol::{
@@ -192,6 +194,18 @@ enum Commands {
         /// Require Vulkan compute; error if the adapter is missing.
         #[arg(long, conflicts_with = "cpu")]
         gpu: bool,
+        /// Require a CUDA contour kernel (`--cuda`/`--cuda=simt` or `--cuda=tile`);
+        /// error if it is unavailable. Needs a `--features cuda` build.
+        #[arg(
+            long,
+            value_name = "KERNEL",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "simt",
+            value_parser = |s: &str| SliceRequest::parse_cuda(Some(s)),
+            conflicts_with_all = ["cpu", "gpu"],
+        )]
+        cuda: Option<SliceRequest>,
         /// 1-based plate for multi-plate Bambu 3MF (default 1).
         #[arg(long, default_value_t = 1)]
         plate: u32,
@@ -922,6 +936,7 @@ fn run() -> Result<(), CliError> {
             stats,
             cpu,
             gpu,
+            cuda,
             plate,
         } => {
             let model = load_model(&input)?;
@@ -1027,8 +1042,7 @@ fn run() -> Result<(), CliError> {
             }
 
             let opts = SliceCliOpts {
-                force_cpu: cpu,
-                force_gpu: gpu,
+                request: cuda.unwrap_or(cpu_gpu_request(cpu, gpu)),
                 plate,
                 by_object: by_object || slice_settings.print_sequence_by_object(),
                 adaptive_layer_height,
@@ -2261,10 +2275,19 @@ fn run_device_command(command: DeviceCommand) -> Result<(), CliError> {
 // Parallel Rust Slic3r helpers
 // ---------------------------------------------------------------------------
 
+fn cpu_gpu_request(cpu: bool, gpu: bool) -> SliceRequest {
+    if cpu {
+        SliceRequest::Cpu
+    } else if gpu {
+        SliceRequest::Vulkan
+    } else {
+        SliceRequest::Default
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SliceCliOpts {
-    force_cpu: bool,
-    force_gpu: bool,
+    request: SliceRequest,
     plate: u32,
     by_object: bool,
     adaptive_layer_height: bool,
@@ -2336,7 +2359,47 @@ fn slice_file_with_options(
     if opts.plate == 0 {
         return Err(CliError::Message("plate index is 1-based (got 0)".into()));
     }
+    let mut cuda = match opts.request.cuda_kernel() {
+        Some(kind) => Some(CudaContourJob::new(kind).map_err(|err| {
+            CliError::Message(format!(
+                "{} required (--cuda) but unavailable: {err}",
+                kind.label()
+            ))
+        })?),
+        None => None,
+    };
+    let out = slice_plate(model, settings, opts, cuda.as_mut())?;
+    if let Some(job) = &cuda {
+        let s = job.stats;
+        tracing::info!(
+            "{}: init {:?}, mesh upload {:?}, kernel {:?}, host cull {:?}, host stitch {:?} ({} meshes, {} batches, {} candidates)",
+            job.name(),
+            s.init,
+            s.mesh_upload,
+            s.kernel,
+            s.host_cull,
+            s.host_stitch,
+            s.meshes,
+            s.batches,
+            s.candidates
+        );
+    }
+    Ok(out)
+}
+
+/// Slice one plate. `cuda` is `Some` exactly when the user asked for CUDA:
+/// every contour then comes from that one job, objects in order, no fallback.
+fn slice_plate(
+    model: &elysian_model::Model,
+    settings: &SliceSettings,
+    opts: SliceCliOpts,
+    mut cuda: Option<&mut CudaContourJob>,
+) -> Result<(String, Option<ProcessedToolpath>), CliError> {
     let plate_idx = (opts.plate - 1) as usize;
+    let cuda_tag = cuda
+        .as_deref()
+        .map(|job| format!(", {}", job.name()))
+        .unwrap_or_default();
 
     if opts.by_object {
         let per_object = world_volumes_by_object_for_plate(model, plate_idx);
@@ -2358,9 +2421,19 @@ fn slice_file_with_options(
                     opts.adaptive_quality,
                     opts.adaptive_smooth,
                 );
-                out.push(slice_volumes_with_profile(vols, settings, &profile)?);
+                out.push(match cuda.as_deref_mut() {
+                    Some(job) => {
+                        slice_volumes_on_cuda(job, vols, settings, Some(&profile), None, |_| {})?
+                    }
+                    None => slice_volumes_with_profile(vols, settings, &profile)?,
+                });
             }
             out
+        } else if let Some(job) = cuda.as_deref_mut() {
+            per_object
+                .iter()
+                .map(|vols| slice_volumes_on_cuda(job, vols, settings, None, None, |_| {}))
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             let cancel = AtomicBool::new(false);
             slice_objects_parallel(&per_object, settings, &cancel, |_| {})?
@@ -2370,7 +2443,7 @@ fn slice_file_with_options(
         }
         let total_layers: usize = results.iter().map(|r| r.layers.len()).sum();
         tracing::info!(
-            "sliced {} object(s) by-object ({total_layers} total layers)",
+            "sliced {} object(s) by-object ({total_layers} total layers{cuda_tag})",
             results.len()
         );
         let gcode = write_gcode_for_objects(settings, &results)?;
@@ -2397,16 +2470,21 @@ fn slice_file_with_options(
             opts.adaptive_quality,
             opts.adaptive_smooth,
         );
-        let sliced = if volumes
+        let volume_slice = volumes
             .iter()
-            .any(elysian_model::ModelVolume::needs_volume_slice)
-        {
-            slice_volumes_with_profile(&volumes, settings, &profile)?
-        } else {
-            slice_mesh_with_profile(&mesh, &object_settings, &profile)?
+            .any(elysian_model::ModelVolume::needs_volume_slice);
+        let sliced = match (cuda, volume_slice) {
+            (Some(job), true) => {
+                slice_volumes_on_cuda(job, &volumes, settings, Some(&profile), None, |_| {})?
+            }
+            (Some(job), false) => {
+                slice_mesh_on_cuda(job, &mesh, &object_settings, Some(&profile), None, |_| {})?
+            }
+            (None, true) => slice_volumes_with_profile(&volumes, settings, &profile)?,
+            (None, false) => slice_mesh_with_profile(&mesh, &object_settings, &profile)?,
         };
         tracing::info!(
-            "sliced {} adaptive layers ({} profile knots)",
+            "sliced {} adaptive layers ({} profile knots{cuda_tag})",
             sliced.layers.len(),
             profile.knots.len()
         );
@@ -2424,24 +2502,31 @@ fn slice_file_with_options(
                 model.plates.len()
             )));
         }
-        if opts.force_gpu {
+        if matches!(opts.request, SliceRequest::Vulkan | SliceRequest::Cuda(_)) {
             tracing::info!("volume modifiers: GPU plane, Clipper booleans stay on CPU");
         }
-        let (sliced, backend) = if opts.force_cpu {
-            (
+        let (sliced, backend) = match (cuda, opts.request) {
+            (Some(job), _) => (
+                slice_volumes_on_cuda(job, &volumes, settings, None, None, |_| {})?,
+                job.name(),
+            ),
+            (None, SliceRequest::Cpu) => (
                 elysian_slicer::slice_volumes(&volumes, settings)?,
-                SliceBackend::Cpu,
-            )
-        } else if opts.force_gpu {
-            let (sliced, backend) = slice_volumes_with_gpu_or_cpu(&volumes, settings)?;
-            if backend != SliceBackend::VulkanCompute {
-                return Err(CliError::Message(
-                    "Vulkan compute required (--gpu) but no adapter".into(),
-                ));
+                SliceBackend::Cpu.as_str(),
+            ),
+            (None, SliceRequest::Vulkan) => {
+                let (sliced, backend) = slice_volumes_with_gpu_or_cpu(&volumes, settings)?;
+                if backend != SliceBackend::VulkanCompute {
+                    return Err(CliError::Message(
+                        "Vulkan compute required (--gpu) but no adapter".into(),
+                    ));
+                }
+                (sliced, backend.as_str())
             }
-            (sliced, backend)
-        } else {
-            slice_volumes_with_gpu_or_cpu(&volumes, settings)?
+            (None, _) => {
+                let (sliced, backend) = slice_volumes_with_gpu_or_cpu(&volumes, settings)?;
+                (sliced, backend.as_str())
+            }
         };
         tracing::info!("sliced {} layers ({backend})", sliced.layers.len());
         return emit_gcode_and_opt_stats(settings, &sliced, opts.want_stats);
@@ -2454,15 +2539,23 @@ fn slice_file_with_options(
             model.plates.len()
         ))
     })?;
-    let (sliced, backend) = if opts.force_cpu {
-        (slice_mesh(&mesh, &object_settings)?, SliceBackend::Cpu)
-    } else if opts.force_gpu {
-        (
+    let (sliced, backend) = match (cuda, opts.request) {
+        (Some(job), _) => (
+            slice_mesh_on_cuda(job, &mesh, &object_settings, None, None, |_| {})?,
+            job.name(),
+        ),
+        (None, SliceRequest::Cpu) => (
+            slice_mesh(&mesh, &object_settings)?,
+            SliceBackend::Cpu.as_str(),
+        ),
+        (None, SliceRequest::Vulkan) => (
             slice_on_vulkan(&mesh, &object_settings)?,
-            SliceBackend::VulkanCompute,
-        )
-    } else {
-        slice_with_gpu_or_cpu(&mesh, &object_settings)?
+            SliceBackend::VulkanCompute.as_str(),
+        ),
+        (None, _) => {
+            let (sliced, backend) = slice_with_gpu_or_cpu(&mesh, &object_settings)?;
+            (sliced, backend.as_str())
+        }
     };
     tracing::info!("sliced {} layers ({backend})", sliced.layers.len());
     emit_gcode_and_opt_stats(settings, &sliced, opts.want_stats)
@@ -2492,8 +2585,7 @@ pub fn slice_file(
         model,
         settings,
         SliceCliOpts {
-            force_cpu,
-            force_gpu,
+            request: cpu_gpu_request(force_cpu, force_gpu),
             plate,
             by_object: settings.print_sequence_by_object(),
             adaptive_layer_height: false,
@@ -4266,6 +4358,105 @@ mod tests {
         }
     }
 
+    fn parse_slice(extra: &[&str]) -> Result<Option<SliceRequest>, clap::Error> {
+        let args = ["elysian-cli", "slice", "cube.stl", "-o", "out.gcode"];
+        let cli = Cli::try_parse_from(args.iter().chain(extra))?;
+        match cli.command {
+            Commands::Slice { cuda, .. } => Ok(cuda),
+            _ => panic!("expected Slice"),
+        }
+    }
+
+    #[test]
+    fn parses_cuda_kernel_selection() {
+        use elysian_gpu::CudaKernel;
+        assert_eq!(parse_slice(&[]).unwrap(), None);
+        assert_eq!(
+            parse_slice(&["--cuda"]).unwrap(),
+            Some(SliceRequest::Cuda(CudaKernel::Simt))
+        );
+        assert_eq!(
+            parse_slice(&["--cuda=simt"]).unwrap(),
+            Some(SliceRequest::Cuda(CudaKernel::Simt))
+        );
+        assert_eq!(
+            parse_slice(&["--cuda=tile"]).unwrap(),
+            Some(SliceRequest::Cuda(CudaKernel::Tile))
+        );
+        let bogus = parse_slice(&["--cuda=bogus"]).unwrap_err().to_string();
+        assert!(
+            bogus.contains("unknown --cuda kernel 'bogus' (expected simt or tile)"),
+            "{bogus}"
+        );
+    }
+
+    #[test]
+    fn cuda_conflicts_with_cpu_and_gpu() {
+        for other in ["--cpu", "--gpu"] {
+            for order in [["--cuda", other], [other, "--cuda"]] {
+                let err = parse_slice(&order).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{order:?}"
+                );
+            }
+            let err = parse_slice(&["--cuda=tile", other]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn bare_cuda_does_not_swallow_the_next_argument() {
+        let cli = Cli::try_parse_from([
+            "elysian-cli",
+            "slice",
+            "--cuda",
+            "cube.stl",
+            "-o",
+            "o.gcode",
+        ])
+        .expect("bare --cuda before input");
+        match cli.command {
+            Commands::Slice { input, cuda, .. } => {
+                assert_eq!(input, PathBuf::from("cube.stl"));
+                assert!(cuda.is_some());
+            }
+            _ => panic!("expected Slice"),
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn cuda_request_without_feature_fails_before_slicing() {
+        let model = elysian_model::Model::from_mesh("cube", elysian_geom::TriangleMesh::cube(10.0));
+        for by_object in [false, true] {
+            for adaptive_layer_height in [false, true] {
+                let err = slice_file_with_options(
+                    &model,
+                    &SliceSettings::default(),
+                    SliceCliOpts {
+                        request: SliceRequest::Cuda(elysian_gpu::CudaKernel::Tile),
+                        plate: 1,
+                        by_object,
+                        adaptive_layer_height,
+                        adaptive_quality: 0.5,
+                        adaptive_smooth: 5.0,
+                        want_stats: false,
+                    },
+                )
+                .expect_err("no cuda feature");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "CUDA Tile required (--cuda) but unavailable: {}",
+                        elysian_gpu::CudaError::NotBuilt
+                    )
+                );
+            }
+        }
+    }
+
     #[test]
     fn parses_device_telemetry_and_session_subcommands() {
         let cli = Cli::try_parse_from(["elysian-cli", "device", "h2c", "--timeout", "15"])
@@ -4763,8 +4954,7 @@ mod tests {
             &model,
             &settings,
             SliceCliOpts {
-                force_cpu: true,
-                force_gpu: false,
+                request: SliceRequest::Cpu,
                 plate: 1,
                 by_object: true,
                 adaptive_layer_height: true,

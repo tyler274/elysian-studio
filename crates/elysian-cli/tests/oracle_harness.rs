@@ -189,6 +189,39 @@ fn cli_binary_slices_stl_to_gcode_and_gcode_3mf() {
     );
 }
 
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn cli_binary_cuda_without_feature_fails_and_writes_nothing() {
+    let run = OracleRunDir::new("cli-e2e-cuda-not-built");
+    let stl = run.path().join("cube_10mm.stl");
+    write_stl(&stl, &TriangleMesh::cube(10.0)).expect("write stl");
+
+    for (flag, label) in [("--cuda", "CUDA SIMT"), ("--cuda=tile", "CUDA Tile")] {
+        let gcode_out = run.path().join("cube.gcode");
+        let pkg_out = run.path().join("cube.gcode.3mf");
+        let output = Command::new(env!("CARGO_BIN_EXE_elysian-cli"))
+            .arg("slice")
+            .arg(&stl)
+            .arg(flag)
+            .arg("--output")
+            .arg(&gcode_out)
+            .arg("--export-gcode-3mf")
+            .arg(&pkg_out)
+            .output()
+            .expect("spawn elysian-cli");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{flag}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "error: {label} required (--cuda) but unavailable: this build has no CUDA support; rebuild with `--features cuda` via scripts/cuda-env.sh"
+            )),
+            "{flag}: {stderr}"
+        );
+        assert!(!gcode_out.exists(), "{flag} wrote G-code");
+        assert!(!pkg_out.exists(), "{flag} wrote .gcode.3mf");
+    }
+}
+
 #[test]
 fn cli_binary_slices_multiplate_3mf_plates_to_gcode_3mf() {
     let path = scene_3mf("eous");
