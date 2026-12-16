@@ -102,7 +102,8 @@ pub fn jpeg_payload_len(header: &[u8; 16]) -> Result<u32, CameraError> {
     // the 0x3000 JPEG auth packet with a tunnel error code such as 0x0003013f.
     if jpeg_len == 0x0003_013f || word1 == 0x0003_013f {
         return Err(CameraError::Message(
-            "port :6000 rejected MJPEG auth with tunnel code 0x0003013f (H2/X1/P2S use RTSPS :322)".into(),
+            "port :6000 rejected MJPEG auth with tunnel code 0x0003013f (H2/X1/P2S use RTSPS :322)"
+                .into(),
         ));
     }
     if !(JPEG_MIN..=JPEG_MAX).contains(&jpeg_len) {
@@ -345,7 +346,7 @@ pub fn capture_chamber_for_model(
     access_code: &str,
     model_hint: Option<&str>,
 ) -> Result<ChamberCapture, CameraError> {
-    let rtsps_first = model_hint.map_or(true, prefers_rtsps);
+    let rtsps_first = model_hint.is_none_or(prefers_rtsps);
     if rtsps_first {
         match snapshot_rtsps_frame(host, access_code) {
             Ok(frame) => Ok(ChamberCapture::Frame(frame)),

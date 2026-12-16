@@ -41,10 +41,8 @@ const CLIENT_HELLO_EXTENSIONS: [u8; 84] = [
     0x00, 0x16, 0x00, 0x00, // encrypt_then_mac
     0x00, 0x17, 0x00, 0x00, // extended_master_secret
     0x00, 0x0d, 0x00, 0x2a, 0x00, 0x28, // signature_algorithms
-    0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x07,
-    0x08, 0x08, 0x08, 0x09, 0x08, 0x0a, 0x08, 0x0b,
-    0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x04, 0x01,
-    0x05, 0x01, 0x06, 0x01, 0x03, 0x03, 0x03, 0x01,
+    0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x07, 0x08, 0x08, 0x08, 0x09, 0x08, 0x0a, 0x08, 0x0b,
+    0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x04, 0x01, 0x05, 0x01, 0x06, 0x01, 0x03, 0x03, 0x03, 0x01,
     0x03, 0x02, 0x04, 0x02, 0x05, 0x02, 0x06, 0x02,
 ];
 
@@ -66,6 +64,7 @@ pub struct DtlsSession {
     pub tx_seq: u64,
     pub rx_seq: u64,
     pub handshake_complete: bool,
+    #[allow(dead_code)]
     pub relay_tag: u32,
     pub pkt_seq: u16,
 }
@@ -107,12 +106,7 @@ pub fn build_relay_nonce(iv: &[u8; 12], epoch: u16, seq: u64) -> [u8; 12] {
     nonce
 }
 
-pub fn build_dtls_record_hdr(
-    content_type: u8,
-    epoch: u16,
-    seq: u64,
-    length: u16,
-) -> [u8; 13] {
+pub fn build_dtls_record_hdr(content_type: u8, epoch: u16, seq: u64, length: u16) -> [u8; 13] {
     [
         content_type,
         0xfe,
@@ -147,12 +141,7 @@ pub fn build_dtls_hs_hdr(hs_type: u8, body_len: u32, msg_seq: u16) -> [u8; 12] {
     ]
 }
 
-pub fn build_additional_data(
-    content_type: u8,
-    epoch: u16,
-    seq: u64,
-    length: u16,
-) -> [u8; 13] {
+pub fn build_additional_data(content_type: u8, epoch: u16, seq: u64, length: u16) -> [u8; 13] {
     [
         (epoch >> 8) as u8,
         epoch as u8,
@@ -298,7 +287,9 @@ impl DtlsSession {
 
             if htype == 0x02 {
                 if hlen < 2 + 32 + 1 {
-                    return Err(CameraError::Message("TUTK DTLS truncated ServerHello".into()));
+                    return Err(CameraError::Message(
+                        "TUTK DTLS truncated ServerHello".into(),
+                    ));
                 }
                 self.server_random.copy_from_slice(&body[2..34]);
                 let sid_len = body[34] as usize;
@@ -580,8 +571,10 @@ fn decrypt_record_cbc_etm(
     }
     let frag_len = wire_len - 48;
     let cipher_len = frag_len - 16;
-    if cipher_len % 16 != 0 {
-        return Err(CameraError::Message("TUTK DTLS CBC unaligned ciphertext".into()));
+    if !cipher_len.is_multiple_of(16) {
+        return Err(CameraError::Message(
+            "TUTK DTLS CBC unaligned ciphertext".into(),
+        ));
     }
     let fragment = &payload[..frag_len];
     let rx_mac = &payload[frag_len..wire_len];
@@ -593,7 +586,9 @@ fn decrypt_record_cbc_etm(
     let mut iv = [0u8; 16];
     iv.copy_from_slice(&fragment[..16]);
     let dec = aes256_cbc_decrypt(key, &iv, &fragment[16..])?;
-    let pad_val = *dec.last().ok_or_else(|| CameraError::Message("empty CBC".into()))?;
+    let pad_val = *dec
+        .last()
+        .ok_or_else(|| CameraError::Message("empty CBC".into()))?;
     let pad_count = pad_val as usize + 1;
     if pad_count > dec.len() {
         return Err(CameraError::Message("TUTK DTLS invalid CBC padding".into()));
@@ -649,7 +644,9 @@ mod tests {
 
     #[test]
     fn relay_nonce_xor_layout() {
-        let iv = [0x10, 0x20, 0x30, 0x40, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let iv = [
+            0x10, 0x20, 0x30, 0x40, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        ];
         let nonce = build_relay_nonce(&iv, 0x0001, 0x0000_0000_0005);
         assert_eq!(&nonce[..4], &iv[..4]);
         assert_eq!(nonce[4], 0x01);
@@ -660,12 +657,14 @@ mod tests {
     #[test]
     fn dtls_cbc_etm_and_chacha_record_roundtrip() {
         for suite in [SUITE_AES256_CBC_SHA384, SUITE_CHACHA20_POLY1305] {
-            let mut client = DtlsSession::default();
-            client.cipher_suite = suite;
-            client.use_ems = true;
-            client.use_etm = suite == SUITE_AES256_CBC_SHA384;
-            client.client_random = [0x11; 32];
-            client.server_random = [0x22; 32];
+            let mut client = DtlsSession {
+                cipher_suite: suite,
+                use_ems: true,
+                use_etm: suite == SUITE_AES256_CBC_SHA384,
+                client_random: [0x11; 32],
+                server_random: [0x22; 32],
+                ..Default::default()
+            };
             client.derive_session_keys(&[0x55; 68], b"transcript-bytes");
             client.epoch = 1;
             client.tx_seq = 7;
@@ -692,8 +691,10 @@ mod tests {
 
     #[test]
     fn client_hello_and_server_hello_flight_parse() {
-        let mut ds = DtlsSession::default();
-        ds.client_random = [0xaa; 32];
+        let mut ds = DtlsSession {
+            client_random: [0xaa; 32],
+            ..Default::default()
+        };
         let mut transcript = Vec::new();
         let ch = ds.build_client_hello(&mut transcript);
         assert_eq!(ch[0], CONTENT_HANDSHAKE);
@@ -709,7 +710,7 @@ mod tests {
         sh_body.push(0); // session_id
         sh_body.extend_from_slice(&SUITE_AES256_CBC_SHA384.to_be_bytes());
         sh_body.push(0); // compression
-        // Extensions: EtM (0x0016) + EMS (0x0017)
+                         // Extensions: EtM (0x0016) + EMS (0x0017)
         sh_body.extend_from_slice(&8u16.to_be_bytes());
         sh_body.extend_from_slice(&[0x00, 0x16, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00]);
         let sh_hs = build_dtls_hs_hdr(0x02, sh_body.len() as u32, 0);
@@ -736,7 +737,9 @@ mod tests {
         flight.extend_from_slice(&shd_rec);
         flight.extend_from_slice(&shd_hs);
 
-        let parsed_pub = ds.parse_server_hello_flight(&flight, &mut transcript).unwrap();
+        let parsed_pub = ds
+            .parse_server_hello_flight(&flight, &mut transcript)
+            .unwrap();
         assert_eq!(parsed_pub, srv_pub);
         assert_eq!(ds.cipher_suite, SUITE_AES256_CBC_SHA384);
         assert!(ds.use_ems);

@@ -12,12 +12,7 @@ const TAIL_PERM8: [usize; 8] = [7, 4, 3, 2, 1, 6, 5, 0];
 fn encode_block(inp: &[u8; 16]) -> [u8; 16] {
     let mut dw = [0u32; 4];
     for i in 0..4 {
-        let raw = u32::from_le_bytes([
-            inp[i * 4],
-            inp[i * 4 + 1],
-            inp[i * 4 + 2],
-            inp[i * 4 + 3],
-        ]);
+        let raw = u32::from_le_bytes([inp[i * 4], inp[i * 4 + 1], inp[i * 4 + 2], inp[i * 4 + 3]]);
         let key = u32::from_le_bytes([
             TRANS_KEY[i * 4],
             TRANS_KEY[i * 4 + 1],
@@ -88,9 +83,8 @@ fn decode_block(inp: &[u8; 16]) -> [u8; 16] {
 /// Scramble `data` in place with TUTK's `TransCodePartial`.
 pub fn trans_code_partial(data: &mut [u8]) {
     let full = (data.len() / 16) * 16;
-    for chunk in data[..full].chunks_exact_mut(16) {
-        let block: [u8; 16] = chunk.try_into().unwrap();
-        chunk.copy_from_slice(&encode_block(&block));
+    for chunk in data[..full].as_chunks_mut::<16>().0 {
+        *chunk = encode_block(chunk);
     }
     let rem = data.len() - full;
     if rem == 8 {
@@ -109,9 +103,8 @@ pub fn trans_code_partial(data: &mut [u8]) {
 /// Unscramble `data` in place (exact inverse of [`trans_code_partial`]).
 pub fn reverse_trans_code_partial(data: &mut [u8]) {
     let full = (data.len() / 16) * 16;
-    for chunk in data[..full].chunks_exact_mut(16) {
-        let block: [u8; 16] = chunk.try_into().unwrap();
-        chunk.copy_from_slice(&decode_block(&block));
+    for chunk in data[..full].as_chunks_mut::<16>().0 {
+        *chunk = decode_block(chunk);
     }
     let rem = data.len() - full;
     if rem == 8 {
@@ -149,7 +142,9 @@ mod tests {
 
     #[test]
     fn roundtrip_across_lengths_including_8_byte_tail() {
-        for len in [0usize, 1, 7, 8, 15, 16, 24, 32, 44, 52, 54, 64, 88, 100, 200] {
+        for len in [
+            0usize, 1, 7, 8, 15, 16, 24, 32, 44, 52, 54, 64, 88, 100, 200,
+        ] {
             let orig: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
             let mut buf = orig.clone();
             trans_code_partial(&mut buf);

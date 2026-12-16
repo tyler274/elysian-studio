@@ -538,7 +538,10 @@ pub fn build_list_info_req(seq: u32, file_type: &str, storage: &str) -> Value {
     })
 }
 
-pub fn parse_list_info_reply(root: &Value, storage: &str) -> Result<Vec<FileEntry>, Tunnel6000Error> {
+pub fn parse_list_info_reply(
+    root: &Value,
+    storage: &str,
+) -> Result<Vec<FileEntry>, Tunnel6000Error> {
     let result = wire_result(root);
     if result != RESULT_OK && result != RESULT_CONTINUE {
         return Err(Tunnel6000Error::WireError {
@@ -671,12 +674,7 @@ pub fn build_mem_download_param(seq: u32, file_rel_path: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-pub fn build_file_upload_init_req(
-    seq: u32,
-    storage: &str,
-    remote_name: &str,
-    total: u64,
-) -> Value {
+pub fn build_file_upload_init_req(seq: u32, storage: &str, remote_name: &str, total: u64) -> Value {
     let mut req = serde_json::Map::new();
     req.insert("type".into(), json!("model"));
     req.insert("path".into(), json!(remote_name));
@@ -948,7 +946,9 @@ impl<S: Read + Write> Tunnel6000Client<S> {
                 Err(err) => return Err(err.into()),
             };
             if n == 0 {
-                return Err(Tunnel6000Error::Message("peer closed :6000 connection".into()));
+                return Err(Tunnel6000Error::Message(
+                    "peer closed :6000 connection".into(),
+                ));
             }
             self.rx_buf.extend_from_slice(&tmp[..n]);
         }
@@ -1257,13 +1257,8 @@ impl<S: Read + Write> Tunnel6000Client<S> {
         } else {
             None
         };
-        let req = build_file_download_req(
-            seq,
-            path_or_name,
-            0,
-            None,
-            effective_param.map(<[u8]>::len),
-        );
+        let req =
+            build_file_download_req(seq, path_or_name, 0, None, effective_param.map(<[u8]>::len));
         let payload = match effective_param {
             Some(param) => wrap_ctrl_json_with_binary(&req, param),
             None => wrap_ctrl_json(&req),
@@ -1358,7 +1353,9 @@ impl<S: Read + Write> Tunnel6000Client<S> {
 
     /// Download the in-memory Printer Preview JPEG (`mem:/26`).
     pub fn download_printer_preview(&mut self) -> Result<Vec<u8>, Tunnel6000Error> {
-        Ok(self.file_download(PRINTER_PREVIEW_MEM_PATH, None, None)?.data)
+        Ok(self
+            .file_download(PRINTER_PREVIEW_MEM_PATH, None, None)?
+            .data)
     }
 
     /// Download an active project-file member (`Metadata/pick_<N>.png`, `Metadata/slice_info.config`,
@@ -1391,10 +1388,9 @@ impl<S: Read + Write> Tunnel6000Client<S> {
             .download_project_file(model_settings_rel, Some(2))
             .map(|o| String::from_utf8_lossy(&o.data).into_owned())
             .unwrap_or_default();
-        let slice_info_xml = String::from_utf8_lossy(
-            &self.download_project_file(slice_info_rel, Some(3))?.data,
-        )
-        .into_owned();
+        let slice_info_xml =
+            String::from_utf8_lossy(&self.download_project_file(slice_info_rel, Some(3))?.data)
+                .into_owned();
         let parsed = parse_skip_objects_slice_info(&slice_info_xml, plate);
         Ok(SkipObjectsBundle {
             plate_index: plate,
@@ -1777,7 +1773,10 @@ fn parse_xml_attrs(input: &str) -> std::collections::BTreeMap<String, String> {
             val_end = p + c.len_utf8();
         }
         if !key.is_empty() {
-            map.insert(key.to_string(), unescape_xml_entities(&input[val_start..val_end]));
+            map.insert(
+                key.to_string(),
+                unescape_xml_entities(&input[val_start..val_end]),
+            );
         }
     }
     map
@@ -1889,8 +1888,14 @@ mod tests {
         // fun bit 31 = 0x80000000
         assert!(fun_supports_brtc_emmc("80000000"));
         assert!(!fun_supports_brtc_emmc("7FFFFFFF"));
-        assert_eq!(brtc_emmc_url("cube.gcode.3mf"), "brtc://emmc/cube.gcode.3mf");
-        assert_eq!(brtc_emmc_url("/cube.gcode.3mf"), "brtc://emmc/cube.gcode.3mf");
+        assert_eq!(
+            brtc_emmc_url("cube.gcode.3mf"),
+            "brtc://emmc/cube.gcode.3mf"
+        );
+        assert_eq!(
+            brtc_emmc_url("/cube.gcode.3mf"),
+            "brtc://emmc/cube.gcode.3mf"
+        );
     }
 
     #[test]
@@ -2193,14 +2198,8 @@ mod tests {
             infer_storage_from_path("/media/usb0/timelapse/b.mp4", "emmc"),
             "udisk"
         );
-        assert_eq!(
-            infer_storage_from_path("/mnt/sdcard/c.3mf", ""),
-            "sdcard"
-        );
-        assert_eq!(
-            infer_storage_from_path("relative.3mf", "internal"),
-            "emmc"
-        );
+        assert_eq!(infer_storage_from_path("/mnt/sdcard/c.3mf", ""), "sdcard");
+        assert_eq!(infer_storage_from_path("relative.3mf", "internal"), "emmc");
 
         let reply = json!({
             "cmdtype": CMD_LIST_INFO,
@@ -2248,13 +2247,8 @@ mod tests {
         assert_eq!(param_val["file_rel_path"], "Metadata/pick_1.png");
         assert_eq!(param_val["peer_host"], "studio");
 
-        let req = build_file_download_req(
-            7,
-            PROJECT_FILE_MEM_PATH,
-            0,
-            None,
-            Some(param_bytes.len()),
-        );
+        let req =
+            build_file_download_req(7, PROJECT_FILE_MEM_PATH, 0, None, Some(param_bytes.len()));
         assert_eq!(req["req"]["path"], "mem:/16");
         assert_eq!(req["req"]["mem_dl_param_size"], param_bytes.len());
 

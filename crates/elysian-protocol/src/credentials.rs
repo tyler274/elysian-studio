@@ -283,6 +283,105 @@ pub fn save_device_cert(
     Ok(path)
 }
 
+/// In-memory authoritative device-certificate RSA public-key store with disk fallback
+/// and negative-cache TTL, matching OBN `obn::cert_store` (`cert_store_test.cpp`).
+#[derive(Debug, Default)]
+pub struct DeviceCertCache {
+    config_dir: Option<PathBuf>,
+    keys: std::collections::HashMap<String, rsa::RsaPublicKey>,
+    neg_cache: std::collections::HashMap<String, std::time::Instant>,
+    neg_ttl: std::time::Duration,
+}
+
+impl DeviceCertCache {
+    pub fn new(config_dir: Option<PathBuf>) -> Self {
+        Self {
+            config_dir,
+            keys: std::collections::HashMap::new(),
+            neg_cache: std::collections::HashMap::new(),
+            neg_ttl: std::time::Duration::from_secs(60),
+        }
+    }
+
+    pub fn set_config_dir(&mut self, dir: Option<PathBuf>) {
+        self.config_dir = dir;
+    }
+
+    /// Disk path matching OBN `<config_dir>/certs/<dev_id>.pem`.
+    pub fn cert_path(config_dir: &Path, dev_id: &str) -> PathBuf {
+        let safe: String = dev_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        config_dir.join("certs").join(format!("{safe}.pem"))
+    }
+
+    /// Store an authoritative public key (e.g. from `app_cert_install`), clearing any negative cache.
+    pub fn set_printer_pub_key_from_cert_pem(&mut self, dev_id: &str, pem: &str) -> bool {
+        let Ok(key) = crate::signing::public_key_from_cert_pem(pem) else {
+            return false;
+        };
+        self.neg_cache.remove(dev_id);
+        self.keys.insert(dev_id.to_string(), key);
+        true
+    }
+
+    /// Prime the cache from a disk PEM file only if no authoritative in-memory key is present.
+    pub fn prime_pub_key_from_cert_file(&mut self, dev_id: &str, path: &Path) -> bool {
+        if self.keys.contains_key(dev_id) {
+            return true;
+        }
+        let Ok(pem) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        self.set_printer_pub_key_from_cert_pem(dev_id, &pem)
+    }
+
+    /// Resolve a printer's RSA public key:
+    /// 1. Return authoritative in-memory key immediately (corrupt disk never clobbers it).
+    /// 2. If `config_dir` is unset, return `None` without entering the negative cache.
+    /// 3. Respect negative cache TTL on missing/unparseable disk PEMs.
+    /// 4. Fall back to reading `<config_dir>/certs/<dev_id>.pem` (or `device_<dev_id>.pem`).
+    pub fn get_printer_pub_key(&mut self, dev_id: &str) -> Option<rsa::RsaPublicKey> {
+        if let Some(k) = self.keys.get(dev_id) {
+            return Some(k.clone());
+        }
+        let dir = self.config_dir.as_deref()?;
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        if let Some(&until) = self.neg_cache.get(dev_id) {
+            if std::time::Instant::now() < until {
+                return None;
+            }
+            self.neg_cache.remove(dev_id);
+        }
+        let candidates = [Self::cert_path(dir, dev_id), device_cert_path(dir, dev_id)];
+        for path in &candidates {
+            if let Ok(pem) = std::fs::read_to_string(path) {
+                if let Ok(key) = crate::signing::public_key_from_cert_pem(&pem) {
+                    self.keys.insert(dev_id.to_string(), key.clone());
+                    return Some(key);
+                }
+            }
+        }
+        self.neg_cache
+            .insert(dev_id.to_string(), std::time::Instant::now() + self.neg_ttl);
+        None
+    }
+
+    pub fn forget_printer(&mut self, dev_id: &str) {
+        self.keys.remove(dev_id);
+        self.neg_cache.remove(dev_id);
+    }
+}
+
 fn read_optional(path: PathBuf) -> Result<Option<String>, CredentialError> {
     match std::fs::read_to_string(&path) {
         Ok(s) if s.contains("BEGIN") => Ok(Some(s)),
