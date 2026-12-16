@@ -93,6 +93,9 @@ jobs:
           persist-credentials: false
           submodules: false
 
+      - name: Fetch LFS fixture used by oracle_harness
+        run: git lfs pull --include "tests/eous/*.3mf"
+
       - name: Checkout upstream BambuStudio profiles (pinned)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
