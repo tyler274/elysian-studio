@@ -1,5 +1,9 @@
 # Elysian Studio
 
+![Love Elf](resources/branding/love-elf.png) ![Miss Pink Elf](resources/branding/miss-pink-elf.png)
+
+Elysian Studio is branded after Elysia (Miss Pink Elf and Love Elf).
+
 AGPL-3.0-or-later rewrite of [Bambu Studio](https://github.com/bambulab/BambuStudio)
 in safe Rust. This workspace does **not** dlopen proprietary `libbambu_networking`. Printer I/O is a
 safe-Rust port of [open-bamboo-networking](https://github.com/ClusterM/open-bamboo-networking)
