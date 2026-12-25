@@ -38,6 +38,7 @@
     },
     "elymalloc": {
       "inputs": {
+        "elyos-formal": "elyos-formal",
         "nixpkgs": [
           "nixpkgs"
         ],
@@ -46,11 +47,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1789481389,
-        "narHash": "sha256-J2k3Xyv5gVv+Ge2XrjPabeZL6LIbb6mxFn2sJ7c6muo=",
+        "lastModified": 1798169846,
+        "narHash": "sha256-fA9FVbwPbgWsZrhWhfCqfifs7jAvYUFu2gm//x5LOkY=",
         "owner": "tyler274",
         "repo": "ElyMalloc",
-        "rev": "0d0887974240771cd17698bb4d492287e9c50c6d",
+        "rev": "872a98185ad659951ee73d534e25054957161b71",
         "type": "github"
       },
       "original": {
@@ -59,7 +60,43 @@
         "type": "github"
       }
     },
+    "elyos-formal": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "dir": "nix/formal-toolchain",
+        "lastModified": 1797916256,
+        "narHash": "sha256-JxO/cSORvZkRNzlqIarlmFyguvRv18YjHy+JUPklKq4=",
+        "owner": "tyler274",
+        "repo": "elysian-realm",
+        "rev": "735c5573fb23b06ff0a1ea25b21233f1aab9e10b",
+        "type": "github"
+      },
+      "original": {
+        "dir": "nix/formal-toolchain",
+        "owner": "tyler274",
+        "repo": "elysian-realm",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
       "locked": {
         "lastModified": 1788179007,
         "narHash": "sha256-hn1oU2rue2SYK8dAr8+WNZWtbsz1S2W5mnHlSEuh3bo=",
@@ -79,7 +116,7 @@
       "inputs": {
         "elyld": "elyld",
         "elymalloc": "elymalloc",
-        "nixpkgs": "nixpkgs",
+        "nixpkgs": "nixpkgs_2",
         "rust-overlay": "rust-overlay"
       }
     },

@@ -1,4 +1,4 @@
-//! Process heap: the sibling mimalloc rewrite (`elymalloc-core`).
+//! Process heap: the sibling ElyMalloc rewrite (`elymalloc`).
 //!
 //! Binaries and integration tests depend on this crate so there is exactly one
 //! `#[global_allocator]`. First-party code stays `forbid(unsafe_code)`; the

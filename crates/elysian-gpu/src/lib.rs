@@ -7,6 +7,7 @@ mod compute;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 mod cuda_job;
+pub mod elyos_profile;
 mod label;
 mod meshlet;
 mod rt;
