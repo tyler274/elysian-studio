@@ -1,0 +1,11 @@
+{
+  "source": "https://github.com/tyler274/agent-skills",
+  "revision": "ca13a78f52780c216e53430033a52ecfbd2ffad1",
+  "profiles": [
+    "core"
+  ],
+  "sha256": {
+    ".agents/skills/linear-delivery/SKILL.md": "fd8b9256bd938eaff7724fcb97295aa09f6e154a094a2c3eb26b447da938fcc9",
+    ".agents/skills/pr-with-evidence/SKILL.md": "2d32073c711000e7d6fb485cc6f685bd44db01fac9c76ef7bd3409fc769d49a5"
+  }
+}
