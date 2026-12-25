@@ -975,7 +975,7 @@ fn is_gcode_motion_line(line: &str) -> bool {
     }
     let bytes = code.as_bytes();
     let is_g = bytes[0] == b'G' || bytes[0] == b'g';
-    let is_move = matches!(bytes[1], b'0' | b'1' | b'2' | b'3');
+    let is_move = matches!(bytes[1], b'0'..=b'3');
     let sep = bytes[2].is_ascii_whitespace();
     if !(is_g && is_move && sep) {
         return false;

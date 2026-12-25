@@ -29,7 +29,7 @@ elysian-alloc = { path = "crates/elysian-alloc" }
 elysian-wgpu-exp = { path = "crates/elysian-wgpu-exp" }
 elysian-cuda-simt = { path = "crates/elysian-cuda-simt" }
 # Sibling checkout of the mimalloc Rust rewrite (`../mimalloc`).
-mimalloc-core = { path = "../mimalloc/rust/crates/elymalloc-core", package = "elymalloc-core" }
+mimalloc-core = { path = "../mimalloc/rust/crates/elymalloc-core", package = "elymalloc" }
 
 base64 = "0.22"
 bytemuck = { version = "1", features = ["derive"] }
